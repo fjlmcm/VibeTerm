@@ -9,7 +9,7 @@
 
 ## 技术栈与架构
 
-**Tauri 2 + Rust(workspace)+ SolidJS + xterm.js 6.1(精确锁定 `6.1.0-beta.340` lockstep 快照,WebglAddon GPU 渲染 + Kitty Keyboard Protocol + Win32 Input Mode);pnpm monorepo。** 当前版本 1.2.0,标识 `com.vibeterm.desktop`,macOS 13+ / Windows。
+**Tauri 2 + Rust(workspace)+ SolidJS + xterm.js 6.1(精确锁定 `6.1.0-beta.340` lockstep 快照,WebglAddon GPU 渲染 + Kitty Keyboard Protocol + Win32 Input Mode);pnpm monorepo。** 当前版本 1.2.1,标识 `com.vibeterm.desktop`,macOS 13+ / Windows。
 
 ### Rust 侧(`src-tauri/`)— 主 app + 8 个业务 crate(单向依赖分层)
 | crate | 职责 |
