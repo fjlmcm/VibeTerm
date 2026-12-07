@@ -10,10 +10,10 @@
     "lint": "eslint --max-warnings 0 web/packages e2e"
   },
   "devDependencies": {
-    "@tauri-apps/cli": "^2.10.1",
-    "eslint": "^10.11.0",
-    "eslint-plugin-solid": "^0.18.0",
-    "typescript": "^5.6.0",
-    "typescript-eslint": "^8.70.1"
+    "@tauri-apps/cli": "^2.13.0",
+    "eslint": "^10.16.0",
+    "eslint-plugin-solid": "^0.20.1",
+    "typescript": "^7.0.2",
+    "typescript-eslint": "^8.74.0"
   }
 }
