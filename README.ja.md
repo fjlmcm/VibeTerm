@@ -83,7 +83,7 @@ _普通のターミナル機能は一通り、そこに画面いっぱいの AI 
 
 ## 試してみる?
 
-macOS 11+ と Windows に対応、同じページから。
+macOS 13+ と Windows に対応、同じページから。
 
 **[ダウンロード →](https://github.com/fjlmcm/VibeTerm/releases)** — macOS `.dmg` · Windows `.exe` / `.msi`.
 

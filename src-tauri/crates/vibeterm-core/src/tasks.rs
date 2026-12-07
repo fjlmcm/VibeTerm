@@ -7,7 +7,7 @@
 //!   - 状态聚合规则:max(waiting_input > running > idle)
 //!   - 持久化(每次 mutate 立刻 save tasks.json)
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use vibeterm_ipc::{SplitNode, TaskDto, TaskLocation, TaskStatus, TerminalId, WorktreeRef};
@@ -125,6 +125,9 @@ type SlotLockMap = HashMap<(TaskId, u32), Arc<Mutex<()>>>;
 
 pub struct TaskRegistry {
     inner: Mutex<Inner>,
+    /// 串行化 tasks.json 写盘:持 save_lock 后再短持 inner 取最新快照并落盘
+    /// (锁序严格 save_lock -> inner,无反序不死锁),保证并发修改不会用旧快照覆盖新状态。
+    save_lock: Mutex<()>,
     /// 每 (task, slot) 一个 mutex,用于序列化"查 + spawn + bind"避免并发 race。
     /// 同 task+slot 并发挂载时,后到的请求会等先到的完成 bind,
     /// 然后查到 existing 走 attach 路径。
@@ -162,18 +165,32 @@ impl TaskRegistry {
         };
         Self {
             inner: Mutex::new(inner),
+            save_lock: Mutex::new(()),
             slot_locks: Mutex::new(HashMap::new()),
             read_only,
         }
     }
 
-    /// 写盘 tasks.json;只读模式下 no-op + warn(见 `read_only`)。
-    fn save(&self, snap: &TasksFile) {
+    /// 串行写盘 tasks.json:先拿 save_lock 再短锁 inner 取最新快照,
+    /// 避免并发 mutator 在释放 inner 后乱序落盘把新状态覆盖回旧状态。
+    /// 只读模式下 no-op + warn(见 `read_only`)。
+    fn save_latest(&self) {
         if self.read_only {
             tracing::warn!("tasks.json 只读模式(启动时读失败),跳过保存");
             return;
         }
-        if let Err(e) = vibeterm_tasks::save(snap) {
+        let _save_guard = match self.save_lock.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let snap = match self.inner.lock() {
+            Ok(inner) => inner.snapshot(),
+            Err(_) => {
+                tracing::warn!("tasks.json inner poisoned, 跳过保存");
+                return;
+            }
+        };
+        if let Err(e) = vibeterm_tasks::save(&snap) {
             tracing::warn!(err = %e, "tasks.json save failed");
         }
     }
@@ -232,9 +249,8 @@ impl TaskRegistry {
         if inner.active_main.is_none() {
             inner.active_main = Some(id);
         }
-        let snap = inner.snapshot();
         drop(inner);
-        self.save(&snap);
+        self.save_latest();
         Ok(id)
     }
 
@@ -246,7 +262,6 @@ impl TaskRegistry {
             inner.active_main = inner.order.first().copied();
         }
         let term_ids = runtime.terminal_ids.clone();
-        let snap = inner.snapshot();
         drop(inner);
         // 清理该 task 残留的 slot 锁,避免 slot_locks 随 task 关闭无界增长
         // (对齐 unbind_terminal 用 retain 清理 slot_terminals 的同类模式)。
@@ -254,7 +269,7 @@ impl TaskRegistry {
             Ok(mut map) => map.retain(|(tid, _), _| *tid != id),
             Err(_) => tracing::warn!("slot_locks poisoned, skipping cleanup on close"),
         }
-        self.save(&snap);
+        self.save_latest();
         Ok(term_ids)
     }
 
@@ -262,9 +277,8 @@ impl TaskRegistry {
         let mut inner = self.lock()?;
         let t = inner.tasks.get_mut(&id).ok_or(TaskError::NotFound(id))?;
         t.name = name;
-        let snap = inner.snapshot();
         drop(inner);
-        self.save(&snap);
+        self.save_latest();
         Ok(())
     }
 
@@ -293,9 +307,8 @@ impl TaskRegistry {
         let mut inner = self.lock()?;
         let t = inner.tasks.get_mut(&id).ok_or(TaskError::NotFound(id))?;
         t.notify_muted = muted;
-        let snap = inner.snapshot();
         drop(inner);
-        self.save(&snap);
+        self.save_latest();
         Ok(())
     }
 
@@ -310,9 +323,11 @@ impl TaskRegistry {
 
     pub fn reorder(&self, new_order: Vec<TaskId>) -> Result<(), TaskError> {
         let mut inner = self.lock()?;
+        // 去重 + 过滤无效 id:防止重复 ID 在列表中复制出幽灵重复项。
+        let mut seen_ids = HashSet::new();
         let valid: Vec<TaskId> = new_order
             .into_iter()
-            .filter(|id| inner.tasks.contains_key(id))
+            .filter(|id| inner.tasks.contains_key(id) && seen_ids.insert(*id))
             .collect();
         // reorder 只重排,不得丢弃任何已有 task:把 new_order 没覆盖到的合法 id
         // 按其在现有 order 中的相对顺序追加到末尾,保住 "order 是 tasks key 的排列"
@@ -320,13 +335,12 @@ impl TaskRegistry {
         let missing: Vec<TaskId> = inner
             .order
             .iter()
-            .filter(|id| !valid.contains(id) && inner.tasks.contains_key(id))
             .copied()
+            .filter(|id| inner.tasks.contains_key(id) && seen_ids.insert(*id))
             .collect();
         inner.order = [valid, missing].concat();
-        let snap = inner.snapshot();
         drop(inner);
-        self.save(&snap);
+        self.save_latest();
         Ok(())
     }
 
@@ -348,9 +362,8 @@ impl TaskRegistry {
         );
         // active_main 变更才写盘(switch tab 频率高,小心写放大)
         if changed {
-            let snap = inner.snapshot();
             drop(inner);
-            self.save(&snap);
+            self.save_latest();
         }
         Ok(())
     }
@@ -554,9 +567,10 @@ impl TaskRegistry {
     /// 不主动改 terminal_statuses, 让 status detector 按字节流自然推进.
     pub fn mark_agent_completed(&self, id: TaskId) -> Result<bool, TaskError> {
         let mut inner = self.lock()?;
+        let is_viewing = inner.active_main == Some(id) && inner.window_focused;
         let t = inner.tasks.get_mut(&id).ok_or(TaskError::NotFound(id))?;
-        if !t.seen {
-            return Ok(false); // 已经是 unseen 状态, 不重复
+        if is_viewing || !t.seen {
+            return Ok(false); // 用户正盯着当前聚焦任务,或已经是 unseen 状态,不翻 seen
         }
         t.seen = false;
         Ok(true)
@@ -570,7 +584,7 @@ impl TaskRegistry {
     /// `done==true` 且 turn_id 与上次"已判完成"的不同 = 新一轮答完 → 即使 3s 轮询没采到中间
     /// working 那一拍(快轮、纯文本秒回,`agent_turn_done` 仍停在 `Some(true)`)也能判出;同
     /// turn_id 反复读到则不重复。`turn_id==None`(该 agent 不给 id)退回布尔跃迁(working/未知
-    /// → done)。完成时同标 `seen=false`(未看),与 Dock 角标 / 聚合 Done 一致。
+    /// → done)。完成时仅在非"当前聚焦正在看"时标 `seen=false`,与 `update_terminal_status` 对齐。
     pub fn set_agent_turn_done(
         &self,
         id: TaskId,
@@ -579,7 +593,12 @@ impl TaskRegistry {
         turn_id: Option<&str>,
     ) -> Result<(bool, bool), TaskError> {
         let mut inner = self.lock()?;
+        let is_viewing = inner.active_main == Some(id) && inner.window_focused;
         let t = inner.tasks.get_mut(&id).ok_or(TaskError::NotFound(id))?;
+        // 终端已 detach/关闭时不回插,防止幽灵 term_id 永久把任务锁死在 Running。
+        if !t.terminal_ids.contains(&term_id) {
+            return Ok((false, false));
+        }
         let was = t.agent_turn_done.get(&term_id).copied();
         let changed = was != Some(done);
         let just_completed = done
@@ -593,7 +612,9 @@ impl TaskRegistry {
             };
         t.agent_turn_done.insert(term_id, done);
         if just_completed {
-            t.seen = false;
+            if !is_viewing {
+                t.seen = false;
+            }
             if let Some(tid) = turn_id {
                 t.last_completed_turn_id.insert(term_id, tid.to_string());
             }
@@ -624,6 +645,9 @@ impl TaskRegistry {
     ) -> Result<bool, TaskError> {
         let mut inner = self.lock()?;
         let t = inner.tasks.get_mut(&id).ok_or(TaskError::NotFound(id))?;
+        if !t.terminal_ids.contains(&term_id) {
+            return Ok(false);
+        }
         let changed = t.agent_session_pins.get(&term_id).map(String::as_str) != Some(session_id);
         if changed {
             t.agent_session_pins.insert(term_id, session_id.to_string());
@@ -636,7 +660,7 @@ impl TaskRegistry {
         Ok(inner.tasks.get(&id).map(|t| t.name.clone()))
     }
 
-    /// task 是否有任一 agent(用于 is_agent 判断 / 通知 body)。多 agent 时返回任一 kind。
+    /// task 是否有任一 agent(用于 is_agent 判断 / 通知 body)。多 agent 时按 terminal_ids 顺序取首个。
     /// 某终端自己的 agent kind(per-terminal)。完成通知归属必须用它而非 task 级
     /// `agent_kind_of`:分屏任务里普通 shell pane 跑完命令(OSC D)不该被通报成
     /// "claude 完成"。None = 该终端不是 agent。
@@ -654,10 +678,12 @@ impl TaskRegistry {
 
     pub fn agent_kind_of(&self, id: TaskId) -> Result<Option<String>, TaskError> {
         let inner = self.lock()?;
-        Ok(inner
-            .tasks
-            .get(&id)
-            .and_then(|t| t.agent_kinds.values().next().cloned()))
+        Ok(inner.tasks.get(&id).and_then(|t| {
+            t.terminal_ids
+                .iter()
+                .find_map(|tid| t.agent_kinds.get(tid))
+                .cloned()
+        }))
     }
 
     /// 写入某终端的 agent 识别结果(**per-terminal**)。返回 true 表示有变化(供 caller 决定是否 emit)。
@@ -669,6 +695,9 @@ impl TaskRegistry {
     ) -> Result<bool, TaskError> {
         let mut inner = self.lock()?;
         let t = inner.tasks.get_mut(&id).ok_or(TaskError::NotFound(id))?;
+        if !t.terminal_ids.contains(&term_id) {
+            return Ok(false);
+        }
         let changed = t.agent_kinds.get(&term_id).cloned() != kind;
         if changed {
             match kind {
@@ -705,9 +734,8 @@ impl TaskRegistry {
         let mut inner = self.lock()?;
         let t = inner.tasks.get_mut(&id).ok_or(TaskError::NotFound(id))?;
         t.split_tree = tree;
-        let snap = inner.snapshot();
         drop(inner);
-        self.save(&snap);
+        self.save_latest();
         Ok(())
     }
 
@@ -797,20 +825,31 @@ impl Inner {
                 },
             );
         }
-        let order = if f.order.is_empty() {
-            f.tasks.iter().map(|t| t.id).collect()
-        } else {
-            f.order
-        };
+        // 清洗 order:过滤无效 id、去重,并把 f.tasks 中漏在 f.order 外的任务补到末尾。
+        let mut seen_ids = HashSet::new();
+        let mut order: Vec<TaskId> = f
+            .order
+            .into_iter()
+            .filter(|id| tasks.contains_key(id) && seen_ids.insert(*id))
+            .collect();
+        for snap in &f.tasks {
+            if seen_ids.insert(snap.id) {
+                order.push(snap.id);
+            }
+        }
         // 优先恢复上次 active_main;不存在或已被删的 fallback 到 order 首
         let active_main = f
             .active_main
             .filter(|id| tasks.contains_key(id))
             .or_else(|| order.first().copied());
         Self {
-            next_id: f
-                .next_task_id
-                .max(f.tasks.iter().map(|t| t.id + 1).max().unwrap_or(0)),
+            next_id: f.next_task_id.max(
+                f.tasks
+                    .iter()
+                    .map(|t| t.id.saturating_add(1))
+                    .max()
+                    .unwrap_or(0),
+            ),
             tasks,
             order,
             active_main,
@@ -871,7 +910,11 @@ impl Inner {
             location: t.location.clone(),
             split_tree: t.split_tree.clone(),
             worktree: t.worktree.clone(),
-            agent_kind: t.agent_kinds.values().next().cloned(),
+            agent_kind: t
+                .terminal_ids
+                .iter()
+                .find_map(|tid| t.agent_kinds.get(tid))
+                .cloned(),
             // last_output 由 src-tauri 在 emit 前注入(需要 TerminalRegistry,核心层不持有)
             last_output: None,
             notify_muted: t.notify_muted,

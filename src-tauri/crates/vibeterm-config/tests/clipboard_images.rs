@@ -171,3 +171,70 @@ fn enforce_caps_separately_evicts_to_limits() {
     assert!(!dir.path().join("file_0.png").exists(), "最旧的应被淘汰");
     assert!(!dir.path().join("file_1.png").exists());
 }
+
+static CFG_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct IsolatedConfigDir {
+    _dir: tempfile::TempDir,
+    prev: Option<String>,
+}
+
+impl IsolatedConfigDir {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let prev = std::env::var("VIBETERM_CONFIG_DIR").ok();
+        std::env::set_var("VIBETERM_CONFIG_DIR", dir.path());
+        Self { _dir: dir, prev }
+    }
+
+    fn path(&self) -> &std::path::Path {
+        self._dir.path()
+    }
+}
+
+impl Drop for IsolatedConfigDir {
+    fn drop(&mut self) {
+        match &self.prev {
+            Some(v) => std::env::set_var("VIBETERM_CONFIG_DIR", v),
+            None => std::env::remove_var("VIBETERM_CONFIG_DIR"),
+        }
+    }
+}
+
+#[test]
+fn clipboard_images_dir_rejects_parent_dir_traversal() {
+    let _lock = CFG_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let cfg = IsolatedConfigDir::new();
+    let victim = std::path::Path::new("/tmp/vibeterm_victim_should_not_exist");
+    let _ = std::fs::remove_dir_all(victim);
+
+    std::fs::write(
+        cfg.path().join("env.toml"),
+        "[clipboard_images]\ndir = \"~/nonexistent_vt_test_dir/../../../tmp/vibeterm_victim_should_not_exist\"\n",
+    )
+    .unwrap();
+
+    let resolved = vibeterm_config::clipboard_images_dir().expect("falls back to default");
+    assert!(
+        !resolved.ends_with("vibeterm_victim_should_not_exist"),
+        "traversal must not resolve to victim path: {resolved:?}"
+    );
+    assert!(!victim.exists(), "victim dir must not be created");
+}
+
+#[test]
+fn clipboard_images_dir_resolves_relative_path_against_config_dir() {
+    let _lock = CFG_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let cfg = IsolatedConfigDir::new();
+
+    std::fs::write(
+        cfg.path().join("env.toml"),
+        "[clipboard_images]\ndir = \"custom-clips/sub\"\n",
+    )
+    .unwrap();
+
+    let resolved = vibeterm_config::clipboard_images_dir().expect("resolve relative");
+    let expected = cfg.path().canonicalize().unwrap().join("custom-clips/sub");
+    assert_eq!(resolved, expected);
+    assert!(resolved.is_dir());
+}

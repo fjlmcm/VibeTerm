@@ -8,7 +8,7 @@
 //   - 反斜杠是路径分隔符而非转义符,计入安全字符
 //   - 需要引号时用双引号 —— pwsh / powershell / cmd 三者都认;
 //     POSIX 单引号 cmd 完全不认、`'\''` 转义 PowerShell 也不认。
-//     Windows 文件名不可能含 `"`(NTFS 非法字符),无需内部转义。
+//   - 转义 PowerShell 双引号内元字符(` → ``, $ → `$, " → `"),防子表达式注入(如 foo$(calc).txt)。
 //   - 多个路径用空格分隔
 
 import { isWindowsPlatform } from "../keybindings";
@@ -20,7 +20,7 @@ const SAFE_CHARS_WIN = /^[A-Za-z0-9_\-.\\/:@+,=~]+$/;
 export function shellQuoteOne(path: string): string {
   if (isWindowsPlatform()) {
     if (SAFE_CHARS_WIN.test(path)) return path;
-    return `"${path}"`;
+    return `"${path.replace(/[`$"]/g, "`$&")}"`;
   }
   if (SAFE_CHARS_POSIX.test(path)) return path;
   // POSIX 单引号转义:foo'bar → 'foo'\''bar'

@@ -39,16 +39,22 @@ export const Titlebar: Component<TitlebarProps> = (props) => {
   };
 
   // onCleanup 在同步上下文注册(await 之后注册会被 Solid 丢弃);句柄在 await 后赋值。
+  let disposed = false;
   let unlisten: (() => void) | null = null;
   onCleanup(() => {
+    disposed = true;
     unlisten?.();
     unlisten = null;
   });
   onMount(async () => {
     await sync();
+    if (disposed) return;
     try {
       const fn = await win.onResized(() => sync());
-      if (typeof fn === "function") unlisten = fn;
+      if (typeof fn === "function") {
+        if (disposed) fn();
+        else unlisten = fn;
+      }
     } catch {
       /* mock 或 webview 未就绪时忽略 */
     }
@@ -160,7 +166,7 @@ const WinBtn: Component<{
   const [hover, setHover] = createSignal(false);
   return (
     <button
-      onClick={p.onClick}
+      onClick={() => p.onClick()}
       onMouseEnter={() => setHover(true)}
       onMouseLeave={() => setHover(false)}
       title={p.title}

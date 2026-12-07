@@ -83,7 +83,7 @@ _普通终端的功能一样不少,再加上专门为满屏 AI agent 做的状�
 
 ## 试试?
 
-支持 macOS 11+ 与 Windows,同一个包页。
+支持 macOS 13+ 与 Windows,同一个包页。
 
 **[下载 →](https://github.com/fjlmcm/VibeTerm/releases)** — macOS `.dmg` · Windows `.exe` / `.msi`.
 

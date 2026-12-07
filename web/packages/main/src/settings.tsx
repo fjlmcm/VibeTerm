@@ -6,16 +6,20 @@
 //   - 快捷键(Keys):只读列表(加录入)
 //   - AI CLI:detect + 状态 + PATH 修复一键复制
 
-import { For, Show, createSignal, createMemo, onMount, type Component } from "solid-js";
+import { For, Index, Show, createEffect, createSignal, createMemo, onMount, untrack, type Component } from "solid-js";
 import { ArrowLeft, Check, Eye, EyeOff, RotateCcw, RefreshCw, Trash2, Plus } from "lucide-solid";
 import { ipc, t, Titlebar, promptDisplayName, isMacPlatform, truncateGraphemes } from "@vibeterm/ui-core";
 import type { Theme, EnvFile, KeybindingsFile, CliStatus, PromptsFile, PromptEntry, PromptKind } from "@vibeterm/ipc-types";
+import { ConfirmDialog, PromptDialog } from "./dialogs";
 import { StatuslineTab } from "./settings-statusline";
 import { NotifyTab } from "./settings-notify";
 import { TerminalTab } from "./settings-terminal";
 import { AboutTab } from "./settings-about";
 import { UpdateTab } from "./settings-update";
 import { LanguageTab } from "./settings-language";
+
+const strArrayEq = (a: string[], b: string[]) =>
+  a.length === b.length && a.every((v, i) => v === b[i]);
 
 type Tab = "language" | "theme" | "terminal" | "env" | "keys" | "prompts" | "cli" | "privacy" | "statusline" | "notify" | "update" | "about";
 
@@ -29,9 +33,14 @@ export interface SettingsProps {
 }
 
 export const Settings: Component<SettingsProps> = (props) => {
-  const [tab, setTab] = createSignal<Tab>(props.initialTab ?? "theme");
+  const [tab, setTab] = createSignal<Tab>(untrack(() => props.initialTab) ?? "theme");
+  createEffect(() => {
+    if (props.initialTab) setTab(props.initialTab);
+  });
   return (
     <div
+      role="dialog"
+      aria-modal="true"
       data-testid="settings-panel"
       style={{
         position: "fixed",
@@ -53,7 +62,7 @@ export const Settings: Component<SettingsProps> = (props) => {
         right={
           <button
             data-testid="settings-back"
-            onClick={props.onClose}
+            onClick={() => props.onClose()}
             title={t("settings.back")}
             style={{
               display: "inline-flex",
@@ -264,6 +273,13 @@ const EnvTab: Component = () => {
   const [revealed, setRevealed] = createSignal<Set<string>>(new Set());
   const [savedAt, setSavedAt] = createSignal(0);
   const [saveErr, setSaveErr] = createSignal(false);
+  const [addPromptOpen, setAddPromptOpen] = createSignal(false);
+
+  const envKeys = createMemo<string[]>(
+    () => Object.keys(file()?.env ?? {}),
+    [],
+    { equals: strArrayEq },
+  );
 
   const reload = async () => {
     setFile(await ipc.getEnvFile().catch(() => null));
@@ -292,12 +308,13 @@ const EnvTab: Component = () => {
     setFile({ ...f, env });
   };
 
-  const addEnv = () => {
-    const k = prompt(t("settings.env.add_prompt"));
-    if (!k) return;
+  const commitAddEnv = (k: string) => {
+    setAddPromptOpen(false);
+    const key = k.trim();
+    if (!key) return;
     const f = file();
     if (!f) return;
-    setFile({ ...f, env: { ...f.env, [k]: "" } });
+    setFile({ ...f, env: { ...f.env, [key]: f.env[key] ?? "" } });
   };
 
   const updateProxy = (patch: Partial<NonNullable<EnvFile["proxy"]>>) => {
@@ -350,10 +367,10 @@ const EnvTab: Component = () => {
             <div style={sectionStyle()}>
               <div style={sectionHeaderStyle()}>
                 <span>{t("settings.env.section_env")}</span>
-                <button data-testid="env-add-btn" onClick={addEnv} style={btnStyle()}>{t("settings.env.add")}</button>
+                <button data-testid="env-add-btn" onClick={() => setAddPromptOpen(true)} style={btnStyle()}>{t("settings.env.add")}</button>
               </div>
-              <For each={Object.entries(f().env)}>
-                {([k, v]) => {
+              <For each={envKeys()}>
+                {(k) => {
                   const isRevealed = createMemo(() => revealed().has(k));
                   return (
                     <div data-testid={`env-row-${k}`} style={rowStyle()}>
@@ -361,7 +378,7 @@ const EnvTab: Component = () => {
                       <input
                         data-testid={`env-input-${k}`}
                         type={isRevealed() ? "text" : "password"}
-                        value={v}
+                        value={file()?.env[k] ?? ""}
                         onInput={(e) => updateEnv(k, e.currentTarget.value)}
                         style={inputStyle()}
                       />
@@ -375,7 +392,7 @@ const EnvTab: Component = () => {
                   );
                 }}
               </For>
-              <Show when={Object.keys(f().env).length === 0}>
+              <Show when={envKeys().length === 0}>
                 <div style={{ "font-size": "12px", color: "var(--color-text-2)", padding: "8px" }}>
                   {t("settings.env.empty")}
                 </div>
@@ -401,6 +418,16 @@ const EnvTab: Component = () => {
           </>
         )}
       </Show>
+      <Show when={addPromptOpen()}>
+        <PromptDialog
+          testid="env-add-dialog"
+          message={t("settings.env.add_prompt")}
+          placeholder="ANTHROPIC_API_KEY"
+          submitLabel={t("prompts.add")}
+          onCancel={() => setAddPromptOpen(false)}
+          onSubmit={commitAddEnv}
+        />
+      </Show>
     </div>
   );
 };
@@ -424,6 +451,7 @@ const KeysTab: Component = () => {
   const [recording, setRecording] = createSignal<number | null>(null); // 录入中的行 idx
   const [savedAt, setSavedAt] = createSignal(0);
   const [saveErr, setSaveErr] = createSignal(false);
+  const [confirmResetOpen, setConfirmResetOpen] = createSignal(false);
   // 双击修饰键检测 — 300ms 内连按两次同一修饰键识别为 DoubleTap
   const DOUBLE_TAP_MS = 300;
   let lastModTap: { key: string; t: number } | null = null;
@@ -447,17 +475,18 @@ const KeysTab: Component = () => {
   };
 
   const captureKey = (e: KeyboardEvent, i: number) => {
+    if (e.isComposing || e.keyCode === 229) return;
     e.preventDefault();
     e.stopPropagation();
     if (e.key === "Escape") {
       setRecording(null);
       return;
     }
+    const isMac = isMacPlatform();
     // 双击修饰键识别 (DoubleTap+Mod / +Control / +Shift / +Alt)
     if (["Meta", "Control", "Shift", "Alt"].includes(e.key) && !e.repeat) {
       const now = Date.now();
       if (lastModTap && lastModTap.key === e.key && now - lastModTap.t < DOUBLE_TAP_MS) {
-        const isMac = isMacPlatform();
         const tag =
           e.key === "Meta" ? (isMac ? "Mod" : "Meta") :
           e.key === "Control" ? (isMac ? "Control" : "Mod") :
@@ -469,9 +498,15 @@ const KeysTab: Component = () => {
       lastModTap = { key: e.key, t: now };
       return;
     }
-    // 组装 "Mod+Shift+K" 风格 chord
+    // 组装 "Mod+Shift+K" 风格 chord,区分 Mod 与平台次修饰键(Mac: Control / 非Mac: Meta)
     const parts: string[] = [];
-    if (e.metaKey || e.ctrlKey) parts.push("Mod");
+    if (isMac) {
+      if (e.metaKey) parts.push("Mod");
+      if (e.ctrlKey) parts.push("Control");
+    } else {
+      if (e.ctrlKey) parts.push("Mod");
+      if (e.metaKey) parts.push("Meta");
+    }
     if (e.shiftKey) parts.push("Shift");
     if (e.altKey) parts.push("Alt");
     let key = e.key;
@@ -480,16 +515,20 @@ const KeysTab: Component = () => {
     writeKeys(i, parts.join("+"));
   };
 
-  const reset = (i: number) => {
+  const reset = async (i: number) => {
     // 简单 reset:重新加载,丢未保存改动
     setRecording(null);
-    ipc.getKeybindings().then((f) => {
-      const fresh = file();
-      if (!fresh) return;
-      const bindings = [...fresh.bindings];
-      bindings[i] = f.bindings[i] ?? bindings[i];
-      setFile({ ...fresh, bindings });
-    }).catch((e) => console.error("[settings] reset keybinding failed", e));
+    try {
+      const f = await ipc.getKeybindings();
+      setFile((fresh) => {
+        if (!fresh) return fresh;
+        const bindings = [...fresh.bindings];
+        bindings[i] = f.bindings[i] ?? bindings[i];
+        return { ...fresh, bindings };
+      });
+    } catch (e) {
+      console.error("[settings] reset keybinding failed", e);
+    }
   };
 
   const save = async () => {
@@ -508,8 +547,8 @@ const KeysTab: Component = () => {
 
   // 删 keybindings.toml 让默认值生效, 主要兜底 "用户之前 save 过自定义,
   // 后续默认值改了拿不到新默认" 的场景.
-  const resetAll = async () => {
-    if (!confirm(t("settings.keys.reset_all_confirm"))) return;
+  const doResetAll = async () => {
+    setConfirmResetOpen(false);
     try {
       const fresh = await ipc.resetKeybindings();
       setFile(fresh);
@@ -524,7 +563,7 @@ const KeysTab: Component = () => {
       <div style={{ display: "flex", "align-items": "center", "justify-content": "space-between", "margin-bottom": "12px" }}>
         <h3 style={{ margin: 0, "font-size": "14px" }}>{t("settings.keys.title")}</h3>
         <div style={{ display: "flex", gap: "6px" }}>
-          <button data-testid="keys-reset-all-btn" onClick={resetAll} style={btnStyle()} title={t("settings.keys.reset_all")}>
+          <button data-testid="keys-reset-all-btn" onClick={() => setConfirmResetOpen(true)} style={btnStyle()} title={t("settings.keys.reset_all")}>
             <span style={{ display: "flex", "align-items": "center", gap: "4px" }}>
               <RotateCcw size={11} />
               {t("settings.keys.reset_all")}
@@ -570,8 +609,8 @@ const KeysTab: Component = () => {
                   }
                 >
                   <input
+                    ref={(el) => queueMicrotask(() => el.focus())}
                     data-testid={`keys-capture-${b.command}`}
-                    autofocus
                     readonly
                     value={t("settings.keys.recording")}
                     onKeyDown={(e) => captureKey(e, i())}
@@ -589,7 +628,7 @@ const KeysTab: Component = () => {
                 <button data-testid={`keys-record-${b.command}`} onClick={() => startRecord(i())} style={btnStyle()} title={t("settings.keys.record")}>
                   {t("settings.keys.record")}
                 </button>
-                <button data-testid={`keys-reset-${b.command}`} onClick={() => reset(i())} style={btnStyle()} title={t("settings.keys.reset")}>
+                <button data-testid={`keys-reset-${b.command}`} onClick={() => void reset(i())} style={btnStyle()} title={t("settings.keys.reset")}>
                   <RotateCcw size={11} />
                 </button>
               </div>
@@ -597,35 +636,83 @@ const KeysTab: Component = () => {
           </For>
         )}
       </Show>
+      <Show when={confirmResetOpen()}>
+        <ConfirmDialog
+          testid="keys-reset-all-dialog"
+          message={t("settings.keys.reset_all_confirm")}
+          confirmLabel={t("settings.keys.reset_all")}
+          danger
+          onCancel={() => setConfirmResetOpen(false)}
+          onConfirm={() => void doResetAll()}
+        />
+      </Show>
     </div>
   );
 };
 
 // ---- Prompts tab ----
 // 区分 agent 类 (LLM 提问) / terminal 类 (shell 命令片段). 新增/编辑/删除.
+interface PromptDraft {
+  origId: string;
+  id: string;
+  name: string;
+  content: string;
+}
+
 const PromptsTab: Component = () => {
   const [file, setFile] = createSignal<PromptsFile | null>(null);
   const [activeKind, setActiveKind] = createSignal<PromptKind>("agent");
-  const [editingId, setEditingId] = createSignal<string | null>(null);
+  const [draft, setDraft] = createSignal<PromptDraft | null>(null);
   const [savedAt, setSavedAt] = createSignal(0);
   const [saveErr, setSaveErr] = createSignal(false);
+  const [pendingDelete, setPendingDelete] = createSignal<PromptEntry | null>(null);
+  const [confirmResetOpen, setConfirmResetOpen] = createSignal(false);
 
   onMount(async () => {
     setFile(await ipc.getPrompts().catch(() => ({ schema_version: 1, prompts: [] })));
   });
 
-  const promptsOfKind = (kind: PromptKind) =>
-    (file()?.prompts ?? []).filter((p) => (p.kind ?? "agent") === kind);
+  const promptsOfKind = createMemo(() => {
+    const kind = activeKind();
+    return (file()?.prompts ?? []).filter((p) => (p.kind ?? "agent") === kind);
+  });
 
-  const updatePrompt = (id: string, patch: Partial<PromptEntry>) => {
+  const startEdit = (p: PromptEntry) => {
+    setDraft({ origId: p.id, id: p.id, name: p.name, content: p.content });
+  };
+
+  const applyDraftToFile = (f: PromptsFile, d: PromptDraft): PromptsFile => {
+    const nextId = d.id.trim() || d.origId;
+    return {
+      ...f,
+      prompts: f.prompts.map((p) =>
+        p.id === d.origId ? { ...p, id: nextId, name: d.name, content: d.content } : p,
+      ),
+    };
+  };
+
+  const commitDraft = () => {
+    const d = draft();
     const f = file();
-    if (!f) return;
-    setFile({ ...f, prompts: f.prompts.map((p) => (p.id === id ? { ...p, ...patch } : p)) });
+    if (d && f) {
+      setFile(applyDraftToFile(f, d));
+    }
+    setDraft(null);
+  };
+
+  const cancelDraft = () => {
+    setDraft(null);
+  };
+
+  const patchDraft = (patch: Partial<Pick<PromptDraft, "id" | "name" | "content">>) => {
+    setDraft((cur) => (cur ? { ...cur, ...patch } : cur));
   };
 
   const addPrompt = () => {
-    const f = file();
-    if (!f) return;
+    const base = file();
+    if (!base) return;
+    const curDraft = draft();
+    const f = curDraft ? applyDraftToFile(base, curDraft) : base;
     // 生成唯一 id
     let i = 1;
     while (f.prompts.find((p) => p.id === `new-${i}`)) i++;
@@ -638,38 +725,46 @@ const PromptsTab: Component = () => {
       shortcut: null,
     };
     setFile({ ...f, prompts: [...f.prompts, next] });
-    setEditingId(id);
+    setDraft({ origId: id, id, name: id, content: next.content });
   };
 
-  const deletePrompt = (p: PromptEntry) => {
-    if (!confirm(t("prompts.confirm_delete", { name: p.name }))) return;
+  const confirmDeletePrompt = () => {
+    const target = pendingDelete();
+    setPendingDelete(null);
+    if (!target) return;
     const f = file();
     if (!f) return;
-    setFile({ ...f, prompts: f.prompts.filter((x) => x.id !== p.id) });
+    if (draft()?.origId === target.id) setDraft(null);
+    setFile({ ...f, prompts: f.prompts.filter((x) => x.id !== target.id) });
   };
 
   const save = async () => {
-    const f = file();
-    if (!f) return;
+    const base = file();
+    if (!base) return;
+    const curDraft = draft();
+    const f = curDraft ? applyDraftToFile(base, curDraft) : base;
+    if (curDraft) {
+      setFile(f);
+      setDraft(null);
+    }
     try {
       await ipc.savePrompts(f);
       setSaveErr(false);
       setSavedAt(Date.now());
       setTimeout(() => setSavedAt(0), 3000);
-      setEditingId(null);
     } catch (e) {
       console.error("[settings] save prompts failed", e);
       setSaveErr(true);
     }
   };
 
-  const resetAll = async () => {
-    if (!confirm(t("prompts.reset_all_confirm"))) return;
+  const doResetAll = async () => {
+    setConfirmResetOpen(false);
     try {
       const fresh = await ipc.resetPrompts();
       setFile(fresh);
       setSavedAt(Date.now());
-      setEditingId(null);
+      setDraft(null);
     } catch (e) {
       console.error("[settings] reset prompts failed", e);
     }
@@ -680,7 +775,7 @@ const PromptsTab: Component = () => {
       <div style={{ display: "flex", "align-items": "center", "justify-content": "space-between", "margin-bottom": "12px" }}>
         <h3 style={{ margin: 0, "font-size": "14px" }}>{t("prompts.title")}</h3>
         <div style={{ display: "flex", gap: "6px" }}>
-          <button data-testid="prompts-reset-all-btn" onClick={resetAll} style={btnStyle()} title={t("prompts.reset_all")}>
+          <button data-testid="prompts-reset-all-btn" onClick={() => setConfirmResetOpen(true)} style={btnStyle()} title={t("prompts.reset_all")}>
             <span style={{ display: "flex", "align-items": "center", gap: "4px" }}>
               <RotateCcw size={11} />
               {t("prompts.reset_all")}
@@ -706,18 +801,19 @@ const PromptsTab: Component = () => {
       </div>
 
       <Show when={file()}>
-        <For each={promptsOfKind(activeKind())}>
+        <Index each={promptsOfKind()}>
           {(p) => (
             <PromptRow
-              prompt={p}
-              editing={editingId() === p.id}
-              onEdit={() => setEditingId(p.id)}
-              onUpdate={(patch) => updatePrompt(p.id, patch)}
-              onDelete={() => deletePrompt(p)}
-              onCommitEdit={() => setEditingId(null)}
+              prompt={p()}
+              draft={draft()?.origId === p().id ? draft()! : null}
+              onEdit={() => startEdit(p())}
+              onPatchDraft={patchDraft}
+              onDelete={() => setPendingDelete(p())}
+              onCommitEdit={commitDraft}
+              onCancelEdit={cancelDraft}
             />
           )}
-        </For>
+        </Index>
 
         <button
           data-testid="prompts-add-btn"
@@ -733,6 +829,30 @@ const PromptsTab: Component = () => {
           <Plus size={11} />
           {t("prompts.add")}
         </button>
+      </Show>
+
+      <Show when={pendingDelete()}>
+        {(target) => (
+          <ConfirmDialog
+            testid="prompts-delete-dialog"
+            message={t("prompts.confirm_delete", { name: target().name })}
+            confirmLabel={t("prompts.delete")}
+            danger
+            onCancel={() => setPendingDelete(null)}
+            onConfirm={confirmDeletePrompt}
+          />
+        )}
+      </Show>
+
+      <Show when={confirmResetOpen()}>
+        <ConfirmDialog
+          testid="prompts-reset-all-dialog"
+          message={t("prompts.reset_all_confirm")}
+          confirmLabel={t("prompts.reset_all")}
+          danger
+          onCancel={() => setConfirmResetOpen(false)}
+          onConfirm={() => void doResetAll()}
+        />
       </Show>
     </div>
   );
@@ -763,11 +883,12 @@ const KindToggle: Component<{ kind: PromptKind; active: PromptKind; onSelect: (k
 
 const PromptRow: Component<{
   prompt: PromptEntry;
-  editing: boolean;
+  draft: PromptDraft | null;
   onEdit: () => void;
-  onUpdate: (patch: Partial<PromptEntry>) => void;
+  onPatchDraft: (patch: Partial<Pick<PromptDraft, "id" | "name" | "content">>) => void;
   onDelete: () => void;
   onCommitEdit: () => void;
+  onCancelEdit: () => void;
 }> = (p) => {
   return (
     <div
@@ -781,7 +902,7 @@ const PromptRow: Component<{
       }}
     >
       <Show
-        when={p.editing}
+        when={p.draft}
         fallback={
           <div style={{ display: "flex", "align-items": "center", "justify-content": "space-between", gap: "8px" }}>
             <div style={{ flex: 1, overflow: "hidden" }}>
@@ -790,43 +911,64 @@ const PromptRow: Component<{
                 {truncateGraphemes(p.prompt.content.replace(/\n/g, " ⏎ "), 100)}
               </div>
             </div>
-            <button onClick={p.onEdit} style={btnStyle()} title={t("prompts.edit")}>
+            <button onClick={() => p.onEdit()} style={btnStyle()} title={t("prompts.edit")}>
               {t("prompts.edit")}
             </button>
-            <button onClick={p.onDelete} style={btnStyle()} title={t("prompts.delete")}>
+            <button onClick={() => p.onDelete()} style={btnStyle()} title={t("prompts.delete")}>
               <Trash2 size={11} />
             </button>
           </div>
         }
       >
-        <div style={{ display: "grid", "grid-template-columns": "80px 1fr", gap: "6px", "align-items": "center" }}>
-          <label style={{ "font-size": "11px", color: "var(--color-text-2)" }}>{t("prompts.id")}</label>
-          <input
-            value={p.prompt.id}
-            onInput={(e) => p.onUpdate({ id: e.currentTarget.value })}
-            style={inputStyle()}
-          />
-          <label style={{ "font-size": "11px", color: "var(--color-text-2)" }}>{t("prompts.name")}</label>
-          <input
-            value={p.prompt.name}
-            onInput={(e) => p.onUpdate({ name: e.currentTarget.value })}
-            style={inputStyle()}
-          />
-          <label style={{ "font-size": "11px", color: "var(--color-text-2)", "align-self": "flex-start", "padding-top": "4px" }}>{t("prompts.content")}</label>
-          <textarea
-            value={p.prompt.content}
-            onInput={(e) => p.onUpdate({ content: e.currentTarget.value })}
-            rows={4}
-            style={{ ...inputStyle(), "font-family": "monospace", resize: "vertical" }}
-          />
-          <div></div>
-          <div style={{ "font-size": "10px", color: "var(--color-text-2)" }}>{t("prompts.cursor_hint")}</div>
-        </div>
-        <div style={{ display: "flex", "justify-content": "flex-end", gap: "4px", "margin-top": "6px" }}>
-          <button onClick={p.onCommitEdit} style={btnStyle()}>
-            {t("dialog.cancel")}
-          </button>
-        </div>
+        {(d) => (
+          <>
+            <div style={{ display: "grid", "grid-template-columns": "80px 1fr", gap: "6px", "align-items": "center" }}>
+              <label style={{ "font-size": "11px", color: "var(--color-text-2)" }}>{t("prompts.id")}</label>
+              <input
+                value={d().id}
+                onInput={(e) => p.onPatchDraft({ id: e.currentTarget.value })}
+                onKeyDown={(e) => {
+                  if (e.isComposing || e.keyCode === 229) return;
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    p.onCommitEdit();
+                  }
+                }}
+                style={inputStyle()}
+              />
+              <label style={{ "font-size": "11px", color: "var(--color-text-2)" }}>{t("prompts.name")}</label>
+              <input
+                value={d().name}
+                onInput={(e) => p.onPatchDraft({ name: e.currentTarget.value })}
+                onKeyDown={(e) => {
+                  if (e.isComposing || e.keyCode === 229) return;
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    p.onCommitEdit();
+                  }
+                }}
+                style={inputStyle()}
+              />
+              <label style={{ "font-size": "11px", color: "var(--color-text-2)", "align-self": "flex-start", "padding-top": "4px" }}>{t("prompts.content")}</label>
+              <textarea
+                value={d().content}
+                onInput={(e) => p.onPatchDraft({ content: e.currentTarget.value })}
+                rows={4}
+                style={{ ...inputStyle(), "font-family": "monospace", resize: "vertical" }}
+              />
+              <div />
+              <div style={{ "font-size": "10px", color: "var(--color-text-2)" }}>{t("prompts.cursor_hint")}</div>
+            </div>
+            <div style={{ display: "flex", "justify-content": "flex-end", gap: "4px", "margin-top": "6px" }}>
+              <button onClick={() => p.onCancelEdit()} style={btnStyle()}>
+                {t("dialog.cancel")}
+              </button>
+              <button onClick={() => p.onCommitEdit()} style={btnStyle()}>
+                {t("prompts.save")}
+              </button>
+            </div>
+          </>
+        )}
       </Show>
     </div>
   );
@@ -896,6 +1038,7 @@ const PrivacyTab: Component = () => {
   const [saving, setSaving] = createSignal(false);
   const [cleared, setCleared] = createSignal<number | null>(null);
   const [resolved, setResolved] = createSignal<string>("");
+  const [confirmClearOpen, setConfirmClearOpen] = createSignal(false);
 
   const refresh = async () => {
     try {
@@ -953,7 +1096,7 @@ const PrivacyTab: Component = () => {
     <div data-testid="settings-privacy" style={{ display: "flex", "flex-direction": "column", gap: "16px" }}>
       <div style={sectionStyle()}>
         <div style={sectionHeaderStyle()}>{t("privacy.clipboard_images.title")}</div>
-        <p style={{ "font-size": "12px", color: "var(--color-text-2)", margin: "0 0 12px 0", "line-height": 1.5 }}>
+        <p style={{ "font-size": "12px", color: "var(--color-text-2)", margin: "0 0 12px 0", "line-height": "1.5" }}>
           {t("settings.privacy.desc")}
         </p>
 
@@ -1022,18 +1165,27 @@ const PrivacyTab: Component = () => {
           <button
             data-testid="privacy-clear"
             style={btnStyle()}
-            onClick={async () => {
-              if (!confirm(t("settings.privacy.clear_confirm"))) return;
-              try {
-                setCleared(await ipc.clearClipboardImages());
-              } catch (e) {
-                console.error("clearClipboardImages failed", e);
-              }
-            }}
+            onClick={() => setConfirmClearOpen(true)}
           >
             <Trash2 size={12} /> {t("settings.privacy.clear_all")}
           </button>
         </div>
+        <Show when={confirmClearOpen()}>
+          <ConfirmDialog
+            testid="privacy-clear-dialog"
+            message={t("settings.privacy.clear_confirm")}
+            confirmLabel={t("settings.privacy.clear_all")}
+            danger
+            onCancel={() => setConfirmClearOpen(false)}
+            onConfirm={() => {
+              setConfirmClearOpen(false);
+              void ipc
+                .clearClipboardImages()
+                .then((n) => setCleared(n))
+                .catch((e) => console.error("clearClipboardImages failed", e));
+            }}
+          />
+        </Show>
         <Show when={cleared() !== null}>
           <div
             data-testid="privacy-cleared-toast"

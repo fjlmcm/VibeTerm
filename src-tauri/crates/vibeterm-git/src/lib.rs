@@ -17,7 +17,14 @@ use std::process::Stdio;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
+
+/// `git diff` 输出字节上限(与上层截断阈值对齐),防止超大 diff 在 Rust 侧无限缓冲撑爆内存。
+pub const MAX_DIFF_BYTES: usize = 2_000_000;
+
+/// 单次 `git` 子进程硬超时,避免挂起的 git 进程永久阻塞轮询或 IPC。
+const GIT_CMD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 #[derive(Debug, Error)]
 pub enum GitError {
@@ -212,8 +219,13 @@ pub async fn add_worktree(
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     run_git(repo_path, &arg_refs).await?;
 
-    // 找回这条新 worktree:用 canonicalize 匹配,处理 git 输出可能用绝对路径
-    let canon_new = std::fs::canonicalize(new_path).unwrap_or_else(|_| new_path.to_path_buf());
+    // 找回这条新 worktree:相对路径按 repo_path 解析后再 canonicalize,处理 git 输出的绝对路径
+    let resolved_new = if new_path.is_absolute() {
+        new_path.to_path_buf()
+    } else {
+        repo_path.join(new_path)
+    };
+    let canon_new = std::fs::canonicalize(&resolved_new).unwrap_or(resolved_new);
     let list = list_worktrees(repo_path).await?;
     list.into_iter()
         .find(|e| {
@@ -324,9 +336,15 @@ pub enum DiffSource {
     VsRef(String),
 }
 
-/// 生成 unified diff 文本(`--no-color`,前端自行解析渲染)。纯只读,零侵入。
+/// 生成 unified diff 文本(`--no-color --no-ext-diff --no-textconv`,前端自行解析渲染)。
+/// 禁用外部 diff / textconv 防止恶意仓库配置执行任意命令;stdout 限额读取避免内存膨胀。
 pub async fn diff(worktree_path: &Path, source: &DiffSource) -> Result<String, GitError> {
-    let mut args: Vec<String> = vec!["diff".into(), "--no-color".into()];
+    let mut args: Vec<String> = vec![
+        "diff".into(),
+        "--no-color".into(),
+        "--no-ext-diff".into(),
+        "--no-textconv".into(),
+    ];
     match source {
         DiffSource::Unstaged => {}
         DiffSource::Staged => args.push("--cached".into()),
@@ -338,7 +356,7 @@ pub async fn diff(worktree_path: &Path, source: &DiffSource) -> Result<String, G
     // "--" 隔开,避免任何后续被当选项
     args.push("--".into());
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    run_git(worktree_path, &arg_refs).await
+    run_git_bounded(worktree_path, &arg_refs, MAX_DIFF_BYTES).await
 }
 
 /// 推断默认基准分支:依次试 `origin/HEAD` 指向、`main`、`master`、`develop`。找不到返回 None。
@@ -371,14 +389,14 @@ pub async fn default_base_ref(worktree_path: &Path) -> Option<String> {
 // ---- 内部 ----
 
 async fn run_git(cwd: &Path, args: &[&str]) -> Result<String, GitError> {
-    let output = Command::new("git")
+    let child = Command::new("git")
         .args(args)
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
-        .await
+        .kill_on_drop(true)
+        .spawn()
         .map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 GitError::GitNotFound
@@ -386,6 +404,18 @@ async fn run_git(cwd: &Path, args: &[&str]) -> Result<String, GitError> {
                 GitError::Io(e)
             }
         })?;
+
+    let output = tokio::time::timeout(GIT_CMD_TIMEOUT, child.wait_with_output())
+        .await
+        .map_err(|_| {
+            GitError::CommandFailed(format!(
+                "git {} (cwd={:?}): timed out after {}s",
+                args.join(" "),
+                cwd,
+                GIT_CMD_TIMEOUT.as_secs()
+            ))
+        })?
+        .map_err(GitError::Io)?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -397,6 +427,79 @@ async fn run_git(cwd: &Path, args: &[&str]) -> Result<String, GitError> {
         )));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// 带 stdout 字节上限的 git 执行器:最多读 `max_bytes + 1` 字节(保留超限信号供调用方设 truncated),
+/// 超限立即 kill 子进程并回收,避免大 diff 撑爆内存或 pipe 死锁。
+async fn run_git_bounded(cwd: &Path, args: &[&str], max_bytes: usize) -> Result<String, GitError> {
+    let mut child = Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                GitError::GitNotFound
+            } else {
+                GitError::Io(e)
+            }
+        })?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| GitError::Io(std::io::Error::other("missing git stdout pipe")))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| GitError::Io(std::io::Error::other("missing git stderr pipe")))?;
+
+    let limit = max_bytes.saturating_add(1) as u64;
+    let work = async {
+        // 并发排空 stderr(限 64KB),避免 stdout/stderr 双管写满死锁
+        let err_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = stderr.take(64 * 1024).read_to_end(&mut buf).await;
+            buf
+        });
+
+        let mut out_buf = Vec::new();
+        stdout.take(limit).read_to_end(&mut out_buf).await?;
+
+        if out_buf.len() > max_bytes {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            err_task.abort();
+            return Ok(String::from_utf8_lossy(&out_buf).into_owned());
+        }
+
+        let status = child.wait().await?;
+        let err_buf = err_task.await.unwrap_or_default();
+        if !status.success() {
+            let stderr_s = String::from_utf8_lossy(&err_buf).trim().to_string();
+            return Err(GitError::CommandFailed(format!(
+                "git {} (cwd={:?}): {}",
+                args.join(" "),
+                cwd,
+                stderr_s
+            )));
+        }
+        Ok(String::from_utf8_lossy(&out_buf).into_owned())
+    };
+
+    tokio::time::timeout(GIT_CMD_TIMEOUT, work)
+        .await
+        .map_err(|_| {
+            GitError::CommandFailed(format!(
+                "git {} (cwd={:?}): timed out after {}s",
+                args.join(" "),
+                cwd,
+                GIT_CMD_TIMEOUT.as_secs()
+            ))
+        })?
 }
 
 #[cfg(test)]

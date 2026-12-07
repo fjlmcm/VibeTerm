@@ -21,6 +21,8 @@ import {
   t,
   theme as themeMod,
   menuClampRef,
+  initKeybindings,
+  createKeybindingDispatcher,
   SplitView,
   singleLeaf,
   splitLeaf,
@@ -52,6 +54,7 @@ function FloatingApp() {
   // 主窗 + 浮窗都从同一处读写,自然同步。
   const tree = (): SplitNode | null => task()?.split_tree ?? null;
   const writeTree = (next: SplitNode) => {
+    setTask((prev) => (prev ? { ...prev, split_tree: next } : prev));
     ipc.setTaskSplitTree(taskId, next).catch((e) =>
       console.error("[floating] setTaskSplitTree failed", e),
     );
@@ -111,12 +114,55 @@ function FloatingApp() {
 
   // onMount 内 await 之后注册的 onCleanup 会被 Solid 丢弃,故在同步上下文注册,
   // 句柄在 await 后逐个推入。
+  let disposed = false;
   const unlisteners: (() => void)[] = [];
   onCleanup(() => {
+    disposed = true;
     for (const off of unlisteners.splice(0)) off();
   });
 
+  // 全局快捷键 → 拉主窗口前台 + 触发 action
+  // 本地快捷键:split_horizontal/new_terminal / split_vertical / close_terminal/close_split
+  // 走 keybindings.toml dispatcher(自动区分 macOS Cmd vs Ctrl + IME 组合态守门)。
+  const floatingDispatcher = createKeybindingDispatcher({
+    command_palette: () => {
+      ipc.invokeGlobalAction("command_palette").catch(console.error);
+    },
+    new_task: () => {
+      ipc.invokeGlobalAction("new_task").catch(console.error);
+    },
+    next_task: () => {
+      ipc.invokeGlobalAction("next_task").catch(console.error);
+    },
+    prev_task: () => {
+      ipc.invokeGlobalAction("prev_task").catch(console.error);
+    },
+    open_settings: () => {
+      ipc.invokeGlobalAction("open_settings").catch(console.error);
+    },
+    split_horizontal: () => splitCurrent("h"),
+    new_terminal: () => splitCurrent("h"),
+    split_vertical: () => splitCurrent("v"),
+    close_terminal: () => closeCurrentSlot(),
+    close_split: () => closeCurrentSlot(),
+  });
+
+  const onKey = (e: KeyboardEvent) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === "Escape" && ctxMenu()) {
+      e.preventDefault();
+      e.stopPropagation();
+      setCtxMenu(null);
+      return;
+    }
+    floatingDispatcher(e);
+  };
+  window.addEventListener("keydown", onKey);
+  onCleanup(() => window.removeEventListener("keydown", onKey));
+
   onMount(async () => {
+    await initKeybindings();
+
     try {
       const cfg = await ipc.getConfig();
       const th = await ipc.getTheme(cfg.active_theme);
@@ -125,37 +171,6 @@ function FloatingApp() {
     } catch (e) {
       console.error("[floating] config/theme load failed", e);
     }
-
-    // 全局快捷键 → 拉主窗口前台 + 触发 action
-    // 本地快捷键:Cmd+T 新建 / Cmd+W 关闭 / Cmd+D 水平 / Cmd+Shift+D 垂直
-    const onKey = (e: KeyboardEvent) => {
-      const mod = e.metaKey || e.ctrlKey;
-      if (!mod) return;
-      if (e.key === "k") {
-        e.preventDefault();
-        ipc.invokeGlobalAction("command_palette").catch(console.error);
-      } else if (e.key === "n") {
-        e.preventDefault();
-        ipc.invokeGlobalAction("new_task").catch(console.error);
-      } else if (e.shiftKey && (e.key === "]" || e.key === "[")) {
-        e.preventDefault();
-        ipc.invokeGlobalAction(e.key === "]" ? "next_task" : "prev_task").catch(console.error);
-      } else if (e.key === ",") {
-        e.preventDefault();
-        ipc.invokeGlobalAction("open_settings").catch(console.error);
-      } else if (e.key === "t" || e.key === "T") {
-        e.preventDefault();
-        splitCurrent("h"); // Cmd+T = 在当前 slot 水平分屏新终端
-      } else if (e.key === "w" || e.key === "W") {
-        e.preventDefault();
-        closeCurrentSlot();
-      } else if (e.key === "d" || e.key === "D") {
-        e.preventDefault();
-        splitCurrent(e.shiftKey ? "v" : "h");
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    unlisteners.push(() => window.removeEventListener("keydown", onKey));
 
     const applyTask = (t: TaskDto) => {
       setTask(t);
@@ -189,8 +204,55 @@ function FloatingApp() {
       themeMod.applyShellTheme(th);
       setTheme(th);
     });
-    unlisteners.push(off, offTheme);
+    if (disposed) {
+      off();
+      offTheme();
+    } else {
+      unlisteners.push(off, offTheme);
+    }
   });
+
+  const statusDotStyle = () => {
+    const s = task()?.status;
+    if (s === "waiting_input") {
+      return {
+        background: "var(--color-status-waiting)",
+        "box-shadow": "0 0 8px var(--color-status-waiting)",
+        animation: "vibeterm-breath 2s infinite",
+        border: "none",
+      };
+    }
+    if (s === "running") {
+      return {
+        background: "var(--color-status-running)",
+        "box-shadow": "0 0 5px var(--color-status-running)",
+        animation: undefined,
+        border: "none",
+      };
+    }
+    if (s === "done") {
+      return {
+        background: "transparent",
+        "box-shadow": "none",
+        animation: undefined,
+        border: "2px solid var(--color-status-done, var(--color-accent))",
+      };
+    }
+    if (s === "stalled") {
+      return {
+        background: "transparent",
+        "box-shadow": "0 0 6px var(--color-status-stalled, #d97757)",
+        animation: "vibeterm-breath 3s infinite",
+        border: "2px solid var(--color-status-stalled, #d97757)",
+      };
+    }
+    return {
+      background: "var(--color-status-idle)",
+      "box-shadow": "none",
+      animation: undefined,
+      border: "none",
+    };
+  };
 
   createEffect(() => {
     document.title = `VibeTerm — ${task()?.name ?? "Floating"}`;
@@ -235,14 +297,9 @@ function FloatingApp() {
             width: "8px",
             height: "8px",
             "border-radius": "50%",
-            background:
-              task()?.status === "waiting_input"
-                ? "var(--color-status-waiting)"
-                : task()?.status === "running"
-                  ? "var(--color-status-running)"
-                  : "var(--color-status-idle)",
-            animation:
-              task()?.status === "waiting_input" ? "vibeterm-breath 2s infinite" : undefined,
+            "box-sizing": "border-box",
+            "flex-shrink": 0,
+            ...statusDotStyle(),
           }}
         />
         <strong>{task()?.name ?? `Task ${taskId}`}</strong>
@@ -381,6 +438,19 @@ function FloatingApp() {
         {(menu) => (
           // Portal + 视口夹取:浮窗窗口小,贴边右键时菜单不得伸出窗外被裁切。
           <Portal>
+            <div
+              data-testid="floating-ctx-backdrop"
+              onClick={() => setCtxMenu(null)}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                setCtxMenu(null);
+              }}
+              style={{
+                position: "fixed",
+                inset: 0,
+                "z-index": 10000,
+              }}
+            />
             <div
               data-testid="floating-ctx-menu"
               ref={menuClampRef(menu.x, menu.y)}

@@ -18,7 +18,7 @@
 //
 // 每个 profile card 自管 add-popover 状态. 没有右侧固定 catalog 列.
 
-import { For, Show, createMemo, createSignal, onCleanup, onMount, type Component, type JSX } from "solid-js";
+import { For, Show, createMemo, createSignal, onCleanup, onMount, untrack, type Component, type JSX } from "solid-js";
 import { GripVertical, Plus, RotateCcw, Search, Trash2, X } from "lucide-solid";
 import {
   DragDropProvider,
@@ -43,6 +43,10 @@ import type {
   TaskDto,
 } from "@vibeterm/ipc-types";
 import { statusLineItemDetail } from "@vibeterm/ipc-types";
+import { AlertDialog, ConfirmDialog, PromptDialog } from "./dialogs";
+
+const strArrayEq = (a: string[], b: string[]) =>
+  a.length === b.length && a.every((v, i) => v === b[i]);
 
 // solid-dnd 用 `use:sortable` directive, TS 需此声明保证类型识别
 declare module "solid-js" {
@@ -86,58 +90,70 @@ const MOCK_GIT: WorktreeStatus = {
   unstaged: 3,
   untracked: 1,
 };
-const MOCK_CLAUDE_SESSION: ClaudeSession = {
-  session_id: "preview",
-  stop_reason: null,
-  last_turn_id: null,
-  project_path: "/Users/example/dev",
-  model: "claude-opus-4-7",
-  context_tokens: 142000,
-  context_window: 1_000_000,
-  cache_5m_until_ms: Date.now() + 3.5 * 60_000,
-  cache_1h_until_ms: Date.now() + 42 * 60_000,
-  effort: "xhigh",
+const mockClaudeSession = (): ClaudeSession => {
+  const now = Date.now();
+  return {
+    session_id: "preview",
+    stop_reason: null,
+    last_turn_id: null,
+    project_path: "/Users/example/dev",
+    model: "claude-opus-4-7",
+    context_tokens: 142000,
+    context_window: 1_000_000,
+    cache_5m_until_ms: now + 3.5 * 60_000,
+    cache_1h_until_ms: now + 42 * 60_000,
+    effort: "xhigh",
+  };
 };
-const MOCK_CLAUDE_USAGE: UsageCache = {
-  five_hour: { utilization: 38, resets_at: new Date(Date.now() + 1.5 * 3600_000).toISOString() },
-  seven_day: { utilization: 19, resets_at: new Date(Date.now() + 4.5 * 86400_000).toISOString() },
-  seven_day_sonnet: { utilization: 12, resets_at: null },
-  seven_day_opus: { utilization: 28, resets_at: null },
-  seven_day_oauth_apps: null,
-  extra_usage: null,
+const mockClaudeUsage = (): UsageCache => {
+  const now = Date.now();
+  return {
+    five_hour: { utilization: 38, resets_at: new Date(now + 1.5 * 3600_000).toISOString() },
+    seven_day: { utilization: 19, resets_at: new Date(now + 4.5 * 86400_000).toISOString() },
+    seven_day_sonnet: { utilization: 12, resets_at: null },
+    seven_day_opus: { utilization: 28, resets_at: null },
+    seven_day_oauth_apps: null,
+    extra_usage: null,
+  };
 };
-const MOCK_CLAUDE_BLOCK: ActiveBlock = {
-  start_at_ms: Date.now() - 1.5 * 3600_000,
-  end_at_ms: Date.now() + 3.5 * 3600_000,
-  last_entry_at_ms: Date.now() - 60_000,
-  tokens_used: 280000,
-  elapsed_ms: 1.5 * 3600_000,
-  remaining_ms: 3.5 * 3600_000,
-  elapsed_pct: 30,
-  tokens_per_min_avg: 1500,
-  tokens_per_min_recent: 1800,
-  burn_rate_level: "normal",
+const mockClaudeBlock = (): ActiveBlock => {
+  const now = Date.now();
+  return {
+    start_at_ms: now - 1.5 * 3600_000,
+    end_at_ms: now + 3.5 * 3600_000,
+    last_entry_at_ms: now - 60_000,
+    tokens_used: 280000,
+    elapsed_ms: 1.5 * 3600_000,
+    remaining_ms: 3.5 * 3600_000,
+    elapsed_pct: 30,
+    tokens_per_min_avg: 1500,
+    tokens_per_min_recent: 1800,
+    burn_rate_level: "normal",
+  };
 };
-const MOCK_CODEX: CodexSnapshot = {
-  session_id: "preview",
-  task_completed: false,
-  last_turn_id: null,
-  cwd: "/Users/example/dev",
-  model: "gpt-5.5",
-  model_provider: "openai",
-  cli_version: "0.134.0",
-  context_tokens: 22000,
-  context_window: 258400,
-  // (22000 - 12000) / (258400 - 12000) * 100 ≈ 4.06
-  context_used_pct: 4.06,
-  // free 计划 2026-06 起为月度窗口 (30d=43200), 预览即所见.
-  primary_limit: { used_percent: 32, window_minutes: 43200, resets_at: Math.floor(Date.now() / 1000) + 18 * 86400 },
-  secondary_limit: null,
-  plan_type: "free",
-  updated_at_ms: Date.now(),
-  tokens_per_min_recent: 800,
-  burn_rate_level: "normal",
-  effort: "xhigh",
+const mockCodex = (): CodexSnapshot => {
+  const now = Date.now();
+  return {
+    session_id: "preview",
+    task_completed: false,
+    last_turn_id: null,
+    cwd: "/Users/example/dev",
+    model: "gpt-5.5",
+    model_provider: "openai",
+    cli_version: "0.134.0",
+    context_tokens: 22000,
+    context_window: 258400,
+    // (22000 - 12000) / (258400 - 12000) * 100 ≈ 4.06
+    context_used_pct: 4.06,
+    // free 计划 2026-06 起为月度窗口 (30d=43200), 预览即所见.
+    primary_limit: { used_percent: 32, window_minutes: 43200, resets_at: Math.floor(now / 1000) + 18 * 86400 },
+    secondary_limit: null,
+    plan_type: "free",
+    updated_at_ms: now,
+    tokens_per_min_recent: 800,
+    burn_rate_level: "normal",
+    effort: "xhigh",
+  };
 };
 
 type MockCtx = Parameters<(typeof WIDGETS)[string]>[1];
@@ -180,9 +196,9 @@ function mockCtxFor(profileKey: string): MockCtx {
       claudePlan: basePlan,
       prStatus: basePr,
       agentKind: () => "claude",
-      claudeSession: () => MOCK_CLAUDE_SESSION,
-      claudeUsage: () => MOCK_CLAUDE_USAGE,
-      claudeBlock: () => MOCK_CLAUDE_BLOCK,
+      claudeSession: mockClaudeSession,
+      claudeUsage: mockClaudeUsage,
+      claudeBlock: mockClaudeBlock,
       codexSnap: () => null,
       task: baseTask,
     };
@@ -199,7 +215,7 @@ function mockCtxFor(profileKey: string): MockCtx {
       claudeSession: () => null,
       claudeUsage: () => null,
       claudeBlock: () => null,
-      codexSnap: () => MOCK_CODEX,
+      codexSnap: mockCodex,
       task: baseTask,
     };
   }
@@ -233,6 +249,10 @@ export const StatuslineTab: Component<StatuslineTabProps> = (props) => {
   const [config, setConfig] = createSignal<StatusLineFile | null>(null);
   const [selected, setSelected] = createSignal<{ profile: string; idx: number } | null>(null);
   const [currentAgent, setCurrentAgent] = createSignal<string | null>(null);
+  const [addProfileOpen, setAddProfileOpen] = createSignal(false);
+  const [alertMessage, setAlertMessage] = createSignal<string | null>(null);
+  const [pendingDeleteProfile, setPendingDeleteProfile] = createSignal<string | null>(null);
+  const [confirmResetOpen, setConfirmResetOpen] = createSignal(false);
 
   const reload = async () => {
     try {
@@ -269,21 +289,24 @@ export const StatuslineTab: Component<StatuslineTabProps> = (props) => {
     }
   };
 
-  const profiles = createMemo<Array<[string, ProfileConfig]>>(() => {
-    const cfg = config();
-    if (!cfg) return [];
-    const known = new Set(PROFILE_ORDER_HINT);
-    const entries: Array<[string, ProfileConfig]> = [];
-    for (const k of PROFILE_ORDER_HINT) {
-      if (cfg.profiles[k]) entries.push([k, cfg.profiles[k]]);
-    }
-    const custom = Object.keys(cfg.profiles).filter((k) => !known.has(k)).sort();
-    for (const k of custom) {
-      const p = cfg.profiles[k];
-      if (p) entries.push([k, p]);
-    }
-    return entries;
-  });
+  const profileKeys = createMemo<string[]>(
+    () => {
+      const cfg = config();
+      if (!cfg) return [];
+      const known = new Set(PROFILE_ORDER_HINT);
+      const keys: string[] = [];
+      for (const k of PROFILE_ORDER_HINT) {
+        if (cfg.profiles[k]) keys.push(k);
+      }
+      const custom = Object.keys(cfg.profiles).filter((k) => !known.has(k)).sort();
+      for (const k of custom) {
+        if (cfg.profiles[k]) keys.push(k);
+      }
+      return keys;
+    },
+    [],
+    { equals: strArrayEq },
+  );
 
   const updateProfile = (key: string, profile: ProfileConfig) => {
     const cfg = config();
@@ -317,10 +340,9 @@ export const StatuslineTab: Component<StatuslineTabProps> = (props) => {
     if (!profile || fromIdx === toIdx) return;
     const items = [...profile.items];
     const [moved] = items.splice(fromIdx, 1);
-    const adjusted = toIdx > fromIdx ? toIdx - 1 : toIdx;
-    items.splice(adjusted, 0, moved);
+    items.splice(toIdx, 0, moved);
     updateProfile(profileKey, { ...profile, items });
-    setSelected({ profile: profileKey, idx: adjusted });
+    setSelected({ profile: profileKey, idx: toIdx });
   };
 
   const updateItemDetail = (profileKey: string, idx: number, patch: Partial<StatusLineItemDetail>) => {
@@ -335,13 +357,14 @@ export const StatuslineTab: Component<StatuslineTabProps> = (props) => {
     updateProfile(profileKey, { ...profile, items });
   };
 
-  const addCustomProfile = () => {
-    const key = prompt(t("statusbar.profile_prompt"));
+  const submitCustomProfile = (rawKey: string) => {
+    setAddProfileOpen(false);
+    const key = rawKey.trim();
     if (!key) return;
     const cfg = config();
     if (!cfg) return;
     if (cfg.profiles[key]) {
-      alert(t("statusbar.profile_exists", { key }));
+      setAlertMessage(t("statusbar.profile_exists", { key }));
       return;
     }
     const next = {
@@ -354,21 +377,27 @@ export const StatuslineTab: Component<StatuslineTabProps> = (props) => {
     void save(next);
   };
 
-  const deleteProfile = (key: string) => {
+  const requestDeleteProfile = (key: string) => {
     if (key === "default") {
-      alert(t("statusbar.cannot_delete_default"));
+      setAlertMessage(t("statusbar.cannot_delete_default"));
       return;
     }
-    if (!confirm(t("statusbar.delete_profile_confirm", { key }))) return;
-    const cfg = config();
-    if (!cfg) return;
-    const profiles = { ...cfg.profiles };
-    delete profiles[key];
-    void save({ ...cfg, profiles });
+    setPendingDeleteProfile(key);
   };
 
-  const resetDefault = async () => {
-    if (!confirm(t("statusbar.reset_confirm"))) return;
+  const confirmDeleteProfile = () => {
+    const key = pendingDeleteProfile();
+    setPendingDeleteProfile(null);
+    if (!key) return;
+    const cfg = config();
+    if (!cfg) return;
+    const nextProfiles = { ...cfg.profiles };
+    delete nextProfiles[key];
+    void save({ ...cfg, profiles: nextProfiles });
+  };
+
+  const doResetDefault = async () => {
+    setConfirmResetOpen(false);
     try {
       await ipc.saveStatusLineConfig({
         schema_version: 2,
@@ -439,7 +468,7 @@ export const StatuslineTab: Component<StatuslineTabProps> = (props) => {
     <div style={{ display: "flex", "flex-direction": "column", gap: "10px", height: "100%" }}>
       <div>
         <h3 style={{ margin: "0 0 4px 0", "font-size": "14px" }}>{t("statusbar.title")}</h3>
-        <div style={{ "font-size": "11px", color: "var(--color-text-2)", "line-height": 1.5 }}>
+        <div style={{ "font-size": "11px", color: "var(--color-text-2)", "line-height": "1.5" }}>
           {t("statusbar.description")}
         </div>
       </div>
@@ -456,15 +485,15 @@ export const StatuslineTab: Component<StatuslineTabProps> = (props) => {
           padding: "2px",
         }}
       >
-        <For each={profiles()}>
-          {([key, profile]) => (
+        <For each={profileKeys()}>
+          {(key) => (
             <ProfileCard
               profileKey={key}
-              profile={profile}
+              profile={config()?.profiles[key] ?? { items: [] }}
               isCurrentTerminal={
                 currentAgent() === key || (!currentAgent() && key === "default")
               }
-              onDelete={key === "default" ? undefined : () => deleteProfile(key)}
+              onDelete={key === "default" ? undefined : () => requestDeleteProfile(key)}
               selectedIdx={selected()?.profile === key ? selected()!.idx : null}
               onSelect={(idx) => setSelected({ profile: key, idx })}
               onReorder={(from, to) => reorderItem(key, from, to)}
@@ -475,10 +504,10 @@ export const StatuslineTab: Component<StatuslineTabProps> = (props) => {
         </For>
 
         <div style={{ display: "flex", gap: "8px", "padding-top": "4px" }}>
-          <button onClick={addCustomProfile} style={secondaryBtn()}>
+          <button onClick={() => setAddProfileOpen(true)} style={secondaryBtn()}>
             <Plus size={11} /> {t("statusbar.add_profile")}
           </button>
-          <button onClick={resetDefault} title={t("statusbar.reset_default")} style={secondaryBtn()}>
+          <button onClick={() => setConfirmResetOpen(true)} title={t("statusbar.reset_default")} style={secondaryBtn()}>
             <RotateCcw size={11} /> {t("statusbar.reset_default")}
           </button>
         </div>
@@ -502,6 +531,51 @@ export const StatuslineTab: Component<StatuslineTabProps> = (props) => {
           </div>
         </Show>
       </div>
+
+      <Show when={addProfileOpen()}>
+        <PromptDialog
+          testid="statusline-add-profile-dialog"
+          message={t("statusbar.profile_prompt")}
+          placeholder="aider"
+          submitLabel={t("prompts.add")}
+          onCancel={() => setAddProfileOpen(false)}
+          onSubmit={submitCustomProfile}
+        />
+      </Show>
+
+      <Show when={alertMessage()}>
+        {(msg) => (
+          <AlertDialog
+            testid="statusline-alert-dialog"
+            message={msg()}
+            onClose={() => setAlertMessage(null)}
+          />
+        )}
+      </Show>
+
+      <Show when={pendingDeleteProfile()}>
+        {(key) => (
+          <ConfirmDialog
+            testid="statusline-delete-profile-dialog"
+            message={t("statusbar.delete_profile_confirm", { key: key() })}
+            confirmLabel={t("statusbar.delete_profile")}
+            danger
+            onCancel={() => setPendingDeleteProfile(null)}
+            onConfirm={confirmDeleteProfile}
+          />
+        )}
+      </Show>
+
+      <Show when={confirmResetOpen()}>
+        <ConfirmDialog
+          testid="statusline-reset-dialog"
+          message={t("statusbar.reset_confirm")}
+          confirmLabel={t("statusbar.reset_default")}
+          danger
+          onCancel={() => setConfirmResetOpen(false)}
+          onConfirm={() => void doResetDefault()}
+        />
+      </Show>
     </div>
   );
 };
@@ -521,7 +595,7 @@ const ProfileCard: Component<{
 }> = (props) => {
   const [addOpen, setAddOpen] = createSignal(false);
 
-  const mockCtx = mockCtxFor(props.profileKey);
+  const mockCtx = createMemo(() => mockCtxFor(props.profileKey));
 
   // 给每个 item 分配稳定 id (index based — 拖动期间数组不变, drop 时一次性 reorder)
   const ids = () => props.profile.items.map((_, i) => `chip-${i}`);
@@ -537,13 +611,14 @@ const ProfileCard: Component<{
   };
 
   const renderedPreview = () => {
+    const ctx = mockCtx();
     return props.profile.items
       .map((raw) => {
         const item = normalizeItem(raw);
         if (item.hide) return null;
         const renderer = WIDGETS[item.type];
         if (!renderer) return null;
-        return renderer(item, mockCtx);
+        return renderer(item, ctx);
       })
       .filter((x) => x != null);
   };
@@ -701,7 +776,7 @@ const SortableChip: Component<{
   onClick: () => void;
   onRemove: () => void;
 }> = (props) => {
-  const sortable = createSortable(props.id);
+  const sortable = createSortable(untrack(() => props.id));
   const detail = () => normalizeItem(props.raw);
   const meta = () => WIDGET_LIST.find((w) => w.id === detail().type);
   const [hovered, setHovered] = createSignal(false);
@@ -765,18 +840,36 @@ const CatalogPopover: Component<{
   existingIds: Set<string>;
 }> = (props) => {
   const [search, setSearch] = createSignal("");
+  let searchInput: HTMLInputElement | undefined;
 
   // 点外部关闭
   onMount(() => {
     const handler = (e: MouseEvent) => {
-      const t = e.target as HTMLElement;
-      if (t.closest("[data-catalog-popover='true']")) return;
+      const target = e.target as HTMLElement;
+      if (target.closest("[data-catalog-popover='true']")) return;
       props.onClose();
     };
+    const focusTimer = setTimeout(() => searchInput?.focus(), 0);
     // 延 1 tick 注册避免触发当前 click
-    setTimeout(() => document.addEventListener("mousedown", handler), 0);
-    onCleanup(() => document.removeEventListener("mousedown", handler));
+    const listenTimer = setTimeout(() => document.addEventListener("mousedown", handler), 0);
+    onCleanup(() => {
+      clearTimeout(focusTimer);
+      clearTimeout(listenTimer);
+      document.removeEventListener("mousedown", handler);
+    });
   });
+
+  const onWindowKey = (e: KeyboardEvent) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+      props.onClose();
+    }
+  };
+  window.addEventListener("keydown", onWindowKey, true);
+  onCleanup(() => window.removeEventListener("keydown", onWindowKey, true));
 
   const groups = createMemo<Array<[WidgetMeta["category"], WidgetMeta[]]>>(() => {
     const q = search().toLowerCase().trim();
@@ -822,13 +915,18 @@ const CatalogPopover: Component<{
       >
         <Search size={12} style={{ color: "var(--color-text-2)" }} />
         <input
+          ref={searchInput}
           type="text"
           value={search()}
-          autofocus
           onInput={(e) => setSearch(e.currentTarget.value)}
           placeholder={t("statusbar.search_widget")}
           onKeyDown={(e) => {
-            if (e.key === "Escape") props.onClose();
+            if (e.isComposing || e.keyCode === 229) return;
+            if (e.key === "Escape") {
+              e.preventDefault();
+              e.stopPropagation();
+              props.onClose();
+            }
           }}
           style={{
             flex: 1,
@@ -839,7 +937,7 @@ const CatalogPopover: Component<{
             "font-size": "12px",
           }}
         />
-        <button onClick={props.onClose} style={miniBtn()} title={t("statusbar.esc_close")}>
+        <button onClick={() => props.onClose()} style={miniBtn()} title={t("statusbar.esc_close")}>
           <X size={11} />
         </button>
       </div>
@@ -932,6 +1030,12 @@ const ItemEditor: Component<{
   const [newKey, setNewKey] = createSignal("");
   const [newValue, setNewValue] = createSignal("");
 
+  const metadataKeys = createMemo<string[]>(
+    () => Object.keys(props.item.metadata ?? {}),
+    [],
+    { equals: strArrayEq },
+  );
+
   const updateMetadata = (k: string, v: string) => {
     const next = { ...(props.item.metadata ?? {}) };
     if (v === "") delete next[k];
@@ -974,12 +1078,12 @@ const ItemEditor: Component<{
           [{props.profileKey}].{props.item.type}
         </code>
         <div style={{ flex: 1 }} />
-        <button onClick={props.onClose} title={t("statusbar.close")} style={miniBtn()}>
+        <button onClick={() => props.onClose()} title={t("statusbar.close")} style={miniBtn()}>
           <X size={11} />
         </button>
       </div>
       <Show when={props.meta}>
-        <div style={{ "font-size": "11px", color: "var(--color-text-2)", "line-height": 1.5 }}>
+        <div style={{ "font-size": "11px", color: "var(--color-text-2)", "line-height": "1.5" }}>
           {t(`statusbar.widget_desc.${props.meta!.id}`)}
         </div>
       </Show>
@@ -1060,8 +1164,8 @@ const ItemEditor: Component<{
         >
           {t("statusbar.metadata")}
         </div>
-        <For each={Object.entries(props.item.metadata ?? {})}>
-          {([k, v]) => (
+        <For each={metadataKeys()}>
+          {(k) => (
             <div style={{ display: "flex", gap: "4px", "margin-bottom": "3px", "align-items": "center" }}>
               <input
                 type="text"
@@ -1071,7 +1175,7 @@ const ItemEditor: Component<{
               />
               <input
                 type="text"
-                value={v}
+                value={props.item.metadata?.[k] ?? ""}
                 onInput={(e) => updateMetadata(k, e.currentTarget.value)}
                 style={{ ...inputStyle(), flex: 1 }}
               />

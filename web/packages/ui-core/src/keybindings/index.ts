@@ -23,31 +23,43 @@ const [keybindings, setKeybindings] = createSignal<KeybindingsFile | null>(null)
 export { keybindings };
 
 let initStarted = false;
+let initGen = 0;
 let unlisten: (() => void) | null = null;
 
 /** 拉一次 keybindings + 监听 keybindings_changed 自动 reload. 幂等. */
 export async function initKeybindings(): Promise<void> {
   if (initStarted) return;
   initStarted = true;
+  const gen = ++initGen;
   try {
-    setKeybindings(await getKeybindings());
+    const kb = await getKeybindings();
+    if (gen !== initGen) return;
+    setKeybindings(kb);
   } catch (e) {
     console.error("[keybindings] initial load failed", e);
   }
+  if (gen !== initGen) return;
   try {
-    unlisten = await onKeybindingsChanged(async () => {
+    const fn = await onKeybindingsChanged(async () => {
       try {
-        setKeybindings(await getKeybindings());
+        const kb = await getKeybindings();
+        if (gen === initGen) setKeybindings(kb);
       } catch (e) {
         console.error("[keybindings] reload failed", e);
       }
     });
+    if (gen !== initGen) {
+      fn();
+      return;
+    }
+    unlisten = fn;
   } catch (e) {
     console.error("[keybindings] listener failed", e);
   }
 }
 
 export function disposeKeybindings(): void {
+  initGen++;
   unlisten?.();
   unlisten = null;
   initStarted = false;
@@ -82,7 +94,14 @@ export function matchChord(e: KeyboardEvent, chord: string): boolean {
   const parts = chord.split("+").map((s) => s.trim());
   if (parts.length === 0) return false;
   const isMac = isMacPlatform();
-  const keyToken = parts.pop();
+  // 处理末尾 "+" 键本身 (e.g. "Mod++" → ["Mod", "", ""], "+" → ["", ""])
+  let keyToken: string | undefined;
+  if (parts.length >= 2 && parts[parts.length - 1] === "" && parts[parts.length - 2] === "") {
+    parts.splice(parts.length - 2, 2);
+    keyToken = "+";
+  } else {
+    keyToken = parts.pop();
+  }
   if (!keyToken) return false;
   const wantMod = parts.includes("Mod");
   const wantShift = parts.includes("Shift");
@@ -90,19 +109,13 @@ export function matchChord(e: KeyboardEvent, chord: string): boolean {
   const wantCtrl = parts.includes("Control") || parts.includes("Ctrl");
   const wantMeta = parts.includes("Meta");
 
-  // 修饰键匹配
-  const modOk = wantMod ? (isMac ? e.metaKey : e.ctrlKey) : true;
-  if (!modOk) return false;
+  // 修饰键精确匹配 (拒绝多余的 Meta / Control / Shift / Alt)
+  const expectMeta = isMac ? wantMod || wantMeta : wantMeta;
+  const expectCtrl = isMac ? wantCtrl : wantMod || wantCtrl;
+  if (e.metaKey !== expectMeta) return false;
+  if (e.ctrlKey !== expectCtrl) return false;
   if (e.shiftKey !== wantShift) return false;
   if (e.altKey !== wantAlt) return false;
-  // 显式 Control / Meta 处理
-  if (wantCtrl && !e.ctrlKey) return false;
-  if (wantMeta && !e.metaKey) return false;
-  // 没要求 Mod / Control 时, 别让 ctrl 误命中
-  if (!wantMod && !wantCtrl && isMac && e.ctrlKey) return false;
-  if (!wantMod && !wantMeta && !isMac && e.metaKey) return false;
-  // macOS 上 Mod 绑定 (Cmd) 不应被多余的 Ctrl 误命中 — 让 Ctrl 组合键透传给 PTY
-  if (wantMod && !wantCtrl && isMac && e.ctrlKey) return false;
 
   // 键名匹配 — 单字符大小写不敏感, F1-F12 / Arrow* / End / Home 等按 key 名比较
   const k = keyToken.toLowerCase();
@@ -117,7 +130,7 @@ export function matchChord(e: KeyboardEvent, chord: string): boolean {
  */
 export function createDoubleTapMatcher(triggerTag: string): (e: KeyboardEvent) => boolean {
   const DOUBLE_TAP_MS = 300;
-  let lastTap: { key: string; t: number } | null = null;
+  let lastTap = 0;
   const isMac = isMacPlatform();
   const expectedKey =
     triggerTag === "Mod" ? (isMac ? "Meta" : "Control") :
@@ -127,13 +140,16 @@ export function createDoubleTapMatcher(triggerTag: string): (e: KeyboardEvent) =
     triggerTag === "Meta" ? "Meta" :
     triggerTag;
   return (e: KeyboardEvent) => {
-    if (e.key !== expectedKey || e.repeat) return false;
+    if (e.key !== expectedKey || e.repeat) {
+      lastTap = 0;
+      return false;
+    }
     const now = Date.now();
-    if (lastTap && lastTap.key === e.key && now - lastTap.t < DOUBLE_TAP_MS) {
-      lastTap = null;
+    if (lastTap > 0 && now - lastTap < DOUBLE_TAP_MS) {
+      lastTap = 0;
       return true;
     }
-    lastTap = { key: e.key, t: now };
+    lastTap = now;
     return false;
   };
 }
@@ -168,10 +184,11 @@ export function createKeybindingDispatcher(actions: ActionMap): (e: KeyboardEven
       let hit = false;
       if (keys.startsWith("DoubleTap+")) {
         const tag = keys.slice("DoubleTap+".length);
-        let m = doubleTapMatchers[b.command];
+        const cacheKey = `${b.command}:${keys}`;
+        let m = doubleTapMatchers[cacheKey];
         if (!m) {
           m = createDoubleTapMatcher(tag);
-          doubleTapMatchers[b.command] = m;
+          doubleTapMatchers[cacheKey] = m;
         }
         hit = m(e);
       } else {

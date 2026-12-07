@@ -13,3 +13,6 @@ tokio       = { workspace = true }
 tracing     = { workspace = true }
 notify      = "6"
 dirs        = "5"
+
+[dev-dependencies]
+tempfile = "3"

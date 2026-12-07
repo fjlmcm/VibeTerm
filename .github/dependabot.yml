@@ -1,5 +1,6 @@
 # 依赖更新策略:小版本按月分组自动 PR,CI 过了即可合;
-# xterm.js / Tauri 主版本升级含破坏性变更,单独手动迁移,不走 Dependabot。
+# @xterm/* 精确锁定经上游验证的 6.1 beta 快照(7 包 lockstep,不带 ^),人工评估 + WKWebView 真机验证后升级;
+# Tauri 主版本升级含破坏性变更,单独手动迁移,不走 Dependabot。
 version: 2
 updates:
   - package-ecosystem: npm
@@ -11,7 +12,6 @@ updates:
         patterns: ["*"]
     ignore:
       - dependency-name: "@xterm/*"
-        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: cargo
     directory: /src-tauri

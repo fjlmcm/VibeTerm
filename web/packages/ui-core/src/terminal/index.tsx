@@ -43,7 +43,7 @@ import {
   writeClipboardText,
   openExternal,
 } from "../ipc";
-import { createKeybindingDispatcher as kbCreateDispatcher, registerTerminalFocus } from "../keybindings";
+import { createKeybindingDispatcher as kbCreateDispatcher, isWindowsPlatform, registerTerminalFocus } from "../keybindings";
 import { shellQuotePaths } from "./shell-quote";
 import { graphemes } from "../text";
 import {
@@ -91,6 +91,14 @@ export function setTerminalFontSize(n: number) {
   const clamped = Math.max(FONT_MIN, Math.min(FONT_MAX, Math.round(n)));
   setFontSize(clamped);
   write(FONT_KEY, String(clamped));
+}
+
+if (typeof window !== "undefined") {
+  window.addEventListener("storage", (e) => {
+    if (e.key === FONT_KEY || e.key === null) {
+      setFontSize(readNum(FONT_KEY, FONT_DEFAULT, FONT_MIN, FONT_MAX));
+    }
+  });
 }
 
 // 文件路径 link matcher — 绝对路径 / ~ 开头(后端 open_external 只接受这两种,会展开 ~;
@@ -165,6 +173,12 @@ export function Terminal(props: TerminalProps) {
   let renderer: WebglAddon | null = null;
   // GPU 渲染层不可用(初始化失败 / WebGL context loss)→ 永久回 DOM 渲染器,repair 不再重试
   let gpuDisabled = false;
+  // 由 IntersectionObserver 维护的可见态(配合 offsetParent 兜底),用于 WebGL context loss 后重建
+  let isVisible = false;
+  // tryFit 度量异常重试上限 + timer 句柄(onCleanup 清理,防无限重试)
+  let fitRetries = 0;
+  const MAX_FIT_RETRIES = 5;
+  let fitRetryTimer: ReturnType<typeof setTimeout> | null = null;
   // repair 到达时本实例不可见(display:none 的非激活任务)→ 0 尺寸下建 context 不可靠,
   // 记账推迟,变可见(onBecameVisible)时补建
   let fit: FitAddon | null = null;
@@ -231,10 +245,16 @@ export function Terminal(props: TerminalProps) {
     // 的窗口期,cell 宽度可能异常偏大,fit 会算出离谱的窄列数(如 900px÷60px≈14 列)
     // 并连带 PTY —— TUI 按 14 列重绘的竖排行**永久**写进 scrollback(2026-07-02 用户
     // 截图实锤:内容挤在左侧一窄条按 ~14 列硬折行,右侧全空)。等宽字体 cell 宽约
-    // 0.5-0.7 倍字号,超过 1.6 倍判定度量损坏:本次跳过,200ms 后重试一次(不递归;
+    // 0.5-0.7 倍字号,超过 1.6 倍判定度量损坏:本次跳过,200ms 后重试(最多 MAX_FIT_RETRIES 次;
     // 度量恢复后 RO/IO 等其余触发源也会再 fit)。真实的窄容器(用户拉窄窗口)cell
     // 宽正常,不会误伤。
-    const dims = fit.proposeDimensions();
+    let dims;
+    try {
+      dims = fit.proposeDimensions();
+    } catch (e) {
+      console.warn("[terminal] proposeDimensions failed", e);
+      return;
+    }
     if (!dims || dims.cols < 2 || dims.rows < 1) return;
     const cellW = hostEl.offsetWidth / dims.cols;
     const px = term.options.fontSize ?? 14;
@@ -245,9 +265,17 @@ export function Terminal(props: TerminalProps) {
         proposedCols: dims.cols,
         hostW: hostEl.offsetWidth,
       });
-      setTimeout(() => requestAnimationFrame(tryFit), 200);
+      if (fitRetries < MAX_FIT_RETRIES) {
+        fitRetries += 1;
+        if (fitRetryTimer !== null) clearTimeout(fitRetryTimer);
+        fitRetryTimer = setTimeout(() => {
+          fitRetryTimer = null;
+          if (!disposed) requestAnimationFrame(tryFit);
+        }, 200);
+      }
       return;
     }
+    fitRetries = 0;
     // follow-bottom 守门:fit 触发的 resize 会按行数增减扰动 xterm 视口(ydisp/ybase),
     // 用户正向上看历史时会被冲走。记录 fit 前是否贴底:仅当原本在底部才跟随到底,
     // 否则不打断用户正在看的历史(agent 提问/界面变动引起的频繁 resize 不再冲乱滚动)。
@@ -351,6 +379,18 @@ export function Terminal(props: TerminalProps) {
     }, 250);
   };
 
+  // 释放 WebGL 渲染层(@xterm/addon-webgl 0.20+ 已内置 WEBGL_lose_context.loseContext())
+  const disposeRenderer = () => {
+    const r = renderer;
+    renderer = null;
+    if (!r) return;
+    try {
+      r.dispose();
+    } catch {
+      /* 上下文已失效时 dispose 可能抛 */
+    }
+  };
+
   // 挂载 WebGL 渲染层。只在本实例可见时持有(见 IntersectionObserver):WebKit 对活动
   // WebGL 上下文有数量上限(约 16),超出即驱逐最早的;隐藏终端不占上下文,可见数远小于上限。
   // 环境不支持(addon 抛)才永久回 DOM;上下文被驱逐不是硬件故障,下次变可见时重挂。
@@ -360,8 +400,7 @@ export function Terminal(props: TerminalProps) {
       const webgl = new WebglAddon();
       webgl.onContextLoss(() => {
         console.warn("[terminal] WebGL context lost — DOM until next visible");
-        renderer?.dispose();
-        renderer = null;
+        disposeRenderer();
       });
       renderer = webgl;
       term.loadAddon(webgl);
@@ -373,15 +412,13 @@ export function Terminal(props: TerminalProps) {
   };
 
   // 整层重建:dispose 旧 addon(旧 context/纹理一并释放)→ 全新挂载。
-  // 隐藏实例本就没有 renderer,直接 no-op;变可见时由 onBecameVisible 挂载。
+  // 即使此前 WebGL context loss 导致 renderer===null,只要本实例当前可见且未禁用 GPU 也重新挂回 WebGL;
+  // 隐藏实例不占上下文,变可见时由 onBecameVisible 挂载。
   const rebuildRenderer = () => {
-    if (disposed || !term || !renderer) return;
-    try {
-      renderer.dispose();
-    } catch {
-      /* renderer 已失效时 dispose 可能抛 —— 忽略,直接重建 */
-    }
-    renderer = null;
+    if (disposed || !term || gpuDisabled) return;
+    const visible = isVisible || (!!hostEl && hostEl.offsetParent !== null);
+    if (!visible) return;
+    disposeRenderer();
     attachRenderer();
   };
 
@@ -640,6 +677,12 @@ export function Terminal(props: TerminalProps) {
       cursorStyle: terminalCursorStyle(),
       cursorBlink: terminalCursorBlink(),
       allowProposedApi: true,
+      vtExtensions: {
+        // 原生 Kitty Keyboard Protocol (CSI =|?|>|< u):Claude Code / Codex / Neovim 自动协商增强键码
+        kittyKeyboard: true,
+        // Windows ConPTY 下支持 DECSET 9001 Win32 Input Mode
+        win32InputMode: isWindowsPlatform(),
+      },
       theme: initialXtermTheme,
     });
 
@@ -741,6 +784,23 @@ export function Terminal(props: TerminalProps) {
     //   不存在双发,也不赌第三方 IME 异步 insertText 的落值时序。
     term.attachCustomKeyEventHandler((e) => {
       if (composing || e.isComposing || e.keyCode === 229) return false;
+      // Shift+Enter 换行:
+      // - 若 TUI 已启用 Kitty Keyboard Protocol 或 Win32 Input Mode → 放行给 xterm 6.1 原生编码(如 CSI 13;2u)
+      // - 否则(普通 shell / 未协商 Kitty 的 CLI)→ 发送行业通用 ESC+CR (\x1b\r)
+      if (e.key === "Enter" && e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        const xt = term as (XTerm & {
+          _core?: { coreService?: { kittyKeyboard?: { flags?: number } } };
+        }) | null;
+        const enhancedKeys =
+          Boolean(xt?.modes.win32InputMode) ||
+          ((xt?._core?.coreService?.kittyKeyboard?.flags ?? 0) !== 0);
+        if (enhancedKeys) return true;
+        if (e.type === "keydown") {
+          e.preventDefault();
+          term?.input("\x1b\r", true);
+        }
+        return false;
+      }
       return true;
     });
     // compositionstart/end 在 xterm 自己的隐藏 textarea 上触发 — 在此订阅维护合成态。
@@ -755,32 +815,36 @@ export function Terminal(props: TerminalProps) {
 
     requestAnimationFrame(async () => {
       if (disposed) return;
-      fit?.fit();
+      try {
+        tryFit();
+      } catch (e) {
+        console.warn("[terminal] initial tryFit failed", e);
+      }
       // 修 race:首次 mount 时 Tauri Channel bridge 可能未完全就绪,
       // shell 启动写 prompt 时 channel.send 静默丢弃。让 microtask 跑一轮再 spawn。
       await new Promise((r) => setTimeout(r, 50));
       // 50ms 窗口内组件可能已卸载;此刻 onCleanup 已执行(terminalId 仍为 null,
       // 它清理不到尚未分配的 PTY),直接退出,避免注册永不释放的资源。
       if (disposed || !term) return;
+      let pendingChunks: Uint8Array[] | null = [];
       const channel = new Channel<number[] | Uint8Array>();
       channel.onmessage = (data: number[] | Uint8Array) => {
         const bytes = data instanceof Uint8Array ? data : Uint8Array.from(data);
-        term?.write(bytes);
+        if (pendingChunks !== null) {
+          pendingChunks.push(bytes);
+        } else {
+          term?.write(bytes);
+        }
       };
 
       try {
         // spawn 新 terminal 关联到该 task(slot 幂等:后端已绑则 attach)
         // 捕获当前实例:new Channel() 等调用会重置 TS 对闭包 let 的 narrowing
         const xt = term;
-        // G5:重启后回放该 task/slot 的旧 scrollback。peek 不消费——spawn 成功且组件
-        // 仍存活后才 commit,避免「spawn await 期间被卸载 → 内容已消费却没人看到」永久丢失。
-        // 在新 PTY 输出前写:旧历史在上、新 shell prompt 在下。
+        // G5:重启后回放该 task/slot 的旧 scrollback。peek 不消费——等 spawn 返回后再决定:
+        // 全新 PTY 先写本地快照再 flush 缓冲 chunk;attach 命中则跳过本地快照直接 flush ring 回放。
         const snapKey = props.slotId !== undefined ? `${props.taskId}:${props.slotId}` : null;
         const restored = snapKey ? peekScrollback(snapKey) : null;
-        if (restored) {
-          xt.write(restored);
-          xt.write(RESTORE_SEPARATOR);
-        }
         const opts = {
           rows: xt.rows,
           cols: xt.cols,
@@ -792,20 +856,25 @@ export function Terminal(props: TerminalProps) {
         const r = await spawnTerminalInTask(props.taskId, props.slotId ?? null, opts, channel);
         terminalId = r.terminal_id;
         sinkId = r.sink_id ?? null;
-        if (sinkId !== null) {
-          // slot 幂等命中 = PTY 已存活(webview reload / 浮窗同 slot 挂载),后端 attach 会
-          // 经 channel 回放整段 scrollback ring。清掉刚写的本地磁盘快照(内容重复且更旧),
-          // 否则同一段历史出现两遍、分隔线错插中间。ring 回放 chunk 在本续体之后到达,不受影响。
-          xt.reset();
-        } else if (restored && snapKey && !disposed) {
-          // 真·全新 spawn 且本组件存活:本地快照已成功展示,此时才消费
-          commitScrollback(snapKey);
-        }
         // spawn/attach await 期间组件可能已卸载:onCleanup 此前以 terminalId===null
         // 退出,清理不到刚分配的 PTY/sink — 这里补做 teardown 并停止注册监听器。
         if (disposed || !term) {
+          pendingChunks = null;
           teardownPty();
           return;
+        }
+        if (sinkId === null && restored && snapKey) {
+          // 真·全新 spawn 且本组件存活:本地快照在 PTY 首包之前写入,然后消费
+          xt.write(restored);
+          xt.write(RESTORE_SEPARATOR);
+          commitScrollback(snapKey);
+        }
+        // sinkId !== null(attach 到已存活 PTY):跳过本地快照、不调用 xt.reset(),
+        // 后端 scrollback ring 回放已在 pendingChunks 或紧随其后到达。
+        const queued = pendingChunks;
+        pendingChunks = null;
+        if (queued) {
+          for (const c of queued) xt.write(c);
         }
         // 捕获当前实例:后续函数调用会重置 TS 对闭包 let 变量的 narrowing,
         // 且 onCleanup 可能把 term 置 null;用 const 捕获既类型安全又锁定当前实例。
@@ -907,14 +976,11 @@ export function Terminal(props: TerminalProps) {
       (entries) => {
         for (const e of entries) {
           if (!e.isIntersecting) {
-            try {
-              renderer?.dispose();
-            } catch {
-              /* 上下文已失效时 dispose 可能抛 */
-            }
-            renderer = null;
+            isVisible = false;
+            disposeRenderer();
             continue;
           }
+          isVisible = true;
           // 变可见:挂 WebGL + fit + 反污染(尺寸不一致则清屏重绘)+ 重同步滚动区,详见 onBecameVisible。
           requestAnimationFrame(() => {
             void onBecameVisible();
@@ -983,10 +1049,28 @@ export function Terminal(props: TerminalProps) {
     return tick;
   }, repairTick());
 
+  // 右键菜单打开时按 Escape 关闭
+  createEffect(() => {
+    if (!ctxMenu()) return;
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        closeCtxMenu();
+      }
+    };
+    window.addEventListener("keydown", onEsc, true);
+    onCleanup(() => window.removeEventListener("keydown", onEsc, true));
+  });
+
   onCleanup(() => {
     // 卸载守卫:让仍在排队/await 中的异步 spawn 续体知道组件已销毁,
     // 续体会自行 teardownPty 并跳过 window 监听器注册。
     disposed = true;
+    if (fitRetryTimer !== null) {
+      clearTimeout(fitRetryTimer);
+      fitRetryTimer = null;
+    }
     if (resizeDebounce !== null) {
       clearTimeout(resizeDebounce);
       resizeDebounce = null;
@@ -1013,6 +1097,10 @@ export function Terminal(props: TerminalProps) {
     //   2. slot 幂等 → 不动 PTY(可能另一视图还在用 / 用户切回来时复用)
     //   3. 独立 spawn → unmount 即杀 PTY
     teardownPty();
+    disposeRenderer();
+    if (hostEl) {
+      delete (hostEl as unknown as { __vibeterm_term__?: XTerm | null }).__vibeterm_term__;
+    }
     term?.dispose();
     term = null;
   });

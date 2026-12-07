@@ -178,8 +178,33 @@ pub(crate) fn now_ms() -> u64 {
 #[cfg(test)]
 mod cwd_expand_tests {
     use super::*;
+    use std::sync::Mutex;
     // locale 检测函数随 spawn 链拆进了 pty_ipc,测试数据与路径展开同源,留在本模块
     use crate::pty_ipc::locale_env_has_utf8;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvGuard {
+        key: &'static str,
+        prev: Option<String>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, val: &str) -> Self {
+            let prev = std::env::var(key).ok();
+            std::env::set_var(key, val);
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
 
     #[test]
     fn locale_utf8_detection() {
@@ -204,13 +229,15 @@ mod cwd_expand_tests {
 
     #[test]
     fn expand_tilde_only() {
-        std::env::set_var("HOME", "/Users/test");
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _home = EnvGuard::set("HOME", "/Users/test");
         assert_eq!(expand_path_str("~"), "/Users/test");
     }
 
     #[test]
     fn expand_tilde_slash() {
-        std::env::set_var("HOME", "/Users/test");
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _home = EnvGuard::set("HOME", "/Users/test");
         assert_eq!(
             expand_path_str("~/projects/foo"),
             "/Users/test/projects/foo"
@@ -219,13 +246,15 @@ mod cwd_expand_tests {
 
     #[test]
     fn expand_env_var_braced() {
-        std::env::set_var("FOO_DIR", "/opt/foo");
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _foo = EnvGuard::set("FOO_DIR", "/opt/foo");
         assert_eq!(expand_path_str("${FOO_DIR}/bar"), "/opt/foo/bar");
     }
 
     #[test]
     fn expand_env_var_plain() {
-        std::env::set_var("HOME", "/Users/test");
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _home = EnvGuard::set("HOME", "/Users/test");
         assert_eq!(expand_path_str("$HOME/x"), "/Users/test/x");
     }
 
@@ -236,14 +265,16 @@ mod cwd_expand_tests {
 
     #[test]
     fn cjk_path_preserved() {
-        std::env::set_var("HOME", "/Users/test");
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _home = EnvGuard::set("HOME", "/Users/test");
         assert_eq!(expand_path_str("/Users/test/项目"), "/Users/test/项目");
         assert_eq!(expand_path_str("~/日本語"), "/Users/test/日本語");
     }
 
     #[test]
     fn cjk_path_with_env_var() {
-        std::env::set_var("HOME", "/Users/test");
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _home = EnvGuard::set("HOME", "/Users/test");
         assert_eq!(expand_path_str("$HOME/中文目录"), "/Users/test/中文目录");
     }
 }

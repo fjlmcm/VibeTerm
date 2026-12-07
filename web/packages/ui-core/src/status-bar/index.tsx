@@ -47,6 +47,7 @@ import type {
   TaskDto,
   TerminalId,
   StatusLineFile,
+  StatusLineItemDetail,
 } from "@vibeterm/ipc-types";
 import { statusLineItemDetail } from "@vibeterm/ipc-types";
 import { WIDGETS, type RenderContext } from "./widgets";
@@ -129,12 +130,15 @@ export const StatusBar: Component<StatusBarProps> = (props) => {
   const [agentKind, setAgentKind] = createSignal<string | null>(null);
   const [config, setConfig] = createSignal<StatusLineFile>(defaultConfig());
 
+  let disposed = false;
   let unUsage: (() => void) | null = null;
   let unClaude: (() => void) | null = null;
   let unCodex: (() => void) | null = null;
   let unConfig: (() => void) | null = null;
   let pollTimer: number | null = null;
   let slowTimer: number | null = null;
+  let fastBusy = false;
+  let slowBusy = false;
   // plan 只跟账号有关, 整个 app 生命周期取一次即可.
   let planFetched = false;
   // 每次发起新一轮刷新自增; refreshAll 捕获当时的 gen, await 恢复后比对,
@@ -182,6 +186,8 @@ export const StatusBar: Component<StatusBarProps> = (props) => {
   // **该终端自己的进程树**判 —— 不用 task 级 agent_kind(分屏里空终端会被兄弟终端的
   // agent 盖掉, 表现为"被 claude/codex 抢"). detectAgentForTerminal 一次 ps -ax, 够便宜.
   const refreshFast = async (tid: number, gen: number) => {
+    if (fastBusy) return;
+    fastBusy = true;
     try {
       const c = await getTerminalCwd(tid as TerminalId);
       if (gen !== currentGen) return;
@@ -201,12 +207,16 @@ export const StatusBar: Component<StatusBarProps> = (props) => {
       await refreshSession(gen, c);
     } catch (e) {
       console.warn("[status-bar] fast refresh failed", e);
+    } finally {
+      if (gen === currentGen) fastBusy = false;
     }
   };
 
   // 慢档 (30s): PR 状态 (gh 网络) / 今日 token (扫目录) / plan (一辈子一次).
   // 都贵且少变. agent 类型探测已移到快档(终端级, 见 refreshFast).
   const refreshSlow = async (_tid: number, gen: number) => {
+    if (slowBusy) return;
+    slowBusy = true;
     try {
       const tokensToday = await getClaudeTokensToday();
       if (gen !== currentGen) return;
@@ -237,6 +247,8 @@ export const StatusBar: Component<StatusBarProps> = (props) => {
       }
     } catch (e) {
       console.warn("[status-bar] slow refresh failed", e);
+    } finally {
+      if (gen === currentGen) slowBusy = false;
     }
   };
 
@@ -263,6 +275,8 @@ export const StatusBar: Component<StatusBarProps> = (props) => {
     if (tid == null) {
       // 让任何飞行中的旧刷新失效, 防止它在清空后回写陈旧数据.
       currentGen++;
+      fastBusy = false;
+      slowBusy = false;
       setCwd(null);
       setGit(null);
       setStash(0);
@@ -276,6 +290,8 @@ export const StatusBar: Component<StatusBarProps> = (props) => {
     }
     // 切换终端 → gen 自增一次, 旧终端飞行中的刷新随即失效.
     const gen = ++currentGen;
+    fastBusy = false;
+    slowBusy = false;
     void refreshAll(tid, gen);
     // 定时器不自增 gen: 快/慢档写不相交的 signal, 共享 gen 即可, 切换时统一失效.
     pollTimer = window.setInterval(() => void refreshFast(tid, currentGen), FAST_REFRESH_MS);
@@ -284,39 +300,74 @@ export const StatusBar: Component<StatusBarProps> = (props) => {
 
   onMount(async () => {
     try {
-      setCache(await getClaudeUsageCache());
-      setConfig(await getStatusLineConfig());
+      const initialCache = await getClaudeUsageCache();
+      if (disposed) return;
+      setCache(initialCache);
+      const initialCfg = await getStatusLineConfig();
+      if (disposed) return;
+      if (initialCfg) setConfig(initialCfg);
     } catch (e) {
       console.warn("[status-bar] initial fetch failed", e);
     }
+    if (disposed) return;
     try {
-      unUsage = await onClaudeUsageChanged((c) => setCache(c));
-      unClaude = await onClaudeSessionChanged(() => {
+      const u1 = await onClaudeUsageChanged((c) => setCache(c));
+      if (disposed) {
+        u1();
+        return;
+      }
+      unUsage = u1;
+
+      const u2 = await onClaudeSessionChanged(() => {
         const tid = props.activeTerminalId;
         // session 写入事件 → 只刷 session+block (cwd-scoped), 不重跑 git/gh/lsof.
         if (tid != null && agentKind() === "claude") void refreshSession(currentGen, cwd());
       });
-      unCodex = await onCodexSessionChanged(() => {
+      if (disposed) {
+        u2();
+        return;
+      }
+      unClaude = u2;
+
+      const u3 = await onCodexSessionChanged(() => {
         const tid = props.activeTerminalId;
         if (tid != null && agentKind() === "codex") void refreshSession(currentGen, cwd());
       });
-      unConfig = await onStatusLineConfigChanged(async () => {
+      if (disposed) {
+        u3();
+        return;
+      }
+      unCodex = u3;
+
+      const u4 = await onStatusLineConfigChanged(async () => {
         try {
-          setConfig(await getStatusLineConfig());
+          const cfg = await getStatusLineConfig();
+          if (!disposed && cfg) setConfig(cfg);
         } catch (e) {
           console.warn("[status-bar] reload config failed", e);
         }
       });
+      if (disposed) {
+        u4();
+        return;
+      }
+      unConfig = u4;
     } catch (e) {
       console.warn("[status-bar] subscribe failed", e);
     }
   });
 
   onCleanup(() => {
+    disposed = true;
+    currentGen++;
     unUsage?.();
+    unUsage = null;
     unClaude?.();
+    unClaude = null;
     unCodex?.();
+    unCodex = null;
     unConfig?.();
+    unConfig = null;
     if (pollTimer !== null) window.clearInterval(pollTimer);
     if (slowTimer !== null) window.clearInterval(slowTimer);
   });
@@ -342,25 +393,35 @@ export const StatusBar: Component<StatusBarProps> = (props) => {
   const activeProfile = createMemo(() => {
     const cfg = config();
     const kind = agentKind() ?? "default";
-    return cfg.profiles?.[kind] ?? cfg.profiles?.default ?? { items: [] };
+    return cfg?.profiles?.[kind] ?? cfg?.profiles?.default ?? { items: [] };
   });
 
-  // 渲染当前 profile 的 items, 过滤掉返回 null 的 (条件隐藏靠 widget 自己).
-  const renderedItems = createMemo(() => {
-    return (activeProfile().items ?? [])
-      .map((raw) => {
-        const item = statusLineItemDetail(raw);
-        if (item.hide) return null;
-        const renderer = WIDGETS[item.type];
-        if (!renderer) return null;
-        const node = renderer(item, ctx);
-        if (node == null) return null;
-        return { id: item.type, node };
-      })
-      .filter((x) => x != null);
-  });
+  // 仅随 profile / config 变化更新 item 列表;每个 widget 在独立 <WidgetSlot> 内细粒度订阅自身信号,
+  // 避免任意高频信号变更导致整条状态栏所有 widget DOM 节点被销毁重建。
+  const activeItems = createMemo<StatusLineItemDetail[]>(() =>
+    (activeProfile().items ?? [])
+      .map(statusLineItemDetail)
+      .filter((item) => !item.hide && Boolean(WIDGETS[item.type])),
+  );
 
-  const hasAnyData = () => renderedItems().length > 0;
+  const hasAnyData = createMemo(() => {
+    const items = activeItems();
+    if (items.length === 0) return false;
+    const g = git();
+    if (
+      cwd() ||
+      g?.branch ||
+      (g && ((g.staged ?? 0) > 0 || (g.unstaged ?? 0) > 0 || (g.untracked ?? 0) > 0)) ||
+      stash() > 0 ||
+      tokensToday() > 0 ||
+      prStatus() ||
+      agentKind() ||
+      props.activeTask
+    ) {
+      return true;
+    }
+    return items.some((it) => it.type === "custom-text" && Boolean(it.metadata?.text));
+  });
 
   // ---- Popover state ----
   const [popoverOpen, setPopoverOpen] = createSignal(false);
@@ -423,13 +484,13 @@ export const StatusBar: Component<StatusBarProps> = (props) => {
               color: "var(--color-text-2)",
               cursor: "pointer",
               "font-size": "11px",
-              "line-height": 1,
+              "line-height": "1",
               "flex-shrink": 0,
             }}
           >
             ⓘ
           </button>
-          <For each={renderedItems()}>{(item) => item.node}</For>
+          <For each={activeItems()}>{(item) => <WidgetSlot item={item} ctx={ctx} />}</For>
         </div>
 
         <Show when={popoverOpen() && hasAnyData()}>
@@ -442,4 +503,12 @@ export const StatusBar: Component<StatusBarProps> = (props) => {
       </div>
     </Show>
   );
+};
+
+const WidgetSlot: Component<{ item: StatusLineItemDetail; ctx: RenderContext }> = (props) => {
+  const rendered = createMemo(() => {
+    const renderer = WIDGETS[props.item.type];
+    return renderer ? renderer(props.item, props.ctx) : null;
+  });
+  return <>{rendered()}</>;
 };

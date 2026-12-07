@@ -11,31 +11,48 @@ import { For, Show, createMemo, createSignal, onMount, onCleanup, type Component
 import { ipc, t, focusTerminal, promptDisplayName, promptDisplayContent, truncateGraphemes } from "@vibeterm/ui-core";
 import type { PromptEntry, PromptKind, TerminalId } from "@vibeterm/ipc-types";
 
-// {{cursor}} 回退用的终端显示列宽 — ESC[nD (CUB) 按"列"左移光标, 不是按 UTF-16
-// code unit. CJK / 全角 / Emoji 在终端 (xterm Unicode 15 graphemes) 占 2 列, 但 JS
-// .length 对 BMP CJK 只算 1, 对非 BMP emoji 算 2. 用 for...of 按 code point 迭代,
-// 宽字符算 2 列、组合记号算 0 列, 其余算 1 列, 与 xterm 渲染宽度对齐.
+// {{cursor}} 回退用的终端显示列宽 — ESC[nD (CUB) 按"列"在当前行左移光标, 不是按 UTF-16
+// code unit. 用 Intl.Segmenter 按 Unicode 15 grapheme cluster 迭代, 正确处理 CJK / 全角 /
+// ZWJ 组合 emoji / 肤色修饰符 / VS16 变体选择符, 多行文本仅计算最后一个换行之后(当前行)的列宽.
+const GRAPHEME_SEGMENTER =
+  typeof Intl !== "undefined" && "Segmenter" in Intl
+    ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+    : null;
+
 function displayWidth(s: string): number {
+  // CUB (ESC[nD) 仅在当前行内左移;含换行时只算最后一个 \n 之后的列宽
+  const lastNl = s.lastIndexOf("\n");
+  const tail = lastNl >= 0 ? s.slice(lastNl + 1) : s;
   let width = 0;
-  for (const ch of s) {
-    width += charWidth(ch.codePointAt(0) ?? 0);
+  if (GRAPHEME_SEGMENTER) {
+    for (const { segment } of GRAPHEME_SEGMENTER.segment(tail)) {
+      width += graphemeWidth(segment);
+    }
+  } else {
+    for (const ch of tail) {
+      width += charWidth(ch.codePointAt(0) ?? 0);
+    }
   }
   return width;
 }
 
-function charWidth(cp: number): number {
-  // 组合记号 (无独立列宽)
-  if (
+function isZeroWidth(cp: number): boolean {
+  return (
+    cp < 0x20 ||
+    (cp >= 0x7f && cp <= 0x9f) ||
     (cp >= 0x0300 && cp <= 0x036f) || // 组合变音符
     (cp >= 0x1ab0 && cp <= 0x1aff) ||
     (cp >= 0x1dc0 && cp <= 0x1dff) ||
+    (cp >= 0x200b && cp <= 0x200f) || // 零宽空格 / ZWJ / 方向标记
     (cp >= 0x20d0 && cp <= 0x20ff) ||
-    (cp >= 0xfe20 && cp <= 0xfe2f)
-  ) {
-    return 0;
-  }
-  // 东亚宽 / 全角 / Emoji — 终端占 2 列
-  if (
+    (cp >= 0xfe00 && cp <= 0xfe0f) || // 变体选择符 VS1-VS16
+    (cp >= 0xfe20 && cp <= 0xfe2f) ||
+    (cp >= 0xe0100 && cp <= 0xe01ef) // 变体选择符补充
+  );
+}
+
+function isEastAsianWide(cp: number): boolean {
+  return (
     (cp >= 0x1100 && cp <= 0x115f) || // 韩文字母 Jamo
     (cp >= 0x2e80 && cp <= 0x303e) || // CJK 部首补充 .. CJK 符号
     (cp >= 0x3041 && cp <= 0x33ff) || // 平假名 .. CJK 兼容
@@ -47,12 +64,62 @@ function charWidth(cp: number): number {
     (cp >= 0xfe30 && cp <= 0xfe4f) || // CJK 兼容形式
     (cp >= 0xff00 && cp <= 0xff60) || // 全角 ASCII
     (cp >= 0xffe0 && cp <= 0xffe6) || // 全角符号
-    (cp >= 0x1f300 && cp <= 0x1faff) || // Emoji / 符号扩展
     (cp >= 0x20000 && cp <= 0x3fffd) // CJK 扩展 B+
+  );
+}
+
+function charWidth(cp: number): number {
+  if (isZeroWidth(cp)) return 0;
+  if (
+    isEastAsianWide(cp) ||
+    (cp >= 0x1f1e6 && cp <= 0x1f1ff) || // 区域指示符(国旗 emoji)
+    (cp >= 0x1f300 && cp <= 0x1faff) // Emoji / 符号扩展
   ) {
     return 2;
   }
   return 1;
+}
+
+function graphemeWidth(seg: string): number {
+  let hasZwj = false;
+  let hasVs16 = false;
+  let hasVs15 = false;
+  let hasKeycap = false;
+  let hasSkinTone = false;
+  let firstCp = 0;
+  let hasBase = false;
+  for (const ch of seg) {
+    const cp = ch.codePointAt(0) ?? 0;
+    if (cp === 0x200d) {
+      hasZwj = true;
+      continue;
+    }
+    if (cp === 0xfe0f) {
+      hasVs16 = true;
+      continue;
+    }
+    if (cp === 0xfe0e) {
+      hasVs15 = true;
+      continue;
+    }
+    if (cp === 0x20e3) {
+      hasKeycap = true;
+      continue;
+    }
+    if (cp >= 0x1f3fb && cp <= 0x1f3ff) {
+      hasSkinTone = true;
+      continue;
+    }
+    if (!hasBase && !isZeroWidth(cp)) {
+      firstCp = cp;
+      hasBase = true;
+    }
+  }
+  if (!hasBase) return 0;
+  if (hasZwj || hasKeycap || hasSkinTone) return 2;
+  if (hasVs16 && !hasVs15) return 2;
+  if (hasVs15) return isEastAsianWide(firstCp) ? 2 : 1;
+  return charWidth(firstCp);
 }
 
 export interface PromptPickerProps {
@@ -71,7 +138,7 @@ export const PromptPicker: Component<PromptPickerProps> = (props) => {
   // kind 用 signal — props.kind 是 task DTO 的 agent_kind (3s 缓存),
   // mount 时立即对当前焦点 terminal 做一次实时嗅探, 把结果覆盖到 detectedKind.
   // 用户焦点是更准的信号 — 他在哪个 terminal 双击 Cmd, 就嗅探哪个.
-  const [detectedKind, setDetectedKind] = createSignal<PromptKind | undefined>(props.kind);
+  const [detectedKind, setDetectedKind] = createSignal<PromptKind | undefined>(undefined);
   const effectiveKind = () => detectedKind() ?? props.kind;
   let inputEl: HTMLInputElement | undefined;
   let listEl: HTMLDivElement | undefined;
@@ -244,9 +311,11 @@ export const PromptPicker: Component<PromptPickerProps> = (props) => {
         "padding-bottom": "20vh",
         "z-index": 1500,
       }}
-      onClick={props.onClose}
+      onClick={() => props.onClose()}
     >
       <div
+        role="dialog"
+        aria-modal="true"
         onClick={(e) => e.stopPropagation()}
         style={{
           background: "var(--color-surface)",

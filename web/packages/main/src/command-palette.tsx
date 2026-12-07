@@ -37,6 +37,7 @@ export const CommandPalette: Component<CommandPaletteProps> = (props) => {
   const [themes, setThemes] = createSignal<{ id: string; name: string }[]>([]);
   const [actions, setActions] = createSignal<ActionEntry[]>([]);
   const [layouts, setLayouts] = createSignal<LayoutTemplate[]>([]);
+  let inputEl: HTMLInputElement | undefined;
 
   const refreshActions = async () => {
     try {
@@ -49,27 +50,38 @@ export const CommandPalette: Component<CommandPaletteProps> = (props) => {
 
   // Tauri 事件监听器在 Rust 侧注册,不受 JS GC 影响 —— 必须显式注销,
   // 否则每次打开命令面板都泄漏一个 actions_changed 监听器。
+  let disposed = false;
   let off: (() => void) | null = null;
   onMount(async () => {
+    requestAnimationFrame(() => inputEl?.focus());
     try {
       const list = await ipc.listThemes();
-      setThemes(list.map((t) => ({ id: t.id, name: t.name })));
+      if (!disposed) setThemes(list.map((t) => ({ id: t.id, name: t.name })));
     } catch (e) {
       console.error(e);
     }
+    if (disposed) return;
     await refreshActions();
+    if (disposed) return;
     if (props.onApplyLayout) {
       try {
-        setLayouts(await ipc.listLayouts());
+        const list = await ipc.listLayouts();
+        if (!disposed) setLayouts(list);
       } catch (e) {
         console.error("[palette] listLayouts failed", e);
       }
     }
-    off = await ipc.onActionsChanged(refreshActions);
+    if (disposed) return;
+    const unlisten = await ipc.onActionsChanged(refreshActions);
+    if (disposed) {
+      unlisten();
+    } else {
+      off = unlisten;
+    }
   });
-  // onCleanup 在组件同步上下文注册;off 在 onMount 的 await 之后才被赋值,
-  // 卸载时若监听器已注册则注销。
+  // onCleanup 在组件同步上下文注册;若在 await 期间卸载,disposed 守门立刻注销。
   onCleanup(() => {
+    disposed = true;
     off?.();
     off = null;
   });
@@ -186,7 +198,11 @@ export const CommandPalette: Component<CommandPaletteProps> = (props) => {
   const filtered = createMemo(() => {
     const query = q().trim().toLowerCase();
     if (!query) return allItems();
-    return allItems().filter((it) => it.label.toLowerCase().includes(query));
+    return allItems().filter(
+      (it) =>
+        it.label.toLowerCase().includes(query) ||
+        (it.hint?.toLowerCase().includes(query) ?? false),
+    );
   });
 
   const onKey = (e: KeyboardEvent) => {
@@ -221,9 +237,11 @@ export const CommandPalette: Component<CommandPaletteProps> = (props) => {
         "padding-top": "10vh",
         "z-index": 2000,
       }}
-      onClick={props.onClose}
+      onClick={() => props.onClose()}
     >
       <div
+        role="dialog"
+        aria-modal="true"
         onClick={(e) => e.stopPropagation()}
         style={{
           background: "var(--color-surface)",
@@ -239,8 +257,8 @@ export const CommandPalette: Component<CommandPaletteProps> = (props) => {
         }}
       >
         <input
+          ref={inputEl}
           data-testid="palette-input"
-          autofocus
           value={q()}
           onInput={(e) => {
             setQ(e.currentTarget.value);

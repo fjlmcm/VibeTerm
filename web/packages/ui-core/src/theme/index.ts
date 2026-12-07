@@ -33,11 +33,12 @@ export function applyShellTheme(theme: Theme) {
   } catch {
     /* private mode / quota — 忽略 */
   }
+  const next = theme.appearance === "dark" ? "dark" : "light";
+  root.style.colorScheme = next;
   // 同步窗口 NSAppearance(macOS)→ traffic lights 切到对应深 / 浅风格;
   // Windows / Linux 不接此 API,catch 吞掉
   try {
-    const next = theme.appearance === "dark" ? "dark" : "light";
-    void getCurrentWindow().setTheme(next);
+    void getCurrentWindow().setTheme(next).catch(() => {});
   } catch {
     /* not in Tauri context or unsupported — 忽略 */
   }

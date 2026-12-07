@@ -45,11 +45,17 @@ if [[ ! -x "$BINARY" ]]; then
 fi
 
 # 安全门:release 构建无条件忽略 VIBETERM_CONFIG_DIR(见 vibeterm-config::config_dir 的
-# debug_assertions 门),下面的"隔离 config"对 release bundle 其实不生效——smoke 实例会与
-# 用户正在运行的实例 last-writer-wins 抢真实 tasks.json。所以只要检测到任何非本 bundle 的
-# vibeterm 实例在跑就拒绝执行(CI runner 上没有用户实例,不受影响)。
+# debug_assertions 门),smoke 实例会直接读写真实 ~/Library/Application Support/VibeTerm。
+# 1) 检测到其他正在运行的 vibeterm 实例 → 拒绝执行(防 last-writer-wins 抢 tasks.json)。
+# 2) 本地已存在真实 tasks.json 且未显式传入 ALLOW_REAL_CONFIG=1(CI runner 上无此文件)→
+#    拒绝执行,避免把用户真实任务配置改坏。
 if ps -axo command= | grep -F "Contents/MacOS/vibeterm" | grep -v -F "$BINARY" | grep -qv grep; then
   echo "FAIL: 检测到用户正在运行的 VibeTerm 实例;release smoke 无法隔离 config,拒绝启动以免覆盖真实 tasks.json" >&2
+  exit 3
+fi
+REAL_TASKS_JSON="$HOME/Library/Application Support/VibeTerm/tasks.json"
+if [[ -f "$REAL_TASKS_JSON" && "${ALLOW_REAL_CONFIG:-0}" != "1" && -z "${CI:-}" ]]; then
+  echo "FAIL: 检测到真实用户配置 $REAL_TASKS_JSON;release 构建会忽略 VIBETERM_CONFIG_DIR。如确认继续请设 ALLOW_REAL_CONFIG=1" >&2
   exit 3
 fi
 
@@ -61,12 +67,7 @@ TS=$(date +%Y%m%d-%H%M%S)
 STDOUT_LOG="$SMOKE_DIR/$TS-stdout.log"
 SCREENSHOT="$SMOKE_DIR/$TS-screen.png"
 
-# 隔离 config:smoke 实例绝不读写用户真实 ~/Library/Application Support/VibeTerm.
-# 否则与用户运行中的实例 last-writer-wins 抢 tasks.json,会把用户已删的任务覆盖回来.
-export VIBETERM_CONFIG_DIR="${VIBETERM_CONFIG_DIR:-$SMOKE_DIR/config-$TS}"
-mkdir -p "$VIBETERM_CONFIG_DIR"
-trap 'rm -rf "$VIBETERM_CONFIG_DIR"' EXIT
-echo "==> isolated config: $VIBETERM_CONFIG_DIR"
+echo "==> note: release bundle uses standard Application Support dir (VIBETERM_CONFIG_DIR is debug-only)"
 
 echo "==> launching binary directly to capture Rust tracing"
 # 必须设 RUST_LOG, 否则 release 二进制默认不输出 tracing → 下面"无 panic"

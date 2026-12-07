@@ -6,6 +6,7 @@ import {
   type Component,
   For,
   Show,
+  createMemo,
   createResource,
   createSignal,
   onCleanup,
@@ -93,14 +94,16 @@ export const DiffViewer: Component<DiffViewerProps> = (props) => {
     }
   });
 
-  const files = () => {
+  const files = createMemo(() => {
     const d = data();
     return d ? parseUnifiedDiff(d.raw) : [];
-  };
+  });
 
   const onKey = (e: KeyboardEvent) => {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === "Escape") {
       e.preventDefault();
+      e.stopPropagation();
       props.onClose();
     }
   };
@@ -138,9 +141,11 @@ export const DiffViewer: Component<DiffViewerProps> = (props) => {
         "padding-top": "6vh",
         "z-index": 2100,
       }}
-      onClick={props.onClose}
+      onClick={() => props.onClose()}
     >
       <div
+        role="dialog"
+        aria-modal="true"
         onClick={(e) => e.stopPropagation()}
         style={{
           background: "var(--color-bg)",
@@ -179,7 +184,7 @@ export const DiffViewer: Component<DiffViewerProps> = (props) => {
           <span style={{ flex: "1" }} />
           <button
             data-testid="diff-close"
-            onClick={props.onClose}
+            onClick={() => props.onClose()}
             style={{ background: "transparent", border: "none", color: "var(--color-text-2)", cursor: "pointer", "font-size": "16px", padding: "2px 8px" }}
           >
             ✕

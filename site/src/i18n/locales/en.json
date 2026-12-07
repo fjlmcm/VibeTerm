@@ -123,7 +123,7 @@
   "section.download.subtitle": "Free, open source, everything local. Download and run, no signup.",
   "download.macos": "Download",
   "download.github": "GitHub repo",
-  "download.note": "macOS 11+ and Windows — same download page.",
+  "download.note": "macOS 13+ and Windows — same download page.",
   "download.build": "Or build it from source",
   "footer.tagline": "Sparks everywhere, clear at a glance.",
   "footer.license": "MIT License",

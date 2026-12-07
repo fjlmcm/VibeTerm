@@ -105,7 +105,8 @@ export const UpdateTab: Component = () => {
   };
 
   // ---- 启动自动检查开关 + 安装前"运行中"护栏 ----
-  const [autoCheck, setAutoCheck] = createSignal(true);
+  // 初始值对齐后端 Config::default().auto_check_updates === false,避免加载前闪一下勾选态
+  const [autoCheck, setAutoCheck] = createSignal(false);
   const [confirmInstall, setConfirmInstall] = createSignal(false);
   const [runningCount, setRunningCount] = createSignal(0);
 
@@ -215,7 +216,7 @@ export const UpdateTab: Component = () => {
               {/* 安装前护栏:有终端运行中 → 二次确认,防打断 agent(任务列表不丢,仅中断进程) */}
               <Show when={confirmInstall()}>
                 <div style={{ "margin-top": "10px", padding: "10px 12px", background: "var(--color-surface)", border: "1px solid var(--color-status-waiting, #e5a23d)", "border-radius": "8px" }}>
-                  <div style={{ "font-size": "12px", color: "var(--color-text)", "line-height": 1.5 }}>
+                  <div style={{ "font-size": "12px", color: "var(--color-text)", "line-height": "1.5" }}>
                     {t("update.app.running_warn", { count: String(runningCount()) })}
                   </div>
                   <div style={{ display: "flex", gap: "8px", "margin-top": "8px" }}>

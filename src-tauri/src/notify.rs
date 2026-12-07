@@ -336,11 +336,13 @@ pub(crate) fn maybe_persistent_remind(app: &AppHandle, state: &AppState) {
         }
     }
     let configured = prefs.events.done.sound.as_deref().unwrap_or("");
-    let fe = frontend_sound_for(app, configured, "ringtone2");
-    let _ = app.emit(
-        "notification_play_sound",
-        serde_json::json!({ "sound": fe }),
-    );
+    if !play_sound_native(app, configured, "ringtone2") {
+        let fe = frontend_sound_for(app, configured, "ringtone2");
+        let _ = app.emit(
+            "notification_play_sound",
+            serde_json::json!({ "sound": fe }),
+        );
+    }
 }
 
 /// 解析 sound 字段, 返回 (use_frontend_audio, native_sound, raw_sound).
@@ -371,10 +373,7 @@ pub(crate) fn is_bundled_sound(app: &AppHandle, name: &str) -> bool {
     let Ok(res_dir) = app.path().resource_dir() else {
         return false;
     };
-    res_dir
-        .join("resources/sounds")
-        .join(format!("{name}.mp3"))
-        .is_file()
+    resolve_sound_in_dir(&res_dir.join("resources/sounds"), name, "mp3").is_some()
 }
 
 /// 在聚合状态跃迁时弹系统通知。
@@ -484,12 +483,11 @@ pub(crate) fn fire_waiting_input_notification(
     let title = "VibeTerm — 等待你的输入".to_string();
     let configured = event_prefs.sound.as_deref().unwrap_or("");
     // 通知点击聚焦:把 task_id 编进通知 id(i32),前端 click listener 用它切到对应 task。
-    // 声音由 send_notification 内部 afplay(绕开 webview),tone20 作 fallback。
+    // 声音由 send_notification 内部走 rodio 进程内播放(绕开 webview),tone20 作 fallback。
     send_notification(app, task_id, title, body, configured, "tone20");
 }
 
-/// 实际发系统通知 + 自定义文件音效旁路 + 记录 last_notify (用于点击聚焦).
-/// 把 builder 那块从 notify_status_transition 抽出来给 hook 路径复用.
+/// 实际发系统通知 + 进程内音频播放 + 记录 last_notify (用于点击聚焦)。
 pub(crate) fn send_notification(
     app: &AppHandle,
     task_id: vibeterm_ipc::TaskId,
@@ -500,7 +498,7 @@ pub(crate) fn send_notification(
 ) {
     use tauri_plugin_notification::NotificationExt;
     let id: i32 = i32::try_from(task_id).unwrap_or(0);
-    // 横幅:tauri-plugin-notification 走 Rust 端、不经 webview。不带 .sound —— 声音单独 afplay。
+    // 横幅:tauri-plugin-notification 走 Rust 端、不经 webview。不带 .sound —— 声音由 rodio 独立播放。
     match app
         .notification()
         .builder()
@@ -510,7 +508,7 @@ pub(crate) fn send_notification(
         .show()
     {
         Ok(()) => {
-            // 声音:Rust afplay 直接播文件,绕开 webview 的 autoplay/后台限制
+            // 声音:Rust rodio 进程内播放,绕开 webview 的 autoplay/后台限制
             // (webview <audio> 在无 user gesture / 窗口后台时被拦 —— 这正是"有时没声音"的根因)。
             play_sound_native(app, configured, fallback);
             if let Some(s) = app.try_state::<AppState>() {
@@ -527,34 +525,46 @@ pub(crate) fn send_notification(
     }
 }
 
-/// 进程内音频播放线程的句柄。afplay 每次 fork 新进程、开关默认音频输出设备,GUI app 子进程
-/// 下连续播放第二次常哑(afplay 自身 exit 0,声音却没出来)。改用 rodio:常驻线程持有一个
-/// OutputStream(设备一直开、不反复开关),每次播放只塞一个 Sink。
-pub(crate) static AUDIO_TX: std::sync::OnceLock<std::sync::mpsc::Sender<std::path::PathBuf>> =
+/// 进程内音频播放线程的句柄(有界队列,避免突发通知堆积陈旧提示音)。
+/// 常驻线程持有一个 rodio OutputStream(设备常开、不反复开关),每次播放塞一个 Sink。
+pub(crate) static AUDIO_TX: std::sync::OnceLock<std::sync::mpsc::SyncSender<std::path::PathBuf>> =
     std::sync::OnceLock::new();
 
 /// 启动常驻音频线程(持有 rodio OutputStream)。app 启动时调用一次。
+/// 启动期若无音频设备不永久退出线程,而是在后续收到播放请求时惰性重试初始化。
 pub(crate) fn init_audio_thread() {
-    let (tx, rx) = std::sync::mpsc::channel::<std::path::PathBuf>();
+    const AUDIO_QUEUE_CAP: usize = 4;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<std::path::PathBuf>(AUDIO_QUEUE_CAP);
     let spawned = std::thread::Builder::new()
         .name("vibeterm-audio".into())
         .spawn(move || {
-            let (_stream, handle) = match rodio::OutputStream::try_default() {
-                Ok(s) => {
-                    tracing::info!("audio: OutputStream 就绪(常驻)");
-                    s
-                }
-                Err(e) => {
-                    tracing::warn!(err = %e, "audio: 无默认输出设备,通知声音禁用");
-                    return;
-                }
-            };
+            let mut output: Option<(rodio::OutputStream, rodio::OutputStreamHandle)> =
+                match rodio::OutputStream::try_default() {
+                    Ok(s) => {
+                        tracing::info!("audio: OutputStream 就绪(常驻)");
+                        Some(s)
+                    }
+                    Err(e) => {
+                        tracing::warn!(err = %e, "audio: 启动时无默认输出设备,将在播放时重试");
+                        None
+                    }
+                };
             // _stream 在本线程常驻 alive。串行播放:每条通知开一个 Sink,append 后
-            // sleep_until_end 同步播到完再释放 —— 不用 detach。detach 是把 source 挂到 mixer
-            // 异步播,连续播放时第二个 source 常不出声(用户实测:第二次弹了通知却没声音)。
-            // 串行 = 每次独立 Sink、播完即释放,连续多次稳定。每步打 debug 便于诊断。
+            // sleep_until_end 同步播到完再释放 —— 不用 detach(detach 连续播放常哑)。
             while let Ok(path) = rx.recv() {
                 tracing::info!(path = %path.display(), "audio: 收到播放请求");
+                if output.is_none() {
+                    match rodio::OutputStream::try_default() {
+                        Ok(s) => {
+                            tracing::info!("audio: OutputStream 延迟初始化就绪");
+                            output = Some(s);
+                        }
+                        Err(e) => {
+                            tracing::warn!(err = %e, "audio: 无默认输出设备,跳过本次播放");
+                            continue;
+                        }
+                    }
+                }
                 let src = match std::fs::File::open(&path) {
                     Ok(f) => match rodio::Decoder::new(std::io::BufReader::new(f)) {
                         Ok(s) => s,
@@ -568,14 +578,19 @@ pub(crate) fn init_audio_thread() {
                         continue;
                     }
                 };
-                match rodio::Sink::try_new(&handle) {
-                    Ok(sink) => {
+                let sink_res = output.as_ref().map(|(_, h)| rodio::Sink::try_new(h));
+                match sink_res {
+                    Some(Ok(sink)) => {
                         sink.append(src);
                         tracing::info!("audio: 开始播放(Sink)");
                         sink.sleep_until_end(); // 同步播到完,本线程串行
                         tracing::info!("audio: 播放结束");
                     }
-                    Err(e) => tracing::warn!(err = %e, "audio: Sink 创建失败"),
+                    Some(Err(e)) => {
+                        tracing::warn!(err = %e, "audio: Sink 创建失败,重置 OutputStream 待下次重试");
+                        output = None;
+                    }
+                    None => {}
                 }
             }
             tracing::warn!("audio: 播放线程退出(channel 关闭)");
@@ -587,27 +602,39 @@ pub(crate) fn init_audio_thread() {
     }
 }
 
-/// 播放通知声音 —— 解析文件路径后发给常驻音频线程(rodio 进程内播放,绕开 afplay 反复 fork)。
+/// 播放通知声音 —— 解析文件路径后发给常驻音频线程(rodio 进程内播放)。
 /// `configured` 解析不到(空 / "default" / 无此文件)就退到 `fallback`;再不行则静默。
-pub(crate) fn play_sound_native(app: &AppHandle, configured: &str, fallback: &str) {
+/// 返回 true 表示原生通道可用(已入队或因突发满队被节流丢弃);false 表示无可播文件或音频线程不可用。
+pub(crate) fn play_sound_native(app: &AppHandle, configured: &str, fallback: &str) -> bool {
     let path =
         resolve_sound_to_path(app, configured).or_else(|| resolve_sound_to_path(app, fallback));
     let Some(path) = path else {
         tracing::debug!(configured, fallback, "notify 声音:无可播文件,静默");
-        return;
+        return false;
     };
-    tracing::info!(path = %path.display(), "notify 声音 → rodio(send)");
+    tracing::info!(path = %path.display(), "notify 声音 → rodio(try_send)");
     match AUDIO_TX.get() {
-        Some(tx) => {
-            let _ = tx.send(path);
+        Some(tx) => match tx.try_send(path) {
+            Ok(()) => true,
+            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                tracing::debug!("notify 声音:队列已满,丢弃溢出播放请求");
+                true
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                tracing::warn!("notify 声音:音频线程已断开");
+                false
+            }
+        },
+        None => {
+            tracing::warn!("notify 声音:音频线程未初始化");
+            false
         }
-        None => tracing::warn!("notify 声音:音频线程未初始化"),
     }
 }
 
-/// agent hook 触发的"完成"通知 — 走完整守门 (preflight 通用),
-/// 但事件 prefs 走 events.done (老 toml 字段, 语义重定义为 "agent_completed via hook").
-/// throttle: 同 session_id 30s 内最多 1 发, 防 agent 来回对话连发.
+/// agent 完成通知(由纯嗅探或 transcript 只读轮询触发) — 走完整守门 (preflight 通用),
+/// 事件偏好走 `notify.toml` 的 `events.done`。
+/// throttle: 同 session_id 冷却窗口内最多 1 发, 防连续误报/双路重复。
 pub fn fire_agent_completed_notification(
     app: &AppHandle,
     tasks: &TaskRegistry,
@@ -652,16 +679,16 @@ pub fn fire_agent_completed_notification(
     let configured = event_prefs.sound.as_deref().unwrap_or("");
     match route {
         NotifyRoute::Background => {
-            // 后台:系统横幅 + afplay 声音,都走 Rust 端、不经 webview。
-            tracing::info!(configured, "fire 完成通知 → Background(横幅 + afplay)");
+            // 后台:系统横幅 + rodio 声音,都走 Rust 端、不经 webview。
+            tracing::info!(configured, "fire 完成通知 → Background(横幅 + rodio)");
             send_notification(app, task_id, title, body, configured, "ringtone2");
         }
         NotifyRoute::ForegroundLight => {
-            // 前台轻提示:不发横幅(macOS 前台横幅常被吞),只 afplay 一声 + 列表行高亮。
-            // afplay 是独立进程,前台也不受 webview autoplay 限制,稳。
+            // 前台轻提示:不发横幅(macOS 前台横幅常被吞),只 rodio 播一声 + 列表行高亮。
+            // 进程内原生播放不受 webview autoplay 限制,稳。
             tracing::info!(
                 configured,
-                "fire 完成通知 → ForegroundLight(afplay + 行高亮)"
+                "fire 完成通知 → ForegroundLight(rodio + 行高亮)"
             );
             play_sound_native(app, configured, "ringtone2");
             let _ = app.emit("task_flash", task_id);
@@ -723,6 +750,71 @@ pub(crate) fn sound_is_file_path(s: &str) -> bool {
         || drive_abs
 }
 
+/// 校验声音名是单个安全文件名 stem(无 `/`、`\`、`..`、`\0`,且仅含单个 `Component::Normal`)。
+pub(crate) fn is_safe_sound_name(name: &str) -> bool {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains(['/', '\\', '\0'])
+        || name.contains("..")
+    {
+        return false;
+    }
+    let mut comps = std::path::Path::new(name).components();
+    matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none()
+}
+
+/// 在指定根目录内解析 `<stem>.<ext>`,拒绝路径穿越及指向根目录外的符号链接。
+pub(crate) fn resolve_sound_in_dir(
+    dir: &std::path::Path,
+    stem: &str,
+    ext: &str,
+) -> Option<std::path::PathBuf> {
+    if !is_safe_sound_name(stem) {
+        return None;
+    }
+    let dir_canon = std::fs::canonicalize(dir).ok()?;
+    let candidate = dir_canon.join(format!("{stem}.{ext}"));
+    let canon = std::fs::canonicalize(&candidate).ok()?;
+    if canon.is_file() && canon.starts_with(&dir_canon) {
+        Some(canon)
+    } else {
+        None
+    }
+}
+
+/// 校验用户自选音频文件路径:先 canonicalize,再校验是普通文件、真实目标扩展名为音频、
+/// 且落在 home 目录之内(防 `~/evil.mp3 -> ~/secret.txt` 符号链接扩展名绕过与越界读)。
+pub(crate) fn resolve_user_sound_path(
+    raw_path: &std::path::Path,
+    home_dir: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    let canon = match std::fs::canonicalize(raw_path) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(path = %raw_path.display(), err = %e, "notify sound canonicalize failed");
+            return None;
+        }
+    };
+    if !canon.is_file() {
+        return None;
+    }
+    if mime_for_ext(&canon) == "application/octet-stream" {
+        tracing::warn!(path = %canon.display(), "notify sound rejected: non-audio extension");
+        return None;
+    }
+    // HOME 也 canonicalize,避免 /var → /private/var 等符号链接导致合法路径被误拒。
+    let home_ok = home_dir.and_then(|h| {
+        let home_canon = std::fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf());
+        canon.starts_with(&home_canon).then_some(())
+    });
+    if home_ok.is_some() {
+        return Some(canon);
+    }
+    tracing::warn!(path = %canon.display(), "notify sound rejected: outside home dir");
+    None
+}
+
 /// 把 NotifyPrefs.sound 字段解析为可读的本地音频文件.
 /// 返回 None 表示走系统默认(空字符串 / "default" / 没匹配到任何声音文件).
 ///
@@ -738,52 +830,30 @@ pub(crate) fn resolve_sound_to_path(app: &AppHandle, sound: &str) -> Option<std:
     }
     if sound_is_file_path(s) {
         let p = vibeterm_config::expand_user_path(s);
-        if !p.is_file() {
-            return None;
-        }
-        // 收敛任意文件读取:仅允许音频扩展名,且 canonicalize 后必须落在 $HOME 内.
-        // (前端可控字符串 → 此前可读 /etc/passwd、~/.ssh/id_rsa 等任意 <10MB 文件)
-        if mime_for_ext(&p) == "application/octet-stream" {
-            tracing::warn!(path = %p.display(), "notify sound rejected: non-audio extension");
-            return None;
-        }
-        let canon = match std::fs::canonicalize(&p) {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!(path = %p.display(), err = %e, "notify sound canonicalize failed");
-                return None;
-            }
-        };
-        // HOME 也 canonicalize,避免 /var → /private/var 等符号链接导致合法路径被误拒.
-        // dirs::home_dir() 而非 $HOME —— Windows 默认没有 $HOME, 否则所有自定义路径都被拒.
-        let home_ok = dirs::home_dir().and_then(|h| {
-            let home_canon = std::fs::canonicalize(&h).unwrap_or(h);
-            canon.starts_with(&home_canon).then_some(())
-        });
-        if home_ok.is_some() {
-            return Some(canon);
-        }
-        tracing::warn!(path = %canon.display(), "notify sound rejected: outside home dir");
+        let home = dirs::home_dir();
+        return resolve_user_sound_path(&p, home.as_deref());
+    }
+    if !is_safe_sound_name(s) {
+        tracing::warn!(sound = s, "notify sound rejected: unsafe sound name");
         return None;
     }
     // 自带:打包资源里 resources/sounds/<id>.mp3
     if let Ok(res_dir) = app.path().resource_dir() {
-        let bundled = res_dir.join("resources/sounds").join(format!("{s}.mp3"));
-        if bundled.is_file() {
-            return Some(bundled);
+        if let Some(p) = resolve_sound_in_dir(&res_dir.join("resources/sounds"), s, "mp3") {
+            return Some(p);
         }
     }
     // macOS 系统名 fallback
     #[cfg(target_os = "macos")]
     {
-        let sys = std::path::PathBuf::from("/System/Library/Sounds").join(format!("{s}.aiff"));
-        if sys.is_file() {
-            return Some(sys);
+        if let Some(p) =
+            resolve_sound_in_dir(std::path::Path::new("/System/Library/Sounds"), s, "aiff")
+        {
+            return Some(p);
         }
         if let Some(home) = dirs::home_dir() {
-            let user = home.join("Library/Sounds").join(format!("{s}.aiff"));
-            if user.is_file() {
-                return Some(user);
+            if let Some(p) = resolve_sound_in_dir(&home.join("Library/Sounds"), s, "aiff") {
+                return Some(p);
             }
         }
     }
@@ -791,11 +861,10 @@ pub(crate) fn resolve_sound_to_path(app: &AppHandle, sound: &str) -> Option<std:
     #[cfg(target_os = "windows")]
     {
         if let Ok(root) = std::env::var("SystemRoot") {
-            let sys = std::path::PathBuf::from(root)
-                .join("Media")
-                .join(format!("{s}.wav"));
-            if sys.is_file() {
-                return Some(sys);
+            if let Some(p) =
+                resolve_sound_in_dir(&std::path::PathBuf::from(root).join("Media"), s, "wav")
+            {
+                return Some(p);
             }
         }
     }
@@ -828,30 +897,36 @@ pub(crate) async fn preview_notify_sound(
     app: AppHandle,
     sound: String,
 ) -> IpcResult<NotifySoundData> {
-    use base64::Engine;
-    let path = resolve_sound_to_path(&app, &sound).ok_or_else(|| IpcError::NotFound {
-        resource: "notify_sound".into(),
-        id: sound.clone(),
-    })?;
-    let meta = std::fs::metadata(&path).map_err(|e| IpcError::Unknown {
-        trace_id: format!("notify_sound_meta:{e}"),
-    })?;
-    if meta.len() > NOTIFY_SOUND_MAX_BYTES {
-        return Err(IpcError::PermissionDenied {
-            reason: format!(
-                "audio file too large ({} bytes, max {})",
-                meta.len(),
-                NOTIFY_SOUND_MAX_BYTES
-            ),
-        });
-    }
-    let bytes = std::fs::read(&path).map_err(|e| IpcError::Unknown {
-        trace_id: format!("notify_sound_read:{e}"),
-    })?;
-    Ok(NotifySoundData {
-        mime: mime_for_ext(&path).to_string(),
-        base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+    tokio::task::spawn_blocking(move || {
+        use base64::Engine;
+        let path = resolve_sound_to_path(&app, &sound).ok_or_else(|| IpcError::NotFound {
+            resource: "notify_sound".into(),
+            id: sound.clone(),
+        })?;
+        let meta = std::fs::metadata(&path).map_err(|e| IpcError::Unknown {
+            trace_id: format!("notify_sound_meta:{e}"),
+        })?;
+        if meta.len() > NOTIFY_SOUND_MAX_BYTES {
+            return Err(IpcError::PermissionDenied {
+                reason: format!(
+                    "audio file too large ({} bytes, max {})",
+                    meta.len(),
+                    NOTIFY_SOUND_MAX_BYTES
+                ),
+            });
+        }
+        let bytes = std::fs::read(&path).map_err(|e| IpcError::Unknown {
+            trace_id: format!("notify_sound_read:{e}"),
+        })?;
+        Ok(NotifySoundData {
+            mime: mime_for_ext(&path).to_string(),
+            base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+        })
     })
+    .await
+    .map_err(|e| IpcError::Unknown {
+        trace_id: format!("notify_sound_join:{e}"),
+    })?
 }
 
 /// 自带声音库:从 bundle resources/sounds/sounds.json 读清单.
@@ -999,5 +1074,73 @@ mod tests {
         assert!(!sound_is_file_path("default"));
         assert!(!sound_is_file_path(""));
         assert!(!sound_is_file_path("C:")); // 裸盘符不算
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn user_sound_rejects_symlink_extension_bypass() {
+        let base = std::env::temp_dir().join(format!(
+            "vibeterm-notify-symlink-{}",
+            crate::window_ipc::chrono_label()
+        ));
+        let home = base.join("home");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // 1) symlink .mp3 -> non-audio file inside home: must be rejected
+        let secret = home.join("secret.txt");
+        std::fs::write(&secret, b"secret").unwrap();
+        let fake_mp3 = home.join("evil.mp3");
+        std::os::unix::fs::symlink(&secret, &fake_mp3).unwrap();
+        assert!(resolve_user_sound_path(&fake_mp3, Some(&home)).is_none());
+
+        // 2) symlink .mp3 -> audio file outside home: must be rejected
+        let outside_mp3 = outside.join("outside.mp3");
+        std::fs::write(&outside_mp3, b"mp3").unwrap();
+        let escape_mp3 = home.join("escape.mp3");
+        std::os::unix::fs::symlink(&outside_mp3, &escape_mp3).unwrap();
+        assert!(resolve_user_sound_path(&escape_mp3, Some(&home)).is_none());
+
+        // 3) real audio file inside home: must succeed
+        let ok_mp3 = home.join("bell.mp3");
+        std::fs::write(&ok_mp3, b"mp3").unwrap();
+        assert!(resolve_user_sound_path(&ok_mp3, Some(&home)).is_some());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sound_name_rejects_traversal_and_unsafe_stems() {
+        assert!(!is_safe_sound_name(""));
+        assert!(!is_safe_sound_name("."));
+        assert!(!is_safe_sound_name(".."));
+        assert!(!is_safe_sound_name("../secret"));
+        assert!(!is_safe_sound_name("../../etc/passwd"));
+        assert!(!is_safe_sound_name("sub/bell"));
+        assert!(!is_safe_sound_name("sub\\bell"));
+        assert!(!is_safe_sound_name("bell\0x"));
+        assert!(is_safe_sound_name("ringtone2"));
+        assert!(is_safe_sound_name("Glass"));
+
+        let base = std::env::temp_dir().join(format!(
+            "vibeterm-notify-dir-{}",
+            crate::window_ipc::chrono_label()
+        ));
+        let root = base.join("sounds");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(base.join("escape.mp3"), b"mp3").unwrap();
+        std::fs::write(root.join("ok.mp3"), b"mp3").unwrap();
+
+        assert!(resolve_sound_in_dir(&root, "../escape", "mp3").is_none());
+        assert!(resolve_sound_in_dir(&root, "ok", "mp3").is_some());
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(base.join("escape.mp3"), root.join("sym.mp3")).unwrap();
+            assert!(resolve_sound_in_dir(&root, "sym", "mp3").is_none());
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

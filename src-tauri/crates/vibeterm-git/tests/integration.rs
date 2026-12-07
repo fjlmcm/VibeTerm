@@ -143,3 +143,58 @@ async fn remove_force_when_dirty() {
     remove_worktree(&repo, &wt, true).await.unwrap();
     assert_eq!(list_worktrees(&repo).await.unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn add_worktree_resolves_relative_path_against_repo() {
+    if !git_available() {
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    init_repo(&repo);
+
+    let entry = add_worktree(
+        &repo,
+        Path::new("../wt-rel"),
+        BranchSpec::NewFromHead {
+            branch: "rel-branch".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let expected = tmp.path().join("wt-rel").canonicalize().unwrap();
+    let actual = Path::new(&entry.path).canonicalize().unwrap();
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test]
+async fn diff_caps_large_output_and_ignores_ext_diff() {
+    if !git_available() {
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    init_repo(&repo);
+
+    // 即使仓库配了恶意 diff.external,--no-ext-diff 也必须忽略它
+    let marker = tmp.path().join("ext_diff_ran");
+    let ext_cmd = format!("touch {}", marker.display());
+    run(&repo, &["config", "diff.external", &ext_cmd]);
+
+    // 写一个 > MAX_DIFF_BYTES 的改动
+    let big = "a".repeat(vibeterm_git::MAX_DIFF_BYTES + 200_000);
+    std::fs::write(repo.join("README.md"), big).unwrap();
+
+    let out = vibeterm_git::diff(&repo, &vibeterm_git::DiffSource::Unstaged)
+        .await
+        .unwrap();
+    assert!(!marker.exists(), "--no-ext-diff must prevent diff.external");
+    assert!(out.len() > vibeterm_git::MAX_DIFF_BYTES);
+    assert!(
+        out.len() <= vibeterm_git::MAX_DIFF_BYTES + 4,
+        "diff output should be capped near MAX_DIFF_BYTES+1, got {}",
+        out.len()
+    );
+}

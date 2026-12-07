@@ -79,16 +79,21 @@ impl TerminalRegistry {
         Ok(id)
     }
 
-    /// 写 PTY stdin。阻塞 I/O:前台进程不读 stdin 且输入队列满时 write_all 会挂住,
-    /// 所以只在 map 锁内取 Arc,写在锁外做;调用方应在 blocking 线程上调用。
-    pub fn write(&self, id: TerminalId, data: &[u8]) -> Result<(), TerminalRegistryError> {
-        let t = self
-            .terminals
+    /// 查表 clone `Arc<Terminal>` 后立刻释放 map 锁,避免持 registry 锁调任何 Terminal 方法
+    /// (防 `terminals -> Terminal 内部锁` 成环,也防单个终端阻塞拖住其它终端)。
+    fn get_terminal(&self, id: TerminalId) -> Result<Arc<Terminal>, TerminalRegistryError> {
+        self.terminals
             .lock()
             .map_err(|_| TerminalRegistryError::Poisoned)?
             .get(&id)
             .cloned()
-            .ok_or(TerminalRegistryError::NotFound(id))?;
+            .ok_or(TerminalRegistryError::NotFound(id))
+    }
+
+    /// 写 PTY stdin。阻塞 I/O:前台进程不读 stdin 且输入队列满时 write_all 会挂住,
+    /// 所以只在 map 锁内取 Arc,写在锁外做;调用方应在 blocking 线程上调用。
+    pub fn write(&self, id: TerminalId, data: &[u8]) -> Result<(), TerminalRegistryError> {
+        let t = self.get_terminal(id)?;
         t.write(data)?;
         Ok(())
     }
@@ -100,25 +105,27 @@ impl TerminalRegistry {
         rows: u16,
         cols: u16,
     ) -> Result<(), TerminalRegistryError> {
-        let map = self
-            .terminals
-            .lock()
-            .map_err(|_| TerminalRegistryError::Poisoned)?;
-        let t = map.get(&id).ok_or(TerminalRegistryError::NotFound(id))?;
+        let t = self.get_terminal(id)?;
         t.resize(rows, cols)?;
         Ok(())
     }
 
     pub fn close(&self, id: TerminalId) -> Result<(), TerminalRegistryError> {
-        let mut map = self
-            .terminals
-            .lock()
-            .map_err(|_| TerminalRegistryError::Poisoned)?;
-        match map.remove(&id) {
-            Some(_) => {
+        // 先 remove 出 Arc 并立刻释放 terminals 锁,再清 tail_handles 与 drop Terminal
+        // (Terminal::drop 会发信号/启线程,不得在 registry 锁内执行)。
+        let removed = {
+            let mut map = self
+                .terminals
+                .lock()
+                .map_err(|_| TerminalRegistryError::Poisoned)?;
+            map.remove(&id)
+        };
+        match removed {
+            Some(term) => {
                 if let Ok(mut t) = self.tail_handles.lock() {
                     t.remove(&id);
                 }
+                drop(term);
                 tracing::info!(terminal_id = id, "pty closed (drop)");
                 Ok(())
             }
@@ -157,11 +164,7 @@ impl TerminalRegistry {
         id: TerminalId,
         sink: S,
     ) -> Result<SinkId, TerminalRegistryError> {
-        let map = self
-            .terminals
-            .lock()
-            .map_err(|_| TerminalRegistryError::Poisoned)?;
-        let t = map.get(&id).ok_or(TerminalRegistryError::NotFound(id))?;
+        let t = self.get_terminal(id)?;
         Ok(t.add_sink(sink))
     }
 
@@ -171,11 +174,13 @@ impl TerminalRegistry {
         id: TerminalId,
         sink_id: SinkId,
     ) -> Result<(), TerminalRegistryError> {
-        let map = self
+        let t = self
             .terminals
             .lock()
-            .map_err(|_| TerminalRegistryError::Poisoned)?;
-        if let Some(t) = map.get(&id) {
+            .map_err(|_| TerminalRegistryError::Poisoned)?
+            .get(&id)
+            .cloned();
+        if let Some(t) = t {
             t.remove_sink(sink_id);
         }
         Ok(())
@@ -185,21 +190,13 @@ impl TerminalRegistry {
     /// 返回 (0, 0) 表示 spawn 后尚未 resize。视图变可见时用它判断 PTY 是否已被
     /// 别的视图(浮窗)改成别的尺寸 → 不一致则本视图 buffer 已被污染,需清屏重绘。
     pub fn size(&self, id: TerminalId) -> Result<(u16, u16), TerminalRegistryError> {
-        let map = self
-            .terminals
-            .lock()
-            .map_err(|_| TerminalRegistryError::Poisoned)?;
-        let t = map.get(&id).ok_or(TerminalRegistryError::NotFound(id))?;
+        let t = self.get_terminal(id)?;
         Ok(t.size())
     }
 
     /// 读取 terminal 的 scrollback 快照(不订阅,纯查询)
     pub fn scrollback(&self, id: TerminalId) -> Result<Vec<u8>, TerminalRegistryError> {
-        let map = self
-            .terminals
-            .lock()
-            .map_err(|_| TerminalRegistryError::Poisoned)?;
-        let t = map.get(&id).ok_or(TerminalRegistryError::NotFound(id))?;
+        let t = self.get_terminal(id)?;
         Ok(t.scrollback_snapshot())
     }
 
@@ -209,8 +206,8 @@ impl TerminalRegistry {
 
     /// terminal 的 shell pid(供 agent 进程识别)
     pub fn pid_of(&self, id: TerminalId) -> Option<u32> {
-        let map = self.terminals.lock().ok()?;
-        map.get(&id)?.child_pid()
+        let t = self.terminals.lock().ok()?.get(&id).cloned()?;
+        t.child_pid()
     }
 }
 

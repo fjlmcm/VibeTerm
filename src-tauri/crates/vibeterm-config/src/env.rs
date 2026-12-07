@@ -85,14 +85,18 @@ impl EnvFile {
         let mut out: HashMap<String, String> = HashMap::new();
         if let Some(p) = &self.proxy {
             if p.enabled {
-                if let Some(v) = &p.http {
-                    out.insert("HTTP_PROXY".into(), v.clone());
-                }
-                if let Some(v) = &p.https {
-                    out.insert("HTTPS_PROXY".into(), v.clone());
-                }
-                if let Some(v) = &p.no_proxy {
-                    out.insert("NO_PROXY".into(), v.clone());
+                for (k, v) in [
+                    ("HTTP_PROXY", p.http.as_deref()),
+                    ("HTTPS_PROXY", p.https.as_deref()),
+                    ("NO_PROXY", p.no_proxy.as_deref()),
+                ] {
+                    if let Some(v) = v {
+                        if is_valid_env_pair(k, v) {
+                            out.insert(k.into(), v.to_string());
+                        } else {
+                            tracing::warn!(key = %k, "skipping invalid proxy env var (contains '=' or NUL)");
+                        }
+                    }
                 }
             }
         }
@@ -100,12 +104,54 @@ impl EnvFile {
         for (k, v) in &self.env {
             // std::process::Command::env 对含 '=' 或 NUL 的 key、含 NUL 的 value 会 panic;
             // env.toml 用户可控,跳过非法对并记 warn,避免 PTY spawn 时崩溃。
-            if k.is_empty() || k.contains('=') || k.contains('\0') || v.contains('\0') {
+            if !is_valid_env_pair(k, v) {
                 tracing::warn!(key = %k, "skipping invalid env var (contains '=' or NUL)");
                 continue;
             }
             out.insert(k.clone(), v.clone());
         }
         out.into_iter().collect()
+    }
+}
+
+fn is_valid_env_pair(k: &str, v: &str) -> bool {
+    !k.is_empty() && !k.contains('=') && !k.contains('\0') && !v.contains('\0')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn to_env_pairs_filters_invalid_proxy_and_env_values() {
+        let mut env = HashMap::new();
+        env.insert("GOOD".into(), "ok".into());
+        env.insert("BAD=KEY".into(), "x".into());
+        env.insert("".into(), "empty".into());
+        env.insert("NUL_VAL".into(), "a\0b".into());
+
+        let file = EnvFile {
+            schema_version: 1,
+            env,
+            proxy: Some(ProxySection {
+                enabled: true,
+                http: Some("http://127.0.0.1:7890".into()),
+                https: Some("http://bad\0proxy".into()),
+                no_proxy: Some("localhost,127.0.0.1\0".into()),
+            }),
+            clipboard_images: None,
+        };
+
+        let pairs: HashMap<String, String> = file.to_env_pairs().into_iter().collect();
+        assert_eq!(pairs.get("GOOD").map(String::as_str), Some("ok"));
+        assert_eq!(
+            pairs.get("HTTP_PROXY").map(String::as_str),
+            Some("http://127.0.0.1:7890")
+        );
+        assert!(!pairs.contains_key("HTTPS_PROXY"));
+        assert!(!pairs.contains_key("NO_PROXY"));
+        assert!(!pairs.contains_key("BAD=KEY"));
+        assert!(!pairs.contains_key(""));
+        assert!(!pairs.contains_key("NUL_VAL"));
     }
 }

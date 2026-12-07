@@ -105,11 +105,22 @@ pub(crate) async fn detect_agent_for_terminal(
     terminal_id: TerminalId,
     state: tauri::State<'_, AppState>,
 ) -> IpcResult<Option<String>> {
-    let kind = state.terminals.pid_of(terminal_id).and_then(|pid| {
-        vibeterm_status::ProcessTable::snapshot()
-            .detect_agent_for_shell(pid)
-            .map(|k| k.as_str().to_string())
-    });
+    let pid = state.terminals.pid_of(terminal_id);
+    let kind = match pid {
+        Some(pid) => {
+            crate::join_blocking_or(
+                tokio::task::spawn_blocking(move || {
+                    vibeterm_status::ProcessTable::snapshot()
+                        .detect_agent_for_shell(pid)
+                        .map(|k| k.as_str().to_string())
+                }),
+                None,
+                "detect_agent_for_terminal",
+            )
+            .await
+        }
+        None => None,
+    };
     tracing::info!(terminal_id, agent_kind = ?kind, "detect_agent_for_terminal");
     Ok(kind)
 }
@@ -226,9 +237,12 @@ pub(crate) async fn execute_action(
             if matches!(action.mode, ActionMode::CurrentTerminal) {
                 payload.push(b'\n');
             }
-            state
-                .terminals
-                .write(tid, &payload)
+            let terminals = state.terminals.clone();
+            tokio::task::spawn_blocking(move || terminals.write(tid, &payload))
+                .await
+                .map_err(|e| IpcError::Unknown {
+                    trace_id: format!("write_join:{e}"),
+                })?
                 .map_err(|e| IpcError::Unknown {
                     trace_id: format!("write:{e}"),
                 })?;

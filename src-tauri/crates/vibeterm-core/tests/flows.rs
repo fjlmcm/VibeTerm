@@ -380,20 +380,14 @@ fn active_task_done_when_window_unfocused() {
     let tasks = TaskRegistry::new();
     let agent = tasks.create("agent".into(), None, None).unwrap();
     tasks.set_active_main(agent).unwrap(); // agent 就是当前选中 task
+    tasks.attach_terminal(agent, 1).unwrap();
 
-    // 窗口有焦点(默认)+ 当前 task 答完 → Idle(正盯着,不打扰)。
-    tasks.set_agent_turn_done(agent, 1, true, None).unwrap();
-    assert_eq!(
-        tasks.aggregated_status_of(agent).unwrap(),
-        Some(TaskStatus::Idle),
-        "聚焦时当前 task 完成 → Idle"
-    );
-
-    // 切到别的 app(窗口失焦)→ 当前 task 不再算"盯着" → Done(未看)+ 计角标。
+    // 先切到别的 app(窗口失焦),再答完 → 当前 task 不再算"盯着" → Done(未看)+ 计角标。
     assert!(
         tasks.set_window_focused(false).unwrap(),
         "焦点变化应返回 true"
     );
+    tasks.set_agent_turn_done(agent, 1, true, None).unwrap();
     assert_eq!(
         tasks.aggregated_status_of(agent).unwrap(),
         Some(TaskStatus::Done),
@@ -419,6 +413,37 @@ fn active_task_done_when_window_unfocused() {
     );
 }
 
+// 当前聚焦(用户正盯着)时完成应保持 seen=true,即使之后失焦也不会凭空冒出未看 Done / 角标。
+#[test]
+fn active_focused_completion_stays_seen_even_after_blur() {
+    let _cfg = isolated_config();
+    let tasks = TaskRegistry::new();
+    let agent = tasks.create("agent".into(), None, None).unwrap();
+    tasks.set_active_main(agent).unwrap();
+    tasks.attach_terminal(agent, 1).unwrap();
+
+    // 窗口有焦点(默认)+ 当前 task 答完 → 正盯着,不标未看。
+    let (changed, just_completed) = tasks
+        .set_agent_turn_done(agent, 1, true, Some("turn-1"))
+        .unwrap();
+    assert!(changed && just_completed);
+    assert_eq!(
+        tasks.aggregated_status_of(agent).unwrap(),
+        Some(TaskStatus::Idle)
+    );
+    // mark_agent_completed 对当前聚焦 task 同样不翻 seen。
+    assert!(!tasks.mark_agent_completed(agent).unwrap());
+
+    // 随后切走窗口(失焦)→ 因为完成时已看过,依然是 Idle,角标 0。
+    assert!(tasks.set_window_focused(false).unwrap());
+    assert_eq!(
+        tasks.aggregated_status_of(agent).unwrap(),
+        Some(TaskStatus::Idle),
+        "聚焦时已完成的任务在后续失焦后应保持 Idle"
+    );
+    assert_eq!(tasks.unseen_done_count(), 0);
+}
+
 // 根因回归(用户报:claude 失焦后"第二次起"完成漏判,只剩 claude 自己 hook 的无声通知)。
 // 快轮(纯文本秒回、无工具调用)时 3s 轮询常采不到中间 working 那一拍,agent_turn_done 一直停在
 // Some(true)。完成判定若只靠布尔跃迁(was != Some(true))就会漏。改用 turn_id 去重:end_turn 的
@@ -430,6 +455,7 @@ fn agent_completion_detected_by_new_turn_id_without_working_sample() {
     let agent_task = tasks.create("claude".into(), None, None).unwrap();
     let other = tasks.create("other".into(), None, None).unwrap();
     tasks.set_active_main(other).unwrap(); // agent_task 非当前
+    tasks.attach_terminal(agent_task, 1).unwrap();
 
     // 第一轮答完(uuid=A)→ 新 turn → 判完成 → 非当前未看 → Done。
     let (_c, jc1) = tasks
@@ -724,4 +750,124 @@ fn unreadable_tasks_json_is_never_overwritten() {
         original,
         "只读模式下原文件必须原样"
     );
+}
+
+#[test]
+fn detached_terminal_cannot_be_reinserted_as_ghost() {
+    let _cfg = isolated_config();
+    let tasks = TaskRegistry::new();
+    let task_id = tasks.create("ghost-guard".into(), None, None).unwrap();
+    let term_id = 101;
+    tasks.attach_terminal(task_id, term_id).unwrap();
+    assert!(tasks
+        .set_agent_kind(task_id, term_id, Some("claude".into()))
+        .unwrap());
+    assert!(tasks
+        .set_agent_session_pin(task_id, term_id, "sess-1")
+        .unwrap());
+
+    // 终端退出/关闭 → detach
+    assert_eq!(tasks.detach_terminal(term_id).unwrap(), Some(task_id));
+
+    // 后台轮询延迟到达:不得把已 detach 的 term_id 回插为幽灵(否则 agent_turn_done=false 永久卡死 Running)
+    assert_eq!(
+        tasks
+            .set_agent_turn_done(task_id, term_id, false, None)
+            .unwrap(),
+        (false, false)
+    );
+    assert!(!tasks
+        .set_agent_kind(task_id, term_id, Some("claude".into()))
+        .unwrap());
+    assert!(!tasks
+        .set_agent_session_pin(task_id, term_id, "sess-2")
+        .unwrap());
+
+    assert_eq!(
+        tasks.aggregated_status_of(task_id).unwrap(),
+        Some(TaskStatus::Idle),
+        "已 detach 终端回写不得让 task 永久 Running"
+    );
+    assert_eq!(tasks.agent_kind_of(task_id).unwrap(), None);
+    assert_eq!(tasks.agent_session_pin(task_id, term_id).unwrap(), None);
+}
+
+#[test]
+fn reorder_deduplicates_duplicate_ids() {
+    let _cfg = isolated_config();
+    let tasks = TaskRegistry::new();
+    let t1 = tasks.create("t1".into(), None, None).unwrap();
+    let t2 = tasks.create("t2".into(), None, None).unwrap();
+    let t3 = tasks.create("t3".into(), None, None).unwrap();
+
+    // 传入重复 id 与不存在的 id
+    tasks.reorder(vec![t3, t1, t3, 9999, t1]).unwrap();
+    let ids: Vec<_> = tasks.list().unwrap().into_iter().map(|t| t.id).collect();
+    assert_eq!(ids, vec![t3, t1, t2]);
+}
+
+#[test]
+fn from_file_sanitizes_partial_duplicate_and_unknown_order() {
+    let _cfg = isolated_config();
+    let p = vibeterm_config::tasks_json_path().unwrap();
+    let raw = r#"{
+        "schema_version": 1,
+        "next_task_id": 10,
+        "tasks": [
+            { "id": 1, "name": "one", "cwd": null, "last_terminal_ids": [] },
+            { "id": 2, "name": "two", "cwd": null, "last_terminal_ids": [] },
+            { "id": 3, "name": "three", "cwd": null, "last_terminal_ids": [] }
+        ],
+        "order": [999, 2, 2, 1, 888],
+        "active_main": 999
+    }"#;
+    vibeterm_config::atomic_write(&p, raw.as_bytes()).unwrap();
+
+    let tasks = TaskRegistry::new();
+    let ids: Vec<_> = tasks.list().unwrap().into_iter().map(|t| t.id).collect();
+    // 过滤 999/888、去重 2、把漏掉的 3 补到末尾
+    assert_eq!(ids, vec![2, 1, 3]);
+    // 不存在的 active_main 999 回落到清洗后 order 首元素 2
+    assert_eq!(tasks.active_main(), Some(2));
+}
+
+#[test]
+fn deterministic_agent_kind_follows_terminal_order() {
+    let _cfg = isolated_config();
+    let tasks = TaskRegistry::new();
+    let task_id = tasks.create("split".into(), None, None).unwrap();
+    tasks.attach_terminal(task_id, 10).unwrap();
+    tasks.attach_terminal(task_id, 20).unwrap();
+    tasks
+        .set_agent_kind(task_id, 20, Some("codex".into()))
+        .unwrap();
+    // 只有 terminal 20 有 agent_kind → 返回 codex
+    assert_eq!(
+        tasks
+            .task_dto(task_id)
+            .unwrap()
+            .unwrap()
+            .agent_kind
+            .as_deref(),
+        Some("codex")
+    );
+    // terminal 10 也识别为 claude → 按 terminal_ids 顺序优先返回 claude
+    tasks
+        .set_agent_kind(task_id, 10, Some("claude".into()))
+        .unwrap();
+    for _ in 0..10 {
+        assert_eq!(
+            tasks
+                .task_dto(task_id)
+                .unwrap()
+                .unwrap()
+                .agent_kind
+                .as_deref(),
+            Some("claude")
+        );
+        assert_eq!(
+            tasks.agent_kind_of(task_id).unwrap().as_deref(),
+            Some("claude")
+        );
+    }
 }

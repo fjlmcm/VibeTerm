@@ -83,7 +83,7 @@ _一般終端機的功能一樣不少,再加上專為滿螢幕 AI agent 做的�
 
 ## 試試?
 
-支援 macOS 11+ 與 Windows,同一個下載頁。
+支援 macOS 13+ 與 Windows,同一個下載頁。
 
 **[下載 →](https://github.com/fjlmcm/VibeTerm/releases)** — macOS `.dmg` · Windows `.exe` / `.msi`.
 

@@ -7,7 +7,7 @@
     "dev": "tauri dev",
     "build": "tauri build",
     "typecheck": "pnpm -C web -r typecheck",
-    "lint": "eslint web/packages e2e"
+    "lint": "eslint --max-warnings 0 web/packages e2e"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.10.1",

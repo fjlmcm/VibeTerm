@@ -83,7 +83,7 @@ Presque chaque dépôt de grand terminal IA a des bugs CJK ouverts, enfouis sous
 
 ## Envie d'essayer ?
 
-macOS 11+ et Windows, depuis la même page.
+macOS 13+ et Windows, depuis la même page.
 
 **[Télécharger →](https://github.com/fjlmcm/VibeTerm/releases)** — macOS `.dmg` · Windows `.exe` / `.msi`.
 

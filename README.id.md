@@ -83,7 +83,7 @@ Hampir tiap repo terminal AI besar punya bug CJK yang masih terbuka, terkubur di
 
 ## Cobain, yuk?
 
-macOS 11+ dan Windows, dari halaman yang sama.
+macOS 13+ dan Windows, dari halaman yang sama.
 
 **[Unduh →](https://github.com/fjlmcm/VibeTerm/releases)** — macOS `.dmg` · Windows `.exe` / `.msi`.
 

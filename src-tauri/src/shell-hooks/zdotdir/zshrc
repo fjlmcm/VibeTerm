@@ -5,52 +5,99 @@
 # 状态嗅探拿到 shell 权威的命令边界 + 退出码(而非靠时序启发式猜)。
 #
 # ZDOTDIR 链接骨架移植自 VS Code shell integration (MIT);
-# OSC 133 发射逻辑沿用 VibeTerm shell-hooks/zsh.sh,与手动粘贴版完全一致
-# (函数同名 → add-zsh-hook 自动去重,两者并存也不会双发)。
+# OSC 133 发射逻辑沿用 VibeTerm shell-hooks/zsh.sh,与手动粘贴版完全一致。
 builtin autoload -Uz add-zsh-hook
 
-# 防递归:集成重入 setup 时直接还原 ZDOTDIR 返回
-if [ -n "$VIBETERM_SHELL_INTEGRATION" ]; then
-	ZDOTDIR=$VIBETERM_USER_ZDOTDIR
+if [[ -z "$VIBETERM_USER_ZDOTDIR" ]]; then
+	VIBETERM_USER_ZDOTDIR="$HOME"
+fi
+
+# 防递归:集成重入 setup 时直接还原/清理 ZDOTDIR 返回
+if [[ -n "$VIBETERM_SHELL_INTEGRATION" ]]; then
+	if [[ -n "$VIBETERM_HAD_ZDOTDIR" ]]; then
+		ZDOTDIR="$VIBETERM_USER_ZDOTDIR"
+	else
+		builtin unset ZDOTDIR
+	fi
 	builtin return
 fi
 VIBETERM_SHELL_INTEGRATION=1
 
-# ZDOTDIR 覆盖会把 $HISTFILE 挪到注入目录;source 用户 .zshrc 前先还原默认,
+VIBETERM_ZDOTDIR="${VIBETERM_ZDOTDIR:-$ZDOTDIR}"
+
+# ZDOTDIR 覆盖会把默认 $HISTFILE 挪到注入目录;source 用户 .zshrc 前先还原默认,
 # 否则本终端历史与其它终端不互通。
 if [[ "$VIBETERM_INJECTION" == "1" ]]; then
-	HISTFILE=$VIBETERM_USER_ZDOTDIR/.zsh_history
-fi
+	if [[ -n "$VIBETERM_USER_ZDOTDIR" ]]; then
+		HISTFILE="$VIBETERM_USER_ZDOTDIR/.zsh_history"
+	fi
+	# 立即清理 VIBETERM_INJECTION,避免用户 .zshrc 或其启动的子进程继承
+	builtin unset VIBETERM_INJECTION
 
-# 串接用户真实 .zshrc(从其原始 ZDOTDIR)
-if [[ "$VIBETERM_INJECTION" == "1" ]]; then
-	if [[ $options[norcs] = off && -f $VIBETERM_USER_ZDOTDIR/.zshrc ]]; then
-		VIBETERM_ZDOTDIR=$ZDOTDIR
-		ZDOTDIR=$VIBETERM_USER_ZDOTDIR
-		. $VIBETERM_USER_ZDOTDIR/.zshrc
+	# 串接用户真实 .zshrc(从其原始 ZDOTDIR)
+	if [[ "$options[norcs]" = off && -n "$VIBETERM_USER_ZDOTDIR" && -f "$VIBETERM_USER_ZDOTDIR/.zshrc" ]]; then
+		if [[ -n "$VIBETERM_HAD_ZDOTDIR" ]]; then
+			ZDOTDIR="$VIBETERM_USER_ZDOTDIR"
+		else
+			builtin unset ZDOTDIR
+		fi
+		if [[ "$VIBETERM_USER_ZDOTDIR" != "$VIBETERM_ZDOTDIR" ]]; then
+			builtin . "$VIBETERM_USER_ZDOTDIR/.zshrc"
+		fi
+		if [[ -n "${ZDOTDIR:-}" && "$ZDOTDIR" != "$VIBETERM_ZDOTDIR" ]]; then
+			VIBETERM_HAD_ZDOTDIR=1
+			VIBETERM_USER_ZDOTDIR="$ZDOTDIR"
+		fi
 	fi
 fi
 
 # ---- OSC 133 集成(由 vibeterm-status 嗅探) ----
 # 133;D 上一条命令结束 + 退出码; 133;A prompt 开始(等待输入); 133;C 命令开始执行
+# 置于 precmd_functions 队首并在末尾 return $exit_code,既不丢失上一条命令的 $?,也不破坏后续 hook 的 $?。
 __vibeterm_precmd() {
 	local exit_code=$?
 	builtin printf '\e]133;D;%d\e\\' "$exit_code"
 	builtin printf '\e]133;A\e\\'
+	builtin return "$exit_code"
 }
 __vibeterm_preexec() {
 	builtin printf '\e]133;C\e\\'
 }
-# OSC 7 — 上报当前工作目录
+# OSC 7 — 上报当前工作目录(纯 zsh 按字节做 RFC 3986 百分号编码,兼容空格/特殊字符/CJK)
 __vibeterm_chpwd() {
-	builtin printf '\e]7;file://%s%s\e\\' "$HOST" "$PWD"
+	builtin emulate -L zsh
+	builtin setopt NO_MULTIBYTE
+	local LC_ALL=C
+	local pwd="$PWD" encoded="" ch hex
+	local i len=${#pwd}
+	for (( i = 1; i <= len; i++ )); do
+		ch="${pwd[i]}"
+		case "$ch" in
+			[A-Za-z0-9._~/-])
+				encoded+="$ch"
+				;;
+			*)
+				builtin printf -v hex '%%%02X' "'$ch"
+				encoded+="$hex"
+				;;
+		esac
+	done
+	builtin printf '\e]7;file://%s%s\e\\' "$HOST" "$encoded"
 }
-add-zsh-hook precmd __vibeterm_precmd
+precmd_functions=(__vibeterm_precmd ${precmd_functions:#__vibeterm_precmd})
 add-zsh-hook preexec __vibeterm_preexec
 add-zsh-hook chpwd __vibeterm_chpwd
 __vibeterm_chpwd  # 首次 cwd 上报
 
-# 非 login shell:还原 ZDOTDIR 为用户目录(mirrors VS Code)
-if [[ $options[login] = off && $VIBETERM_USER_ZDOTDIR != $VIBETERM_ZDOTDIR ]]; then
-	ZDOTDIR=$VIBETERM_USER_ZDOTDIR
+# 非 login shell:还原/unset ZDOTDIR 并清理临时变量;
+# login shell:保留 ZDOTDIR=$VIBETERM_ZDOTDIR 交给 .zlogin 完成最终收尾。
+if [[ "$options[login]" = off ]]; then
+	if [[ -n "$VIBETERM_HAD_ZDOTDIR" ]]; then
+		ZDOTDIR="$VIBETERM_USER_ZDOTDIR"
+	else
+		builtin unset ZDOTDIR
+	fi
+	builtin unset VIBETERM_INJECTION VIBETERM_ZDOTDIR VIBETERM_USER_ZDOTDIR VIBETERM_HAD_ZDOTDIR
+else
+	ZDOTDIR="$VIBETERM_ZDOTDIR"
 fi

@@ -337,6 +337,21 @@ base64: string }
 
 export type Orientation = "h" | "v"
 
+export type PasteResult = 
+/**
+ * 优先:剪贴板里有文件 URL → 直接插路径(避开 Finder Cmd+C 图片
+ * 把缩略 icon 放进 bitmap 字段的陷阱)
+ */
+{ kind: "files"; paths: string[] } | 
+/**
+ * 剪贴板里是 image bitmap(截图工具) → Rust 后台编 PNG + 落盘
+ */
+{ kind: "image"; path: string } | 
+/**
+ * 纯文本 → 走 xterm.paste(保留 bracketed paste 行为)
+ */
+{ kind: "text"; text: string } | { kind: "empty" }
+
 /**
  * 一个 profile = 一个终端模式的状态栏.
  * key 在 file 层是 HashMap 的 key (例如 `default` / `claude` / `codex`),
@@ -411,6 +426,11 @@ resets_at?: number | null }
  * 用户手动触发,非外部进程提议,无需防伪)。
  */
 export type ResumeInfo = { agent: string; session_id: string; command: string }
+
+/**
+ * 单条 scrollback:键 "taskId:slotId" + 序列化缓冲(SerializeAddon 输出)。
+ */
+export type ScrollbackEntry = { key: string; data: string }
 
 export type SpawnPtyOpts = { rows: number; cols: number; cwd: string | null; command: string | null; args: string[] | null; env: ([string, string])[] | null }
 

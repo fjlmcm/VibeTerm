@@ -123,7 +123,7 @@
   "section.download.subtitle": "Gratis, código abierto, todo local. Descarga y listo, sin registro.",
   "download.macos": "Descargar",
   "download.github": "Repo de GitHub",
-  "download.note": "macOS 11+ y Windows, en la misma página de descarga.",
+  "download.note": "macOS 13+ y Windows, en la misma página de descarga.",
   "download.build": "O compílalo desde el código",
   "footer.tagline": "Chispas por todas partes, todo de un vistazo.",
   "footer.license": "MIT License",

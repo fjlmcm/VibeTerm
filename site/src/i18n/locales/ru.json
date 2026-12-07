@@ -123,7 +123,7 @@
   "section.download.subtitle": "Бесплатно, открытый код, всё локально. Скачайте и запускайте, без регистрации.",
   "download.macos": "Скачать",
   "download.github": "Репозиторий GitHub",
-  "download.note": "macOS 11+ и Windows — с одной и той же страницы загрузки.",
+  "download.note": "macOS 13+ и Windows — с одной и той же страницы загрузки.",
   "download.build": "Или соберите из исходников",
   "footer.tagline": "Искры повсюду, всё с одного взгляда.",
   "footer.license": "MIT License",

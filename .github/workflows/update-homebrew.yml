@@ -26,7 +26,7 @@ jobs:
   update-cask:
     # 仅当 Release 成功完成,或手动触发
     if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -38,6 +38,10 @@ jobs:
           INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
           ver="$INPUT_VERSION"
+          if [ -n "$ver" ] && ! echo "$ver" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "invalid version format: $ver" >&2
+            exit 1
+          fi
           if [ -z "$ver" ]; then
             ver="$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases -L 1 --json tagName -q '.[0].tagName' | sed 's/^v//')"
           fi
@@ -46,7 +50,7 @@ jobs:
           url="https://github.com/${GITHUB_REPOSITORY}/releases/download/v${ver}/${asset}"
           echo "Downloading $url"
           curl -fsSL -o "$asset" "$url"
-          sha="$(shasum -a 256 "$asset" | awk '{print $1}')"
+          sha="$(sha256sum "$asset" | awk '{print $1}')"
           echo "version=$ver" >> "$GITHUB_OUTPUT"
           echo "sha256=$sha" >> "$GITHUB_OUTPUT"
 

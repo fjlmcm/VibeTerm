@@ -10,7 +10,7 @@
 // 自定义文件名需是 ~/Library/Sounds/<name>.aiff 形式; 不支持任意 wav 路径
 // (走系统通知子系统的限制, 见 notify_prefs.rs 注释).
 
-import { For, Show, createMemo, createSignal, onCleanup, onMount, type Component } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount, untrack, type Component } from "solid-js";
 import { Bell, BellOff, AlertCircle, Play, FolderOpen, X } from "lucide-solid";
 import { ipc, t, playNotifySound, stopNotifySound, isMacPlatform } from "@vibeterm/ui-core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
@@ -384,7 +384,7 @@ const PermissionBanner: Component<{
     <Show when={p.state !== "denied"}>
       <button
         data-testid="notify-perm-request"
-        onClick={p.onRequest}
+        onClick={() => p.onRequest()}
         style={primaryBtnStyle()}
       >
         {t("notify.perm.request")}
@@ -631,8 +631,12 @@ const TimeInput: Component<{
   onCommit: (v: string) => void;
   testid?: string;
 }> = (p) => {
-  const [draft, setDraft] = createSignal(p.value);
+  const [draft, setDraft] = createSignal(untrack(() => p.value));
   const [invalid, setInvalid] = createSignal(false);
+  createEffect(() => {
+    setDraft(p.value);
+    setInvalid(false);
+  });
   const commit = () => {
     const v = draft().trim();
     if (HH_MM_RE.test(v)) {
@@ -704,7 +708,7 @@ function hintStyle() {
   return {
     "font-size": "11px",
     color: "var(--color-text-2)",
-    "line-height": 1.5,
+    "line-height": "1.5",
     "margin-top": "2px",
   };
 }

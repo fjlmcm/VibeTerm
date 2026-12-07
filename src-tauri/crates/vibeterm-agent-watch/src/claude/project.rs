@@ -12,7 +12,7 @@
 //!
 //! v4 会改成"按 cwd 过滤", 当前 v2 全局取最新.
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -24,11 +24,13 @@ use crate::ClaudeSession;
 
 const PROJECTS_SUBDIR: &str = "projects";
 
-/// 单个 jsonl 文件大小软上限 — 超过则只解析尾部 `TAIL_BYTES`(见 parse_last_assistant),
-/// 不整读(整读 143MB 这种长会话每 3s 一刷太慢, 原来直接 return None 又导致状态栏全空).
+/// 单个 jsonl 文件大小软上限 — 完成检测跳过超大文件; parse_last_assistant 对大文件只扫尾部。
 pub(crate) const JSONL_MAX_BYTES: u64 = 64 * 1024 * 1024;
-/// 超限文件只读末尾这么多字节 —— 末尾即最新 assistant(model/ctx)+ 最近 effort,
-/// 单 turn 通常 < 1MB, 8MB 足够覆盖最近若干 turn, 且 3s 一扫够快.
+/// 超过此阈值(2MB)的文件在 `parse_last_assistant` 中从文件尾向前 seek, 避免 200ms/3s 高频重扫全文件。
+const TAIL_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024;
+/// 首次尾部扫描窗口(2MB); 若末 2MB 不含 assistant 行则扩大至 `TAIL_BYTES`(8MB)。
+const TAIL_WINDOW_BYTES: u64 = 2 * 1024 * 1024;
+/// 扩大尾部扫描窗口(8MB) —— 覆盖长工具输出后最近的 assistant 行。
 const TAIL_BYTES: u64 = 8 * 1024 * 1024;
 
 pub fn projects_root() -> Option<PathBuf> {
@@ -37,25 +39,30 @@ pub fn projects_root() -> Option<PathBuf> {
 
 /// 把 cwd 编码为 project dir 名,须与 Claude Code 完全一致:**每个非 ASCII 字母数字字符
 /// (`/` `.` `_`、空格、CJK 等)都逐字符替换为 `-`**,大小写保留,连续分隔符不合并。
-/// 例:`/Users/demo/dev/VibeTerm` → `-Users-demo-dev-VibeTerm`;`/x/jj_upload` → `-x-jj-upload`;
+/// 编码前剥离尾部路径分隔符(`/` 或 `\`, 保留根目录 `/` 及 Windows 盘符根如 `C:\`)。
+/// 例:`/Users/demo/dev/VibeTerm/` → `-Users-demo-dev-VibeTerm`;`/x/jj_upload` → `-x-jj-upload`;
 /// `/x/.claude` → `-x--claude`;`/Users/u/短剧多agent` → `-Users-u----agent`(`短剧多`→`---`)。
-/// Windows 同规则成立:Claude Code 2.1.173 二进制实测编码为 `replace(/[^a-zA-Z0-9]/g,"-")`,
-/// `C:\Users\demo\proj` 两边都得 `C--Users-demo-proj`(盘符冒号与反斜杠都变 `-`,无前导 `-`)。
-///
-/// 旧实现只 `replace('/', "-")`,在含 `.`/`_`/空格/CJK 的路径上算出错误目录名 →
-/// [`read_for_cwd`] 落空(None)→ 完成检测拿不到 → 圆点恒 Running、完成通知不触发。
-/// 纯 ASCII 字母数字路径两种规则碰巧一致,故 `/Users/demo/dev/VibeTerm` 开发机一直未暴露。
 pub fn cwd_to_project_dir(cwd: &str) -> String {
-    cwd.chars()
+    let mut s = cwd;
+    while s.len() > 1 && (s.ends_with('/') || s.ends_with('\\')) {
+        if s.len() == 3 && s.as_bytes()[1] == b':' {
+            break;
+        }
+        s = &s[..s.len() - 1];
+    }
+    s.chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect()
 }
 
-/// 找一个目录下 mtime 最新的 *.jsonl, 返回路径 + mtime_ms.
+/// 找一个目录下 mtime 最新的常规 *.jsonl(跳过 symlink), 返回路径 + mtime_ms.
 pub(crate) fn latest_jsonl_in(dir: &Path) -> Option<(PathBuf, i64)> {
     let entries = std::fs::read_dir(dir).ok()?;
     let mut best: Option<(PathBuf, i64)> = None;
     for ent in entries.flatten() {
+        if !ent.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue;
+        }
         let p = ent.path();
         if p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
             continue;
@@ -75,19 +82,14 @@ pub(crate) fn latest_jsonl_in(dir: &Path) -> Option<(PathBuf, i64)> {
     best
 }
 
-/// 取目录下 mtime 最新、且大小 ≤ `max_bytes` 的 jsonl(完成检测专用)。
-///
-/// 为何不复用 [`latest_jsonl_in`]:同一 cwd 编码出同一个 project dir,而该 dir 下可能**并存
-/// 多个 claude 会话** —— 任务里跑的 agent 会话,外加 **Claude Code 自身**对同一仓库的
-/// transcript(可达数百 MB、且每条消息都在写,mtime 几乎永远最新)。`latest_jsonl_in` 只看
-/// mtime,会选中这个巨型会话;`build_snapshot` 又对 >`JSONL_MAX_BYTES` 的文件只 seek 读末尾
-/// `TAIL_BYTES` → 把 Claude Code 自己的 `stop_reason` 误当成本任务 agent 的 → 完成检测被污染
-/// /漏判(codex 会话按日期分目录、无此碰撞,故每次都灵)。完成检测须落到本任务真正的小会话:
-/// 选文件阶段就排除超限,落到次新的可解析会话。
+/// 取目录下 mtime 最新、且大小 ≤ `max_bytes` 的常规 jsonl(跳过 symlink, 完成检测专用)。
 pub(crate) fn newest_jsonl_under(dir: &Path, max_bytes: u64) -> Option<PathBuf> {
     let entries = std::fs::read_dir(dir).ok()?;
     let mut best: Option<(PathBuf, i64)> = None;
     for ent in entries.flatten() {
+        if !ent.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue;
+        }
         let p = ent.path();
         if p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
             continue;
@@ -110,16 +112,16 @@ pub(crate) fn newest_jsonl_under(dir: &Path, max_bytes: u64) -> Option<PathBuf> 
     best.map(|(p, _)| p)
 }
 
-/// 全局扫所有 project dir, 找 mtime 最新的 jsonl. 返回 (path, project_dir_name, mtime).
+/// 全局扫所有 project dir(跳过 symlink), 找 mtime 最新的 jsonl. 返回 (path, project_dir_name, mtime).
 fn find_active_session_file() -> Option<(PathBuf, String, i64)> {
     let root = projects_root()?;
     let entries = std::fs::read_dir(&root).ok()?;
     let mut best: Option<(PathBuf, String, i64)> = None;
     for ent in entries.flatten() {
-        let p = ent.path();
-        if !p.is_dir() {
+        if !ent.file_type().map(|t| t.is_dir()).unwrap_or(false) {
             continue;
         }
+        let p = ent.path();
         let name = p.file_name()?.to_string_lossy().into_owned();
         let Some((jsonl, mtime)) = latest_jsonl_in(&p) else {
             continue;
@@ -189,23 +191,45 @@ const ONE_HOUR_MS: i64 = 60 * 60 * 1000;
 
 /// 流式扫 jsonl 找最后一条 type=assistant, 解析 context_tokens + model + session_id +
 /// prompt-cache TTL 到期时刻.
-/// 超过 `JSONL_MAX_BYTES` 的文件直接跳过 (防 OOM).
+/// 大文件(> 2MB)从文件尾 seek 读尾部窗口, 避免 200ms/3s 高频重扫 64MB 全文件;
+/// 若尾部 2MB 未命中 assistant 行则扩大至 8MB(或小文件回退全扫)。
 fn parse_last_assistant(path: &Path) -> Option<ParsedSession> {
-    let meta = std::fs::metadata(path).ok()?;
-    let mut file = std::fs::File::open(path).ok()?;
-    // 超大文件(长会话, 远超 cap): 不整读(慢, 3s 一刷), 只 seek 到尾部 TAIL_BYTES 解析。
-    // 文件末尾即最新 assistant(model/ctx)+ 最近 effort/attachment, 状态栏够用。
-    // (原来直接 return None → model/ctx/effort 全没, 是长会话状态栏空白 + effort 抓不到的真因。)
-    // 早期 /effort 命令可能落在窗口外, 但 live effort 由嗅探层 task.effort 兜底。
-    let skip_partial_first = meta.len() > JSONL_MAX_BYTES;
-    if skip_partial_first {
-        use std::io::{Seek, SeekFrom};
-        file.seek(SeekFrom::Start(meta.len() - TAIL_BYTES)).ok()?;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
     }
-    let reader = BufReader::new(file);
-    let mut line_iter = reader.lines().map_while(Result::ok);
+    let len = meta.len();
+    let mut file = std::fs::File::open(path).ok()?;
+    if len <= TAIL_THRESHOLD_BYTES {
+        return scan_last_assistant(&mut file, SeekFrom::Start(0), false);
+    }
+    if let Some(parsed) =
+        scan_last_assistant(&mut file, SeekFrom::End(-(TAIL_WINDOW_BYTES as i64)), true)
+    {
+        return Some(parsed);
+    }
+    // 末 2MB 全是 tool_result/attachment 等非 assistant 行 → 扩大窗口到 8MB 或整文件
+    if len <= TAIL_BYTES {
+        scan_last_assistant(&mut file, SeekFrom::Start(0), false)
+    } else {
+        scan_last_assistant(&mut file, SeekFrom::End(-(TAIL_BYTES as i64)), true)
+    }
+}
+
+fn scan_last_assistant(
+    file: &mut std::fs::File,
+    start: SeekFrom,
+    skip_partial_first: bool,
+) -> Option<ParsedSession> {
+    file.seek(start).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::with_capacity(8192);
     if skip_partial_first {
-        let _ = line_iter.next(); // seek 后首行多半是半行, 丢弃
+        // seek 后首行多半是半行, 丢弃
+        match crate::read_bounded_line(&mut reader, &mut buf, crate::MAX_LINE_BYTES) {
+            Ok(Some(_)) => {}
+            _ => return None,
+        }
     }
     let mut last: Option<ParsedSession> = None;
     // 跟踪最后一条写入 5m/1h cache 的 timestamp — TTL 从该时刻起算.
@@ -216,7 +240,13 @@ fn parse_last_assistant(path: &Path) -> Option<ParsedSession> {
     // 跟踪最近一次 /effort 命令选定的会话级 effort 模式(含 "ultracode"/"max"). 这是
     // 拿到 ultracode 的唯一途径: ultracode 底层 effort=xhigh, attachment 区分不出.
     let mut last_effort_command: Option<String> = None;
-    for line in line_iter {
+    while let Ok(Some(oversized)) =
+        crate::read_bounded_line(&mut reader, &mut buf, crate::MAX_LINE_BYTES)
+    {
+        if oversized {
+            continue;
+        }
+        let line = String::from_utf8_lossy(&buf);
         let trimmed = line.trim();
         if trimmed.is_empty() || !trimmed.starts_with('{') {
             continue;
@@ -435,14 +465,17 @@ pub fn total_tokens_last_24h() -> u64 {
     let cutoff_ms = now_ms - 86_400_000;
     let mut total: u64 = 0;
     for ent in entries.flatten() {
-        let p = ent.path();
-        if !p.is_dir() {
+        if !ent.file_type().map(|t| t.is_dir()).unwrap_or(false) {
             continue;
         }
+        let p = ent.path();
         let Ok(files) = std::fs::read_dir(&p) else {
             continue;
         };
         for f in files.flatten() {
+            if !f.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                continue;
+            }
             let fp = f.path();
             if fp.extension().and_then(|e| e.to_str()) != Some("jsonl") {
                 continue;
@@ -476,9 +509,16 @@ fn scan_file_tokens(fp: &Path, cutoff_ms: i64) -> u64 {
     let Ok(file) = std::fs::File::open(fp) else {
         return 0;
     };
-    let reader = BufReader::new(file);
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::with_capacity(8192);
     let mut sub: u64 = 0;
-    for line in reader.lines().map_while(Result::ok) {
+    while let Ok(Some(oversized)) =
+        crate::read_bounded_line(&mut reader, &mut buf, crate::MAX_LINE_BYTES)
+    {
+        if oversized {
+            continue;
+        }
+        let line = String::from_utf8_lossy(&buf);
         let trimmed = line.trim();
         if !trimmed.starts_with('{') || !trimmed.contains("\"type\":\"assistant\"") {
             continue;
@@ -531,17 +571,27 @@ pub fn read_for_cwd(cwd: &str) -> Option<ClaudeSession> {
     build_snapshot(&path, &project_dir_name, Some(cwd))
 }
 
-/// 解析 cwd → (canonicalized project dir, project_dir_name),含 symlink 逃逸防护。
+/// 解析 cwd → (canonicalized project dir, project_dir_name),含空 cwd 拒绝与 symlink 逃逸防护。
 ///
-/// **安全**: canonicalize 后必须仍在 `projects_root()` 内, 防前端构造路径 + symlink
-/// 把 watcher 引向 ~/.ssh 等敏感目录(`read_for_cwd` / `read_for_session` 共用)。
-fn project_dir_for_cwd(cwd: &str) -> Option<(PathBuf, String)> {
+/// **安全**: canonicalize 后必须严格位于 `projects_root()` 内(且不是 root 本身),
+/// 防前端构造路径 + symlink 把 watcher 引向 ~/.ssh 等敏感目录。
+pub(crate) fn project_dir_for_cwd(cwd: &str) -> Option<(PathBuf, String)> {
     let root = projects_root()?;
+    project_dir_for_cwd_in(&root, cwd)
+}
+
+fn project_dir_for_cwd_in(root: &Path, cwd: &str) -> Option<(PathBuf, String)> {
+    if cwd.is_empty() {
+        return None;
+    }
     let project_dir_name = cwd_to_project_dir(cwd);
+    if project_dir_name.is_empty() {
+        return None;
+    }
     let dir = root.join(&project_dir_name);
     let canon_dir = std::fs::canonicalize(&dir).ok()?;
-    let canon_root = std::fs::canonicalize(&root).ok()?;
-    if !canon_dir.starts_with(&canon_root) {
+    let canon_root = std::fs::canonicalize(root).ok()?;
+    if !canon_dir.starts_with(&canon_root) || canon_dir == canon_root {
         tracing::warn!(
             "claude project: refusing symlink escape {} → {}",
             dir.display(),
@@ -566,12 +616,18 @@ fn session_jsonl_path(canon_dir: &Path, session_id: &str) -> Option<PathBuf> {
 
 /// 读**指定 session** 的快照(完成检测精确归属):本终端只看自己绑定的 `<sid>.jsonl`,
 /// 无视同 cwd 编码目录下别的 claude 会话(同项目多终端 / 不同终端 app / lossy 编码碰撞的别项目)。
-/// claude 约定 jsonl 文件名即 sessionId,故直接按名打开。超限巨型文件(Claude Code 自身)跳过。
+/// claude 约定 jsonl 文件名即 sessionId,故直接按名打开。拒绝 symlink 与超限巨型文件。
 pub fn read_for_session(cwd: &str, session_id: &str) -> Option<ClaudeSession> {
-    let (canon_dir, project_dir_name) = project_dir_for_cwd(cwd)?;
+    let root = projects_root()?;
+    read_for_session_in(&root, cwd, session_id)
+}
+
+fn read_for_session_in(root: &Path, cwd: &str, session_id: &str) -> Option<ClaudeSession> {
+    let (canon_dir, project_dir_name) = project_dir_for_cwd_in(root, cwd)?;
     let path = session_jsonl_path(&canon_dir, session_id)?;
-    let meta = std::fs::metadata(&path).ok()?;
-    if !meta.is_file() || meta.len() > JSONL_MAX_BYTES {
+    // symlink_metadata 不跟随符号链接: 防止 project dir 内放置的 symlink 逃逸 projects_root
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > JSONL_MAX_BYTES {
         return None;
     }
     build_snapshot(&path, &project_dir_name, Some(cwd))
@@ -582,7 +638,11 @@ pub fn read_for_session(cwd: &str, session_id: &str) -> Option<ClaudeSession> {
 pub fn session_age_ms(cwd: &str, session_id: &str) -> Option<u128> {
     let (canon_dir, _) = project_dir_for_cwd(cwd)?;
     let path = session_jsonl_path(&canon_dir, session_id)?;
-    let mtime = std::fs::metadata(&path).ok()?.modified().ok()?;
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let mtime = meta.modified().ok()?;
     Some(mtime.elapsed().ok()?.as_millis())
 }
 
@@ -599,6 +659,10 @@ pub fn spawn_watcher(tx: mpsc::UnboundedSender<Option<ClaudeSession>>) {
     };
 
     std::thread::spawn(move || {
+        let existed = root.is_dir();
+        if !crate::wait_for_dir(&root, &tx) {
+            return;
+        }
         let (n_tx, n_rx) = std::sync::mpsc::channel::<notify::Result<Event>>();
         let mut watcher = match notify::recommended_watcher(n_tx) {
             Ok(w) => w,
@@ -607,18 +671,14 @@ pub fn spawn_watcher(tx: mpsc::UnboundedSender<Option<ClaudeSession>>) {
                 return;
             }
         };
-        if !root.exists() {
-            tracing::info!(
-                "claude project: {} doesn't exist, watcher skipped",
-                root.display()
-            );
-            return;
-        }
         if let Err(e) = watcher.watch(&root, RecursiveMode::Recursive) {
             tracing::warn!("claude project: watch failed: {e}");
             return;
         }
         tracing::info!("claude project: watching {}", root.display());
+        if !existed && tx.send(read_once()).is_err() {
+            return;
+        }
 
         loop {
             let first = match n_rx.recv() {
@@ -646,12 +706,16 @@ pub fn spawn_watcher(tx: mpsc::UnboundedSender<Option<ClaudeSession>>) {
 
 fn is_relevant(ev: &notify::Result<Event>) -> bool {
     let Ok(ev) = ev else { return false };
-    // 任意 .jsonl 的 Create / Modify
+    // 任意 .jsonl 的 Create / Modify / Remove
     let has_jsonl = ev
         .paths
         .iter()
         .any(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"));
-    has_jsonl && matches!(ev.kind, EventKind::Create(_) | EventKind::Modify(_))
+    has_jsonl
+        && matches!(
+            ev.kind,
+            EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
+        )
 }
 
 #[cfg(test)]
@@ -662,21 +726,26 @@ mod tests {
     fn cwd_encoding() {
         // 纯字母数字 + `/`:旧实现也对(开发机路径属此类,故 bug 长期未暴露)。
         assert_eq!(cwd_to_project_dir("/Users/u/Proj"), "-Users-u-Proj");
+        // 尾部斜杠剥离(保留根目录 `/`)
+        assert_eq!(cwd_to_project_dir("/Users/u/Proj/"), "-Users-u-Proj");
+        assert_eq!(cwd_to_project_dir("/Users/u/Proj///"), "-Users-u-Proj");
+        assert_eq!(cwd_to_project_dir("/"), "-");
+        assert_eq!(cwd_to_project_dir(""), "");
         // 关键回归:其余字符须逐字符替换为 `-`(连续分隔符不合并),与 Claude Code 一致。
-        // 旧实现只替换 `/`,下列路径会算错目录名 → read_for_cwd 落空 → 圆点恒 Running、无完成通知。
         assert_eq!(cwd_to_project_dir("/a/b_c"), "-a-b-c"); // 下划线 → -
         assert_eq!(cwd_to_project_dir("/a/b.c"), "-a-b-c"); // 点 → -
         assert_eq!(cwd_to_project_dir("/a/b c"), "-a-b-c"); // 空格 → -
         assert_eq!(cwd_to_project_dir("/a/.x/b"), "-a--x-b"); // 隐藏目录:`/.` → `--`
-        assert_eq!(cwd_to_project_dir("/a/中文/b"), "-a----b"); // CJK 逐字符 → -(本次故障的触发类型)
+        assert_eq!(cwd_to_project_dir("/a/中文/b"), "-a----b"); // CJK 逐字符 → -
     }
 
     #[test]
     fn parses_stop_reason_and_uuid() {
+        let dir = tempfile::tempdir().unwrap();
         // assistant end_turn = 一轮答完(供完成检测)
         let jsonl = r#"{"type":"assistant","uuid":"u-end","timestamp":"2026-05-27T20:23:00.000Z","message":{"model":"claude-opus-4-8","stop_reason":"end_turn","usage":{"input_tokens":100,"output_tokens":10}}}
 "#;
-        let tmp = std::env::temp_dir().join("vt-test-claude-endturn.jsonl");
+        let tmp = dir.path().join("endturn.jsonl");
         std::fs::write(&tmp, jsonl).unwrap();
         let s = build_snapshot(&tmp, "-x", Some("/x")).unwrap();
         assert_eq!(s.stop_reason.as_deref(), Some("end_turn"));
@@ -685,47 +754,39 @@ mod tests {
         // tool_use = 中间步骤, 不算完成
         let jsonl2 = r#"{"type":"assistant","uuid":"u-tool","timestamp":"2026-05-27T20:24:00.000Z","message":{"model":"claude-opus-4-8","stop_reason":"tool_use","usage":{"input_tokens":50,"output_tokens":5}}}
 "#;
-        let tmp2 = std::env::temp_dir().join("vt-test-claude-tooluse.jsonl");
+        let tmp2 = dir.path().join("tooluse.jsonl");
         std::fs::write(&tmp2, jsonl2).unwrap();
         let s2 = build_snapshot(&tmp2, "-x", Some("/x")).unwrap();
         assert_eq!(s2.stop_reason.as_deref(), Some("tool_use"));
     }
 
     // 根因回归:同 cwd 的 project dir 下并存"本任务小会话"+"Claude Code 自身巨型会话"时,
-    // 完成检测必须落到小会话,不能被 mtime 最新但超限的巨型会话掩盖(否则读它末尾 stop_reason
-    // 误判 → claude 完成漏报、只有 claude 自己的 hook 弹无声通知;codex 因会话分目录不受影响)。
+    // 完成检测必须落到小会话,不能被 mtime 最新但超限的巨型会话掩盖。
     #[test]
     fn newest_jsonl_under_skips_oversized_sibling() {
-        let dir = std::env::temp_dir().join(format!("vt-test-newest-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = tempfile::tempdir().unwrap();
         // 本任务 agent 的小会话(先写)
-        std::fs::write(dir.join("small.jsonl"), b"{}\n").unwrap();
+        std::fs::write(dir.path().join("small.jsonl"), b"{}\n").unwrap();
         // 巨型会话(Claude Code 自身)—— 写在最后 → mtime 最新,但 4096 > 1024 上限
-        std::fs::write(dir.join("huge.jsonl"), vec![b'x'; 4096]).unwrap();
+        std::fs::write(dir.path().join("huge.jsonl"), vec![b'x'; 4096]).unwrap();
 
-        // huge.jsonl mtime 最新,若不滤大小(latest_jsonl_in)会选中它;newest_jsonl_under
-        // 必须排除超限 → 落到 small.jsonl。
-        let picked = newest_jsonl_under(&dir, 1024).expect("应选出未超限的小会话");
+        let picked = newest_jsonl_under(dir.path(), 1024).expect("应选出未超限的小会话");
         assert_eq!(picked.file_name().unwrap(), "small.jsonl");
-        // 任何情况下都不得返回超限文件
         assert!(std::fs::metadata(&picked).unwrap().len() <= 1024);
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn session_jsonl_path_rejects_traversal() {
-        let dir = std::env::temp_dir().join("vt-test-sid");
+        let dir = tempfile::tempdir().unwrap();
         // 正常 session id → <dir>/<sid>.jsonl
-        let ok = session_jsonl_path(&dir, "abc-123-def").expect("正常 sid 应放行");
-        assert_eq!(ok, dir.join("abc-123-def.jsonl"));
+        let ok = session_jsonl_path(dir.path(), "abc-123-def").expect("正常 sid 应放行");
+        assert_eq!(ok, dir.path().join("abc-123-def.jsonl"));
         // path 注入一律拒绝(防越目录读 ~/.ssh 等)
-        assert!(session_jsonl_path(&dir, "").is_none());
-        assert!(session_jsonl_path(&dir, "../secret").is_none());
-        assert!(session_jsonl_path(&dir, "a/b").is_none());
-        assert!(session_jsonl_path(&dir, "a\\b").is_none());
-        assert!(session_jsonl_path(&dir, "..").is_none());
+        assert!(session_jsonl_path(dir.path(), "").is_none());
+        assert!(session_jsonl_path(dir.path(), "../secret").is_none());
+        assert!(session_jsonl_path(dir.path(), "a/b").is_none());
+        assert!(session_jsonl_path(dir.path(), "a\\b").is_none());
+        assert!(session_jsonl_path(dir.path(), "..").is_none());
     }
 
     #[test]
@@ -765,11 +826,12 @@ mod tests {
 
     #[test]
     fn parses_assistant_line() {
+        let dir = tempfile::tempdir().unwrap();
         let jsonl = r#"{"type":"user","message":{"content":"hi"}}
 {"type":"assistant","sessionId":"abc-123","model":"claude-opus-4-7","usage":{"input_tokens":1,"cache_creation_input_tokens":382,"cache_read_input_tokens":279307,"output_tokens":260}}
 {"type":"assistant","sessionId":"abc-123","model":"claude-opus-4-7","usage":{"input_tokens":1,"cache_creation_input_tokens":556,"cache_read_input_tokens":279689,"output_tokens":236}}
 "#;
-        let tmp = std::env::temp_dir().join("vt-test-claude-proj.jsonl");
+        let tmp = dir.path().join("proj.jsonl");
         std::fs::write(&tmp, jsonl).unwrap();
         let parsed = parse_last_assistant(&tmp).unwrap();
         assert_eq!(parsed.model.as_deref(), Some("claude-opus-4-7"));
@@ -802,6 +864,7 @@ mod tests {
 
     #[test]
     fn parses_effort_from_attachment_latest_wins() {
+        let dir = tempfile::tempdir().unwrap();
         // attachment(async_hook_response) 行带 Claude hook 回传的 effort; 晚出现的覆盖早的.
         let jsonl = concat!(
             r#"{"type":"assistant","sessionId":"s1","model":"claude-opus-4-7","usage":{"input_tokens":1,"cache_read_input_tokens":1000,"output_tokens":10}}"#,
@@ -813,7 +876,7 @@ mod tests {
             r#"{"type":"assistant","sessionId":"s1","model":"claude-opus-4-7","usage":{"input_tokens":1,"cache_read_input_tokens":2000,"output_tokens":10}}"#,
             "\n",
         );
-        let tmp = std::env::temp_dir().join("vt-test-claude-effort.jsonl");
+        let tmp = dir.path().join("effort.jsonl");
         std::fs::write(&tmp, jsonl).unwrap();
         let parsed = parse_last_assistant(&tmp).unwrap();
         assert_eq!(parsed.effort.as_deref(), Some("xhigh"));
@@ -824,9 +887,10 @@ mod tests {
 
     #[test]
     fn no_effort_when_no_attachment() {
+        let dir = tempfile::tempdir().unwrap();
         let jsonl = r#"{"type":"assistant","sessionId":"s2","model":"claude-opus-4-7","usage":{"input_tokens":1,"cache_read_input_tokens":500,"output_tokens":5}}
 "#;
-        let tmp = std::env::temp_dir().join("vt-test-claude-noeffort.jsonl");
+        let tmp = dir.path().join("noeffort.jsonl");
         std::fs::write(&tmp, jsonl).unwrap();
         let parsed = parse_last_assistant(&tmp).unwrap();
         assert_eq!(parsed.effort, None);
@@ -852,6 +916,7 @@ mod tests {
 
     #[test]
     fn effort_command_overrides_attachment_for_ultracode() {
+        let dir = tempfile::tempdir().unwrap();
         // /effort ultracode 时 attachment.effort.level 仍是 xhigh(ultracode 底层即 xhigh),
         // 但 /effort 命令回显带字面 ultracode → 应优先取 ultracode.
         let jsonl = concat!(
@@ -862,10 +927,103 @@ mod tests {
             r#"{"type":"attachment","attachment":{"type":"async_hook_response","response":{"effort":{"level":"xhigh"},"hook_event_name":"Stop"}}}"#,
             "\n",
         );
-        let tmp = std::env::temp_dir().join("vt-test-claude-effort-cmd.jsonl");
+        let tmp = dir.path().join("effort-cmd.jsonl");
         std::fs::write(&tmp, jsonl).unwrap();
         let parsed = parse_last_assistant(&tmp).unwrap();
         assert_eq!(parsed.effort.as_deref(), Some("ultracode"));
         assert_eq!(parsed.model.as_deref(), Some("claude-opus-4-7"));
+    }
+
+    /// H8b + L: symlink 逃逸(无论项目目录本身还是会话 jsonl 为 symlink)及空 cwd 一律拒绝
+    #[test]
+    fn read_for_session_rejects_empty_cwd_and_symlink_escape() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+
+        let secret = outside.path().join("secret.jsonl");
+        std::fs::write(
+            &secret,
+            r#"{"type":"assistant","sessionId":"secret","model":"claude-opus-4-7","usage":{"input_tokens":1,"output_tokens":1}}"#,
+        )
+        .unwrap();
+
+        // 空 cwd 必须返回 None (不能落回 projects_root 本身)
+        assert!(project_dir_for_cwd_in(root.path(), "").is_none());
+        assert!(read_for_session_in(root.path(), "", "secret").is_none());
+
+        // 正常项目目录 + 正常会话文件 → 可读
+        let proj = root.path().join(cwd_to_project_dir("/Users/demo/proj"));
+        std::fs::create_dir_all(&proj).unwrap();
+        let real = proj.join("ok.jsonl");
+        std::fs::write(
+            &real,
+            r#"{"type":"assistant","sessionId":"ok","model":"claude-opus-4-7","usage":{"input_tokens":10,"output_tokens":2}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_for_session_in(root.path(), "/Users/demo/proj/", "ok")
+                .unwrap()
+                .session_id,
+            "ok"
+        );
+
+        #[cfg(unix)]
+        {
+            // 项目目录内的 symlink jsonl 指向 root 外 → 拒绝
+            let escaped_file = proj.join("escape.jsonl");
+            std::os::unix::fs::symlink(&secret, &escaped_file).unwrap();
+            assert!(
+                read_for_session_in(root.path(), "/Users/demo/proj", "escape").is_none(),
+                "symlink session jsonl must be rejected"
+            );
+            // directory scan 也不得选中 symlink
+            let scan_dir = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(&secret, scan_dir.path().join("link.jsonl")).unwrap();
+            assert!(newest_jsonl_under(scan_dir.path(), JSONL_MAX_BYTES).is_none());
+            assert!(latest_jsonl_in(scan_dir.path()).is_none());
+
+            // 项目目录本身是 symlink 指向 root 外 → 拒绝
+            let escaped_dir = root.path().join(cwd_to_project_dir("/Users/demo/evil"));
+            std::os::unix::fs::symlink(outside.path(), &escaped_dir).unwrap();
+            assert!(
+                read_for_session_in(root.path(), "/Users/demo/evil", "secret").is_none(),
+                "symlink project dir escaping root must be rejected"
+            );
+        }
+    }
+
+    /// H8c: 坏 UTF-8 字节与大文件尾部 seek 不丢失 EOF 的最后一条 assistant
+    #[test]
+    fn parse_last_assistant_survives_invalid_utf8_and_large_file_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad_utf8 = dir.path().join("bad-utf8.jsonl");
+        let mut content = Vec::new();
+        content.extend_from_slice(b"{\"type\":\"user\",\"text\":\"\xFF\xFEbad\"}\n");
+        content.extend_from_slice(
+            br#"{"type":"assistant","sessionId":"s-eof","model":"claude-opus-4-7","usage":{"input_tokens":42,"output_tokens":5}}"#,
+        );
+        content.push(b'\n');
+        std::fs::write(&bad_utf8, &content).unwrap();
+        let parsed =
+            parse_last_assistant(&bad_utf8).expect("invalid UTF-8 line must not abort scan");
+        assert_eq!(parsed.session_id.as_deref(), Some("s-eof"));
+        assert_eq!(parsed.context_tokens, 42);
+
+        // 大文件 (> 2MB) 走尾部 seek 路径仍能准确读到末尾 assistant
+        let large = dir.path().join("large.jsonl");
+        let mut big = Vec::with_capacity((TAIL_THRESHOLD_BYTES as usize) + 4096);
+        let filler = b"{\"type\":\"user\",\"message\":\"padding-padding-padding-padding-padding-padding\"}\n";
+        while big.len() <= TAIL_THRESHOLD_BYTES as usize + 1024 {
+            big.extend_from_slice(filler);
+        }
+        big.extend_from_slice(
+            br#"{"type":"assistant","sessionId":"s-tail","model":"claude-opus-4-7","usage":{"input_tokens":777,"output_tokens":9}}"#,
+        );
+        big.push(b'\n');
+        std::fs::write(&large, &big).unwrap();
+        let parsed_big =
+            parse_last_assistant(&large).expect("tail scan should find last assistant");
+        assert_eq!(parsed_big.session_id.as_deref(), Some("s-tail"));
+        assert_eq!(parsed_big.context_tokens, 777);
     }
 }

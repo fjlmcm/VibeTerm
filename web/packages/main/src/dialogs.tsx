@@ -10,7 +10,7 @@
 //   - autofocus input(NewTaskDialog)
 //   - Enter 提交(L1:勾了 worktree 后改成 Cmd+Enter,避免在 branch 字段误触发)
 
-import { For, Show, createSignal, createEffect, onMount, type Component, type JSX } from "solid-js";
+import { For, Show, createSignal, createEffect, onCleanup, onMount, type Component, type JSX } from "solid-js";
 import { Folder, FolderOpen, GitBranch, Check, X as XIcon } from "lucide-solid";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { t, ipc } from "@vibeterm/ui-core";
@@ -49,7 +49,8 @@ export const NewTaskDialog: Component<NewTaskDialogProps> = (props) => {
   let inputEl: HTMLInputElement | undefined;
 
   onMount(() => {
-    setTimeout(() => inputEl?.focus(), 0);
+    const timer = setTimeout(() => inputEl?.focus(), 0);
+    onCleanup(() => clearTimeout(timer));
   });
 
   // repoPath 失焦或变化时 → 校验 + 拉分支
@@ -130,8 +131,10 @@ export const NewTaskDialog: Component<NewTaskDialogProps> = (props) => {
   };
 
   return (
-    <Backdrop onClose={submitting() ? () => {} : props.onClose}>
+    <Backdrop onClose={() => { if (!submitting()) props.onClose(); }}>
       <div
+        role="dialog"
+        aria-modal="true"
         data-testid="new-task-dialog"
         onClick={(e) => e.stopPropagation()}
         onKeyDown={(e) => {
@@ -336,7 +339,7 @@ export const NewTaskDialog: Component<NewTaskDialogProps> = (props) => {
           <button
             data-testid="new-task-cancel"
             style={btnStyle(false)}
-            onClick={props.onClose}
+            onClick={() => props.onClose()}
             disabled={submitting()}
           >
             {t("dialog.cancel")}
@@ -408,16 +411,32 @@ export const ConfirmCloseDialog: Component<ConfirmCloseDialogProps> = (props) =>
   const wtDirty = () => !!props.task.worktree?.is_dirty;
   const [removeWt, setRemoveWt] = createSignal(false);
   const [force, setForce] = createSignal(false);
+  let cancelBtn: HTMLButtonElement | undefined;
+
+  onMount(() => {
+    const timer = setTimeout(() => cancelBtn?.focus(), 0);
+    onCleanup(() => clearTimeout(timer));
+  });
+
+  const onWindowKey = (e: KeyboardEvent) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+      props.onCancel();
+    }
+  };
+  window.addEventListener("keydown", onWindowKey, true);
+  onCleanup(() => window.removeEventListener("keydown", onWindowKey, true));
 
   return (
-    <Backdrop onClose={props.onCancel}>
+    <Backdrop onClose={() => props.onCancel()}>
       <div
+        role="dialog"
+        aria-modal="true"
         data-testid="confirm-close-dialog"
         onClick={(e) => e.stopPropagation()}
-        onKeyDown={(e) => {
-          if (e.key === "Escape") props.onCancel();
-          if (e.key === "Enter") props.onConfirm(removeWt(), force());
-        }}
         style={{
           background: "var(--color-surface)",
           border: "1px solid var(--color-border)",
@@ -439,7 +458,7 @@ export const ConfirmCloseDialog: Component<ConfirmCloseDialogProps> = (props) =>
             {t("dialog.confirm_close.no_terminals")}
           </p>
         }>
-          <p style={{ margin: 0, "font-size": "13px", color: "var(--color-text-2)", "line-height": 1.6 }}>
+          <p style={{ margin: 0, "font-size": "13px", color: "var(--color-text-2)", "line-height": "1.6" }}>
             {t("dialog.confirm_close.summary_prefix", { count: totalCount() })}
             <Show when={waitingCount() > 0}>
               <span
@@ -508,10 +527,10 @@ export const ConfirmCloseDialog: Component<ConfirmCloseDialogProps> = (props) =>
 
         <div style={{ display: "flex", "justify-content": "flex-end", gap: "8px", "margin-top": "8px" }}>
           <button
+            ref={cancelBtn}
             data-testid="confirm-close-cancel"
-            autofocus
             style={btnStyle(false)}
-            onClick={props.onCancel}
+            onClick={() => props.onCancel()}
           >
             {t("dialog.cancel")}
           </button>
@@ -533,9 +552,259 @@ export const ConfirmCloseDialog: Component<ConfirmCloseDialogProps> = (props) =>
   );
 };
 
+export interface ConfirmDialogProps {
+  message: string;
+  title?: string;
+  confirmLabel?: string;
+  cancelLabel?: string;
+  danger?: boolean;
+  testid?: string;
+  onCancel: () => void;
+  onConfirm: () => void;
+}
+
+export const ConfirmDialog: Component<ConfirmDialogProps> = (props) => {
+  let cancelBtn: HTMLButtonElement | undefined;
+
+  onMount(() => {
+    const timer = setTimeout(() => cancelBtn?.focus(), 0);
+    onCleanup(() => clearTimeout(timer));
+  });
+
+  const onWindowKey = (e: KeyboardEvent) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+      props.onCancel();
+    }
+  };
+  window.addEventListener("keydown", onWindowKey, true);
+  onCleanup(() => window.removeEventListener("keydown", onWindowKey, true));
+
+  return (
+    <Backdrop onClose={() => props.onCancel()}>
+      <div
+        role="dialog"
+        aria-modal="true"
+        data-testid={props.testid ?? "confirm-dialog"}
+        onClick={(e) => e.stopPropagation()}
+        style={modalCardStyle("420px")}
+      >
+        <Show when={props.title}>
+          <h2 style={{ margin: 0, "font-size": "15px", "font-weight": 600 }}>{props.title}</h2>
+        </Show>
+        <p style={{ margin: 0, "font-size": "13px", color: "var(--color-text)", "line-height": "1.6", "white-space": "pre-wrap" }}>
+          {props.message}
+        </p>
+        <div style={{ display: "flex", "justify-content": "flex-end", gap: "8px", "margin-top": "8px" }}>
+          <button
+            ref={cancelBtn}
+            type="button"
+            data-testid="confirm-dialog-cancel"
+            style={btnStyle(false)}
+            onClick={() => props.onCancel()}
+          >
+            {props.cancelLabel ?? t("dialog.cancel")}
+          </button>
+          <button
+            type="button"
+            data-testid="confirm-dialog-confirm"
+            style={
+              props.danger
+                ? {
+                    ...btnStyle(true),
+                    background: "var(--color-status-waiting)",
+                    "border-color": "var(--color-status-waiting)",
+                  }
+                : btnStyle(true)
+            }
+            onClick={() => props.onConfirm()}
+          >
+            {props.confirmLabel ?? t("dialog.confirm_close.submit")}
+          </button>
+        </div>
+      </div>
+    </Backdrop>
+  );
+};
+
+export interface PromptDialogProps {
+  message: string;
+  title?: string;
+  placeholder?: string;
+  initialValue?: string;
+  submitLabel?: string;
+  cancelLabel?: string;
+  testid?: string;
+  onCancel: () => void;
+  onSubmit: (value: string) => void;
+}
+
+export const PromptDialog: Component<PromptDialogProps> = (props) => {
+  const [value, setValue] = createSignal("");
+  let inputEl: HTMLInputElement | undefined;
+
+  onMount(() => {
+    if (props.initialValue) setValue(props.initialValue);
+    const timer = setTimeout(() => {
+      inputEl?.focus();
+      inputEl?.select();
+    }, 0);
+    onCleanup(() => clearTimeout(timer));
+  });
+
+  const onWindowKey = (e: KeyboardEvent) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+      props.onCancel();
+    }
+  };
+  window.addEventListener("keydown", onWindowKey, true);
+  onCleanup(() => window.removeEventListener("keydown", onWindowKey, true));
+
+  const submit = () => {
+    const v = value().trim();
+    if (!v) return;
+    props.onSubmit(v);
+  };
+
+  return (
+    <Backdrop onClose={() => props.onCancel()}>
+      <div
+        role="dialog"
+        aria-modal="true"
+        data-testid={props.testid ?? "prompt-dialog"}
+        onClick={(e) => e.stopPropagation()}
+        style={modalCardStyle("420px")}
+      >
+        <Show when={props.title}>
+          <h2 style={{ margin: 0, "font-size": "15px", "font-weight": 600 }}>{props.title}</h2>
+        </Show>
+        <label style={labelStyle()}>
+          <span style={{ color: "var(--color-text)", "font-size": "13px" }}>{props.message}</span>
+          <input
+            ref={inputEl}
+            data-testid="prompt-dialog-input"
+            value={value()}
+            placeholder={props.placeholder}
+            onInput={(e) => setValue(e.currentTarget.value)}
+            onKeyDown={(e) => {
+              if (e.isComposing || e.keyCode === 229) return;
+              if (e.key === "Enter") {
+                e.preventDefault();
+                submit();
+              }
+            }}
+            style={inputStyle()}
+          />
+        </label>
+        <div style={{ display: "flex", "justify-content": "flex-end", gap: "8px", "margin-top": "8px" }}>
+          <button
+            type="button"
+            data-testid="prompt-dialog-cancel"
+            style={btnStyle(false)}
+            onClick={() => props.onCancel()}
+          >
+            {props.cancelLabel ?? t("dialog.cancel")}
+          </button>
+          <button
+            type="button"
+            data-testid="prompt-dialog-submit"
+            style={btnStyle(true)}
+            onClick={submit}
+            disabled={!value().trim()}
+          >
+            {props.submitLabel ?? t("prompts.add")}
+          </button>
+        </div>
+      </div>
+    </Backdrop>
+  );
+};
+
+export interface AlertDialogProps {
+  message: string;
+  title?: string;
+  okLabel?: string;
+  testid?: string;
+  onClose: () => void;
+}
+
+export const AlertDialog: Component<AlertDialogProps> = (props) => {
+  let okBtn: HTMLButtonElement | undefined;
+
+  onMount(() => {
+    const timer = setTimeout(() => okBtn?.focus(), 0);
+    onCleanup(() => clearTimeout(timer));
+  });
+
+  const onWindowKey = (e: KeyboardEvent) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+      props.onClose();
+    }
+  };
+  window.addEventListener("keydown", onWindowKey, true);
+  onCleanup(() => window.removeEventListener("keydown", onWindowKey, true));
+
+  return (
+    <Backdrop onClose={() => props.onClose()}>
+      <div
+        role="dialog"
+        aria-modal="true"
+        data-testid={props.testid ?? "alert-dialog"}
+        onClick={(e) => e.stopPropagation()}
+        style={modalCardStyle("400px")}
+      >
+        <Show when={props.title}>
+          <h2 style={{ margin: 0, "font-size": "15px", "font-weight": 600 }}>{props.title}</h2>
+        </Show>
+        <p style={{ margin: 0, "font-size": "13px", color: "var(--color-text)", "line-height": "1.6", "white-space": "pre-wrap" }}>
+          {props.message}
+        </p>
+        <div style={{ display: "flex", "justify-content": "flex-end", gap: "8px", "margin-top": "8px" }}>
+          <button
+            ref={okBtn}
+            type="button"
+            data-testid="alert-dialog-ok"
+            style={btnStyle(true)}
+            onClick={() => props.onClose()}
+          >
+            {props.okLabel ?? t("statusbar.close")}
+          </button>
+        </div>
+      </div>
+    </Backdrop>
+  );
+};
+
+function modalCardStyle(width: string) {
+  return {
+    background: "var(--color-surface)",
+    border: "1px solid var(--color-border)",
+    "border-radius": "10px",
+    width,
+    "max-width": "90vw",
+    padding: "20px 24px",
+    "box-shadow": "0 12px 32px rgba(0,0,0,0.5)",
+    display: "flex",
+    "flex-direction": "column" as const,
+    gap: "12px",
+    color: "var(--color-text)",
+  };
+}
+
 const Backdrop: Component<{ onClose: () => void; children: JSX.Element }> = (p) => (
   <div
-    onClick={p.onClose}
+    onClick={() => p.onClose()}
     style={{
       position: "fixed",
       inset: 0,

@@ -29,57 +29,65 @@ pub(crate) async fn spawn_terminal_in_task(
     slot_id: Option<u32>,
     opts: SpawnPtyOpts,
     channel: Channel<Vec<u8>>,
-    state: tauri::State<'_, AppState>,
+    _state: tauri::State<'_, AppState>,
     app: AppHandle,
 ) -> IpcResult<SpawnPtyResult> {
-    // (task, slot) 幂等 — 用 slot_lock 序列化"查 + spawn + bind",避免并发 race。
-    // 没 slot_id 走旧 spawn 路径(不做幂等)。
-    let Some(sid) = slot_id else {
-        return spawn_inner(opts, channel, Some(task_id), &state, &app);
-    };
+    // slot_lock / PTY spawn / zdotdir 落盘 / EnvFile::load 均可能阻塞,移到 blocking 池
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        // (task, slot) 幂等 — 用 slot_lock 序列化"查 + spawn + bind",避免并发 race。
+        // 没 slot_id 走旧 spawn 路径(不做幂等)。
+        let Some(sid) = slot_id else {
+            return spawn_inner(opts, channel, Some(task_id), &state, &app);
+        };
 
-    let lock = state
-        .tasks
-        .slot_lock(task_id, sid)
-        .map_err(|_| IpcError::Unknown {
-            trace_id: "slot_locks poisoned".into(),
-        })?;
-    let _guard = lock.lock().map_err(|_| IpcError::Unknown {
-        trace_id: "slot_lock poisoned".into(),
-    })?;
-
-    // 临界区:lock 拿到后,先查;还没绑 → spawn 后写回;已绑 → attach 共享 PTY
-    if let Ok(Some(existing)) = state.tasks.terminal_for_slot(task_id, sid) {
-        // PassThroughSink:只透传字节,不做 status 嗅探(主 sink 已在做)
-        struct PassThroughSink {
-            channel: Channel<Vec<u8>>,
-        }
-        impl vibeterm_pty::ChunkSink for PassThroughSink {
-            fn push(&self, chunk: Vec<u8>) {
-                let _ = self.channel.send(chunk);
-            }
-            fn finish(&self, _info: vibeterm_pty::ExitInfo) {}
-        }
-        let sid = state
-            .terminals
-            .attach_sink(existing, PassThroughSink { channel })
-            .map_err(|e| IpcError::PtySpawnFailed {
-                reason: e.to_string(),
+        let lock = state
+            .tasks
+            .slot_lock(task_id, sid)
+            .map_err(|_| IpcError::Unknown {
+                trace_id: "slot_locks poisoned".into(),
             })?;
-        // sink_id 回传给前端:组件卸载(浮窗关闭等)时 detach,否则每次开关浮窗都给
-        // 共享 PTY 永久多挂一个 sink(fan-out 给死 webview + 重复 clone,无界累积)。
-        return Ok(SpawnPtyResult {
-            terminal_id: existing,
-            sink_id: Some(sid),
-        });
-    }
+        let _guard = lock.lock().map_err(|_| IpcError::Unknown {
+            trace_id: "slot_lock poisoned".into(),
+        })?;
 
-    let result = spawn_inner(opts, channel, Some(task_id), &state, &app)?;
-    if let Err(e) = state.tasks.bind_slot(task_id, sid, result.terminal_id) {
-        // 绑定失败会导致下次同 slot 幂等 spawn 无法复用,重复造 PTY — 至少留痕
-        tracing::warn!(err = %e, task_id = %task_id, slot = %sid, terminal_id = %result.terminal_id, "bind_slot failed");
-    }
-    Ok(result)
+        // 临界区:lock 拿到后,先查;还没绑 → spawn 后写回;已绑 → attach 共享 PTY
+        if let Ok(Some(existing)) = state.tasks.terminal_for_slot(task_id, sid) {
+            // PassThroughSink:只透传字节,不做 status 嗅探(主 sink 已在做)
+            struct PassThroughSink {
+                channel: Channel<Vec<u8>>,
+            }
+            impl vibeterm_pty::ChunkSink for PassThroughSink {
+                fn push(&self, chunk: Vec<u8>) {
+                    let _ = self.channel.send(chunk);
+                }
+                fn finish(&self, _info: vibeterm_pty::ExitInfo) {}
+            }
+            let sid = state
+                .terminals
+                .attach_sink(existing, PassThroughSink { channel })
+                .map_err(|e| IpcError::PtySpawnFailed {
+                    reason: e.to_string(),
+                })?;
+            // sink_id 回传给前端:组件卸载(浮窗关闭等)时 detach,否则每次开关浮窗都给
+            // 共享 PTY 永久多挂一个 sink(fan-out 给死 webview + 重复 clone,无界累积)。
+            return Ok(SpawnPtyResult {
+                terminal_id: existing,
+                sink_id: Some(sid),
+            });
+        }
+
+        let result = spawn_inner(opts, channel, Some(task_id), &state, &app)?;
+        if let Err(e) = state.tasks.bind_slot(task_id, sid, result.terminal_id) {
+            // 绑定失败会导致下次同 slot 幂等 spawn 无法复用,重复造 PTY — 至少留痕
+            tracing::warn!(err = %e, task_id = %task_id, slot = %sid, terminal_id = %result.terminal_id, "bind_slot failed");
+        }
+        Ok(result)
+    })
+    .await
+    .map_err(|e| IpcError::Unknown {
+        trace_id: format!("spawn_terminal_in_task:join:{e}"),
+    })?
 }
 
 /// command(shell 路径)的 basename 是否为 zsh。
@@ -97,30 +105,44 @@ pub(crate) fn shell_integration_enabled() -> bool {
 }
 
 /// 确保 zsh 集成的 ZDOTDIR 目录存在(config_dir/shell-integration/zsh),写入 4 个
-/// wrapper 文件。app 自有目录,非用户 dotfiles。整个 app 生命周期写一次(OnceLock 缓存)。
+/// wrapper 文件。app 自有目录,非用户 dotfiles。
+/// 仅在成功后缓存 `Some(dir)`(瞬时 I/O 失败不永久钉死为 None),且仅在内容变化时原子落盘。
 pub(crate) fn ensure_zsh_zdotdir() -> Option<std::path::PathBuf> {
-    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
-    DIR.get_or_init(|| {
-        let dir = vibeterm_config::config_dir()
-            .ok()?
-            .join("shell-integration")
-            .join("zsh");
-        std::fs::create_dir_all(&dir).ok()?;
-        let files = [
-            (".zshenv", include_str!("shell-hooks/zdotdir/zshenv")),
-            (".zprofile", include_str!("shell-hooks/zdotdir/zprofile")),
-            (".zshrc", include_str!("shell-hooks/zdotdir/zshrc")),
-            (".zlogin", include_str!("shell-hooks/zdotdir/zlogin")),
-        ];
-        for (name, content) in files {
-            if let Err(e) = std::fs::write(dir.join(name), content) {
-                tracing::warn!(err = %e, file = name, "write zsh zdotdir wrapper failed");
-                return None;
-            }
+    static DIR: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+    let mut guard = DIR.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(dir) = guard.as_ref() {
+        return Some(dir.clone());
+    }
+    let dir = vibeterm_config::config_dir()
+        .ok()?
+        .join("shell-integration")
+        .join("zsh");
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        tracing::warn!(err = %e, path = %dir.display(), "create zsh zdotdir failed");
+        return None;
+    }
+    let files = [
+        (".zshenv", include_str!("shell-hooks/zdotdir/zshenv")),
+        (".zprofile", include_str!("shell-hooks/zdotdir/zprofile")),
+        (".zshrc", include_str!("shell-hooks/zdotdir/zshrc")),
+        (".zlogin", include_str!("shell-hooks/zdotdir/zlogin")),
+    ];
+    for (name, content) in files {
+        let target = dir.join(name);
+        if std::fs::read(&target).ok().as_deref() == Some(content.as_bytes()) {
+            continue;
         }
-        Some(dir)
-    })
-    .clone()
+        if let Err(e) = vibeterm_config::atomic_write(&target, content.as_bytes()) {
+            tracing::warn!(err = %e, file = name, "write zsh zdotdir wrapper failed");
+            return None;
+        }
+    }
+    *guard = Some(dir.clone());
+    Some(dir)
+}
+
+fn is_valid_env_pair(k: &str, v: &str) -> bool {
+    !k.is_empty() && !k.contains('=') && !k.contains('\0') && !v.contains('\0')
 }
 
 /// 子环境的 locale 类别(`LC_ALL`/`LC_CTYPE`/`LANG`)是否任一为 UTF-8。
@@ -200,20 +222,46 @@ pub(crate) fn spawn_inner(
     // 式 ephemeral 注入 —— 只设临时 env + 写 app 自有目录的 wrapper,绝不碰用户 dotfiles。
     if is_zsh(&command) && shell_integration_enabled() {
         if let Some(dir) = ensure_zsh_zdotdir() {
-            // 用户原始 ZDOTDIR(通常未设 → $HOME)交给 wrapper 链接回去
-            let user_zdotdir = merged
+            // 记录用户是否原本设置了 ZDOTDIR;未设时由 wrapper 在启动末 unset ZDOTDIR,
+            // 不伪造字面 "~" 也不把注入 ZDOTDIR 泄漏给子进程。
+            let explicit_zdotdir = merged
                 .get("ZDOTDIR")
                 .cloned()
                 .or_else(|| std::env::var("ZDOTDIR").ok())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| std::env::var("HOME").unwrap_or_else(|_| "~".into()));
-            merged.insert("VIBETERM_USER_ZDOTDIR".into(), user_zdotdir);
+                .filter(|s| !s.is_empty());
+            let had_zdotdir = explicit_zdotdir.is_some();
+            let user_zdotdir = explicit_zdotdir.or_else(|| {
+                std::env::var("HOME")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| dirs::home_dir().map(|p| p.to_string_lossy().into_owned()))
+            });
+            if let Some(user_dir) = user_zdotdir {
+                merged.insert("VIBETERM_USER_ZDOTDIR".into(), user_dir);
+            } else {
+                merged.remove("VIBETERM_USER_ZDOTDIR");
+            }
+            if had_zdotdir {
+                merged.insert("VIBETERM_HAD_ZDOTDIR".into(), "1".into());
+            } else {
+                merged.remove("VIBETERM_HAD_ZDOTDIR");
+            }
             merged.insert("VIBETERM_INJECTION".into(), "1".into());
             merged.insert("ZDOTDIR".into(), dir.to_string_lossy().into_owned());
         }
     }
 
-    let env: Vec<(String, String)> = merged.into_iter().collect();
+    let env: Vec<(String, String)> = merged
+        .into_iter()
+        .filter(|(k, v)| {
+            if is_valid_env_pair(k, v) {
+                true
+            } else {
+                tracing::warn!(key = %k, "dropping invalid env pair before PTY spawn");
+                false
+            }
+        })
+        .collect();
 
     // sink 在 spawn 前构造但需要 terminal_id(spawn 内部才分配)——sink 持
     // Mutex<Option<TerminalId>>,spawn 返回后回填;读线程 push/finish 对 None 容忍。
@@ -228,6 +276,7 @@ pub(crate) fn spawn_inner(
         tasks: state.tasks.clone(),
         app: app.clone(),
         finished: finished.clone(),
+        last_effort: std::sync::Mutex::new(None),
     };
     let id = state
         .terminals
@@ -285,7 +334,7 @@ pub(crate) fn spawn_inner(
 // 布局/cwd 本就由 tasks.json 持久化,这里只补"看得见的历史"。
 
 /// 单条 scrollback:键 "taskId:slotId" + 序列化缓冲(SerializeAddon 输出)。
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, specta::Type)]
 pub(crate) struct ScrollbackEntry {
     key: String,
     data: String,
@@ -293,48 +342,165 @@ pub(crate) struct ScrollbackEntry {
 
 /// 每条 scrollback 上限 ~256KB(char 边界安全截尾),防 scrollback.json 膨胀。
 pub(crate) const SCROLLBACK_MAX_BYTES: usize = 256 * 1024;
+/// 单次快照最多保存 256 条终端记录,防异常前端 payload 撑爆磁盘。
+const SCROLLBACK_MAX_ENTRIES: usize = 256;
 
 /// 保存全部终端的 scrollback(覆盖式原子写)。前端定期 + pagehide 时调用。
 #[tauri::command]
 pub(crate) async fn save_scrollback(entries: Vec<ScrollbackEntry>) -> IpcResult<()> {
-    let path = match vibeterm_config::scrollback_json_path() {
-        Ok(p) => p,
-        Err(_) => return Ok(()),
-    };
-    let map: std::collections::HashMap<String, String> = entries
-        .into_iter()
-        .map(|e| {
-            let data = if e.data.len() > SCROLLBACK_MAX_BYTES {
-                // 保留尾部(最近内容)。向 0 方向找 char 边界:即使尾段非法 UTF-8,
-                // 最坏回退到 start=0,绝不越过 len 而 panic(0 永远是边界)。
-                let mut start = e.data.len() - SCROLLBACK_MAX_BYTES;
-                while start > 0 && !e.data.is_char_boundary(start) {
-                    start -= 1;
-                }
-                e.data[start..].to_string()
-            } else {
-                e.data
-            };
-            (e.key, data)
-        })
-        .collect();
-    let json = serde_json::to_vec(&map).unwrap_or_default();
-    let _ = vibeterm_config::atomic_write(&path, &json);
+    tokio::task::spawn_blocking(move || {
+        let path = match vibeterm_config::scrollback_json_path() {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(err = %e, "scrollback_json_path failed");
+                return;
+            }
+        };
+        let map: std::collections::HashMap<String, String> = entries
+            .into_iter()
+            .take(SCROLLBACK_MAX_ENTRIES)
+            .map(|e| {
+                let data = if e.data.len() > SCROLLBACK_MAX_BYTES {
+                    // 保留尾部(最近内容)。向 0 方向找 char 边界:即使尾段非法 UTF-8,
+                    // 最坏回退到 start=0,绝不越过 len 而 panic(0 永远是边界)。
+                    let mut start = e.data.len() - SCROLLBACK_MAX_BYTES;
+                    while start > 0 && !e.data.is_char_boundary(start) {
+                        start -= 1;
+                    }
+                    e.data[start..].to_string()
+                } else {
+                    e.data
+                };
+                (e.key, data)
+            })
+            .collect();
+        let json = match serde_json::to_vec(&map) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                tracing::warn!(err = %e, "scrollback serialize failed");
+                return;
+            }
+        };
+        if let Err(e) = vibeterm_config::atomic_write(&path, &json) {
+            tracing::warn!(err = %e, path = %path.display(), "scrollback atomic_write failed");
+        }
+    })
+    .await
+    .map_err(|e| IpcError::Unknown {
+        trace_id: format!("save_scrollback:join:{e}"),
+    })?;
     Ok(())
 }
 
 /// 启动时读 scrollback 快照(键 "taskId:slotId" → 序列化缓冲)。缺失 → 空 map。
 #[tauri::command]
 pub(crate) async fn load_scrollback() -> IpcResult<std::collections::HashMap<String, String>> {
-    let path = match vibeterm_config::scrollback_json_path() {
-        Ok(p) => p,
-        Err(_) => return Ok(Default::default()),
-    };
-    let map = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-    Ok(map)
+    tokio::task::spawn_blocking(|| {
+        let path = match vibeterm_config::scrollback_json_path() {
+            Ok(p) => p,
+            Err(_) => return std::collections::HashMap::new(),
+        };
+        std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    })
+    .await
+    .map_err(|e| IpcError::Unknown {
+        trace_id: format!("load_scrollback:join:{e}"),
+    })
+}
+
+struct StatusTransitionEvent {
+    task_id: vibeterm_ipc::TaskId,
+    term_id: TerminalId,
+    terminal_status: vibeterm_ipc::TaskStatus,
+    prev_agg: vibeterm_ipc::TaskStatus,
+    new_agg: vibeterm_ipc::TaskStatus,
+    by_osc: bool,
+}
+
+enum SinkEvent {
+    Notify {
+        app: AppHandle,
+        tasks: Arc<TaskRegistry>,
+        transition: Option<StatusTransitionEvent>,
+        tasks_dirty: bool,
+    },
+    Reap {
+        app: AppHandle,
+        term_id: TerminalId,
+        exit_code: Option<i32>,
+    },
+}
+
+/// 全局单 worker 异步派发器:把 `LazyChannelSink::push` / `finish` 中的通知、角标、
+/// `emit_tasks_changed`、以及退出收口全部解耦出 `Terminal::sinks` 锁,
+/// 避免持 sinks 锁阻塞 PTY 读线程或与其他锁形成锁序环。
+fn sink_event_tx() -> &'static tokio::sync::mpsc::UnboundedSender<SinkEvent> {
+    static TX: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<SinkEvent>> =
+        std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<SinkEvent>();
+        tauri::async_runtime::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    SinkEvent::Notify {
+                        app,
+                        tasks,
+                        transition,
+                        tasks_dirty,
+                    } => {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if let Some(tr) = transition {
+                                let _ = app.emit(
+                                    "task_status_changed",
+                                    serde_json::json!({
+                                        "task_id": tr.task_id,
+                                        "status": tr.terminal_status,
+                                    }),
+                                );
+                                notify_status_transition(
+                                    &app,
+                                    &tasks,
+                                    tr.task_id,
+                                    tr.term_id,
+                                    tr.prev_agg,
+                                    tr.new_agg,
+                                    tr.by_osc,
+                                );
+                                refresh_dock_badge(&app, &tasks);
+                            }
+                            if tasks_dirty {
+                                emit_tasks_changed(&app, &tasks);
+                            }
+                        })
+                        .await;
+                    }
+                    SinkEvent::Reap {
+                        app,
+                        term_id,
+                        exit_code,
+                    } => {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = app.emit(
+                                "terminal_exited",
+                                serde_json::json!({
+                                    "terminal_id": term_id,
+                                    "exit_code": exit_code,
+                                }),
+                            );
+                            if let Some(state) = app.try_state::<AppState>() {
+                                reap_exited_terminal(&app, &state, term_id);
+                            }
+                        })
+                        .await;
+                    }
+                }
+            }
+        });
+        tx
+    })
 }
 
 pub(crate) struct LazyChannelSink {
@@ -346,16 +512,18 @@ pub(crate) struct LazyChannelSink {
     /// finish 已执行(PTY 已退出)。spawn_inner 在回填 terminal_id 后检查它,
     /// 补做收口——命令极速退出时 finish 跑在回填之前(holder 还是 None),什么都清不了。
     finished: Arc<std::sync::atomic::AtomicBool>,
+    /// 上次已提交到 TaskRegistry 的 effort,避免每帧 chunk 重复查锁。
+    last_effort: std::sync::Mutex<Option<String>>,
 }
 
 /// 终端退出后的统一收口(与 close_pty 同语义):解除 task 关联 + slot 绑定、摘 detector、
 /// 从 registry 移除(释放 PTY fd)。供三条此前各漏一截的路径共用:
-///   1. PTY 自然退出(finish → 延迟线程,否则 ghost Running 蓝灯永挂 + slot 指向死 PTY);
+///   1. PTY 自然退出(finish → 异步 worker,否则 ghost Running 蓝灯永挂 + slot 指向死 PTY);
 ///   2. spawn_inner 回滚(attach 到已关闭的 task → 孤儿 PTY);
 ///   3. spawn_inner 极速退出补收(finish 先于 id 回填)。
 ///
 /// ⚠️ 不得在 PTY 读线程的 sinks 锁内直接调用(terminals.close 取 registry 锁,
-/// 与 attach_sink 的 registry→sinks 锁序成环)——finish 路径必须经独立线程。
+/// 必须经独立 worker)。
 pub(crate) fn reap_exited_terminal(app: &AppHandle, state: &AppState, id: TerminalId) {
     let _ = state.tasks.detach_terminal(id);
     let _ = state.tasks.unbind_terminal(id);
@@ -381,7 +549,9 @@ impl ChunkSink for LazyChannelSink {
             let s = d.feed(&chunk);
             (s, d.idle_by_osc(), d.last_effort().map(|x| x.to_string()))
         };
-        // 状态 / effort 两类变更合并为本 chunk 末尾一次 tasks_changed,避免同 chunk 双发。
+        // 状态 / effort 变更只更新轻量内存态,阻塞的通知 / 角标 / emit_tasks_changed
+        // 全部经异步通道解耦出 sinks 锁。
+        let mut transition = None;
         let mut tasks_dirty = false;
         if let (Some(id), Some(s)) = (id_opt, new_status) {
             // TOCTOU 复核(与 status-tick 同型):feed 取到转换后、回写 registry 前,
@@ -395,33 +565,42 @@ impl ChunkSink for LazyChannelSink {
                 if let Ok(Some((task_id, prev_agg, new_agg))) =
                     self.tasks.update_terminal_status(id, s, idle_by_osc)
                 {
-                    let _ = self.app.emit(
-                        "task_status_changed",
-                        serde_json::json!({"task_id": task_id, "status": s}),
-                    );
-                    tasks_dirty = true;
-                    notify_status_transition(
-                        &self.app,
-                        &self.tasks,
+                    transition = Some(StatusTransitionEvent {
                         task_id,
-                        id,
+                        term_id: id,
+                        terminal_status: s,
                         prev_agg,
                         new_agg,
-                        idle_by_osc,
-                    );
-                    refresh_dock_badge(&self.app, &self.tasks);
+                        by_osc: idle_by_osc,
+                    });
+                    tasks_dirty = true;
                 }
             }
         }
-        // effort: 嗅探到 "thinking with X effort" → 写 task.effort(widget 回退读它).
-        // set_effort_for_terminal 仅在真变化时返回 Some, 故 emit 不会随每帧 spinner 刷屏.
+        // effort: 嗅探到 "thinking with X effort" → 仅在值真变时写 task.effort。
         if let (Some(id), Some(eff)) = (id_opt, sniffed_effort) {
-            if let Ok(Some(_)) = self.tasks.set_effort_for_terminal(id, Some(eff)) {
-                tasks_dirty = true;
+            let effort_changed = {
+                let mut prev = self.last_effort.lock().unwrap_or_else(|p| p.into_inner());
+                if prev.as_deref() != Some(eff.as_str()) {
+                    *prev = Some(eff.clone());
+                    true
+                } else {
+                    false
+                }
+            };
+            if effort_changed {
+                if let Ok(Some(_)) = self.tasks.set_effort_for_terminal(id, Some(eff)) {
+                    tasks_dirty = true;
+                }
             }
         }
-        if tasks_dirty {
-            emit_tasks_changed(&self.app, &self.tasks);
+        if transition.is_some() || tasks_dirty {
+            let _ = sink_event_tx().send(SinkEvent::Notify {
+                app: self.app.clone(),
+                tasks: self.tasks.clone(),
+                transition,
+                tasks_dirty,
+            });
         }
         if let Err(e) = self.channel.send(chunk) {
             tracing::warn!(error = %e, "channel send failed");
@@ -436,24 +615,18 @@ impl ChunkSink for LazyChannelSink {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
         {
-            // 立即摘 detector(廉价,让 200ms tick 马上停);其余收口(detach/unbind/registry
-            // close)延迟到独立线程 —— 本方法在读线程的 sinks 锁内被调,直接取 registry 锁
-            // 会与 attach_sink 的锁序成环(见 reap_exited_terminal 注释)。
+            // 立即摘 detector(廉价,让 200ms tick 马上停);其余收口(emit/detach/unbind/close)
+            // 统一派发给异步 worker,不在 sinks 锁内阻塞或取 registry 锁。
             if let Some(state) = self.app.try_state::<AppState>() {
                 if let Ok(mut map) = state.status_detectors.lock() {
                     map.remove(&id);
                 }
             }
             tracing::info!(?info, terminal_id = id, "pty exited");
-            let _ = self.app.emit(
-                "terminal_exited",
-                serde_json::json!({"terminal_id": id, "exit_code": info.exit_code}),
-            );
-            let app = self.app.clone();
-            std::thread::spawn(move || {
-                if let Some(state) = app.try_state::<AppState>() {
-                    reap_exited_terminal(&app, &state, id);
-                }
+            let _ = sink_event_tx().send(SinkEvent::Reap {
+                app: self.app.clone(),
+                term_id: id,
+                exit_code: info.exit_code,
             });
         }
     }
@@ -540,22 +713,21 @@ pub(crate) async fn get_clipboard_images_dir() -> IpcResult<String> {
         })
 }
 
-// 设置页"打开目录"按钮:在 Finder / Explorer / xdg-open 里 reveal
+// 设置页"打开目录"按钮:在 Finder / Explorer / 文件管理器里打开
 #[tauri::command]
 pub(crate) async fn open_clipboard_images_dir() -> IpcResult<()> {
-    let dir = vibeterm_config::clipboard_images_dir().map_err(|e| IpcError::Unknown {
-        trace_id: format!("open_clipboard_images_dir:dir:{e}"),
-    })?;
-    #[cfg(target_os = "macos")]
-    let r = std::process::Command::new("open").arg(&dir).status();
-    #[cfg(target_os = "windows")]
-    let r = std::process::Command::new("explorer").arg(&dir).status();
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let r = std::process::Command::new("xdg-open").arg(&dir).status();
-    r.map_err(|e| IpcError::Unknown {
-        trace_id: format!("open_clipboard_images_dir:spawn:{e}"),
-    })?;
-    Ok(())
+    tokio::task::spawn_blocking(|| {
+        let dir = vibeterm_config::clipboard_images_dir().map_err(|e| IpcError::Unknown {
+            trace_id: format!("open_clipboard_images_dir:dir:{e}"),
+        })?;
+        tauri_plugin_opener::open_path(&dir, None::<&str>).map_err(|e| IpcError::Unknown {
+            trace_id: format!("open_clipboard_images_dir:open:{e}"),
+        })
+    })
+    .await
+    .map_err(|e| IpcError::Unknown {
+        trace_id: format!("open_clipboard_images_dir:join:{e}"),
+    })?
 }
 
 // 设置页"清空所有"按钮:删 dir 下所有 *.png
@@ -614,101 +786,107 @@ pub(crate) enum PasteResult {
 // 必须返回前文件已就位)。
 #[tauri::command]
 pub(crate) async fn paste_clipboard(app: AppHandle) -> IpcResult<PasteResult> {
-    use std::time::Instant;
+    tokio::task::spawn_blocking(move || {
+        use std::time::Instant;
 
-    let t0 = Instant::now();
-    let clip = app.clipboard();
+        let t0 = Instant::now();
+        let clip = app.clipboard();
 
-    // 优先 1:剪贴板含文件 URL(Finder Cmd+C 图片/文件 → 路径直插)
-    // 这一步必须在 read_image 之前 —— 否则 Finder 的图标缩略会被当作 bitmap 落盘
-    let files = clipboard_files::read_clipboard_files();
-    if !files.is_empty() {
-        tracing::debug!(
-            n = files.len(),
-            total_ms = t0.elapsed().as_millis() as u64,
-            "paste_clipboard files"
-        );
-        return Ok(PasteResult::Files { paths: files });
-    }
-
-    if let Ok(img) = clip.read_image() {
-        let (w, h) = (img.width(), img.height());
-        let rgba = img.rgba();
-        let t_read = t0.elapsed();
-
-        // 内容 hash —— 同图反复粘贴命中同一路径(blake3 ~10GB/s,16MB → ~1.5ms)
-        let hash = blake3::hash(rgba);
-        let hex = hash.to_hex();
-        let short = &hex.as_str()[..16];
-        let dir = vibeterm_config::clipboard_images_dir().map_err(|e| IpcError::Unknown {
-            trace_id: format!("paste_clipboard:dir:{e}"),
-        })?;
-        let target = dir.join(format!("{short}.png"));
-        let target_str = target.to_string_lossy().into_owned();
-
-        // 文件已存在 → 直接返回,跳过编码 + 写盘
-        if target.exists() {
-            // 刷新 mtime,让 FIFO 清理把它当"最近用过"留到最后
-            if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&target) {
-                let _ = f.set_modified(std::time::SystemTime::now());
-            }
+        // 优先 1:剪贴板含文件 URL(Finder Cmd+C 图片/文件 → 路径直插)
+        // 这一步必须在 read_image 之前 —— 否则 Finder 的图标缩略会被当作 bitmap 落盘
+        let files = clipboard_files::read_clipboard_files();
+        if !files.is_empty() {
             tracing::debug!(
-                hash = short,
+                n = files.len(),
                 total_ms = t0.elapsed().as_millis() as u64,
-                "paste_clipboard image (hit cache)"
+                "paste_clipboard files"
+            );
+            return Ok(PasteResult::Files { paths: files });
+        }
+
+        if let Ok(img) = clip.read_image() {
+            let (w, h) = (img.width(), img.height());
+            let rgba = img.rgba();
+            let t_read = t0.elapsed();
+
+            // 内容 hash —— 同图反复粘贴命中同一路径(blake3 ~10GB/s,16MB → ~1.5ms)
+            let hash = blake3::hash(rgba);
+            let hex = hash.to_hex();
+            let short = &hex.as_str()[..16];
+            let dir = vibeterm_config::clipboard_images_dir().map_err(|e| IpcError::Unknown {
+                trace_id: format!("paste_clipboard:dir:{e}"),
+            })?;
+            let target = dir.join(format!("{short}.png"));
+            let target_str = target.to_string_lossy().into_owned();
+
+            // 文件已存在 → 直接返回,跳过编码 + 写盘
+            if target.exists() {
+                // 刷新 mtime,让 FIFO 清理把它当"最近用过"留到最后
+                if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&target) {
+                    let _ = f.set_modified(std::time::SystemTime::now());
+                }
+                tracing::debug!(
+                    hash = short,
+                    total_ms = t0.elapsed().as_millis() as u64,
+                    "paste_clipboard image (hit cache)"
+                );
+                return Ok(PasteResult::Image { path: target_str });
+            }
+
+            // 首次见到此图 → 同步编 PNG + 落盘(codex 进程后续读盘必须命中)
+            use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+            use image::{ExtendedColorType, ImageEncoder};
+            let t_enc_start = Instant::now();
+            let mut png_bytes: Vec<u8> = Vec::with_capacity((w as usize) * (h as usize));
+            let encoder = PngEncoder::new_with_quality(
+                &mut png_bytes,
+                CompressionType::Fast,
+                FilterType::NoFilter,
+            );
+            encoder
+                .write_image(rgba, w, h, ExtendedColorType::Rgba8)
+                .map_err(|e| IpcError::Unknown {
+                    trace_id: format!("paste_clipboard:encode:{e}"),
+                })?;
+            let t_encode = t_enc_start.elapsed();
+
+            vibeterm_config::save_clipboard_image_at(&target, &png_bytes).map_err(|e| {
+                IpcError::Unknown {
+                    trace_id: format!("paste_clipboard:save:{e}"),
+                }
+            })?;
+            // FIFO 清理(用统一上限)
+            let (max_count, max_bytes) = vibeterm_config::clipboard_images_caps();
+            let _ = vibeterm_config::enforce_clipboard_images_caps(&dir, max_count, max_bytes);
+
+            tracing::info!(
+                w,
+                h,
+                hash = short,
+                png_kb = png_bytes.len() / 1024,
+                read_ms = t_read.as_millis() as u64,
+                encode_ms = t_encode.as_millis() as u64,
+                total_ms = t0.elapsed().as_millis() as u64,
+                "paste_clipboard image (saved)"
             );
             return Ok(PasteResult::Image { path: target_str });
         }
-
-        // 首次见到此图 → 同步编 PNG + 落盘(codex 进程后续读盘必须命中)
-        use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-        use image::{ExtendedColorType, ImageEncoder};
-        let t_enc_start = Instant::now();
-        let mut png_bytes: Vec<u8> = Vec::with_capacity((w as usize) * (h as usize));
-        let encoder = PngEncoder::new_with_quality(
-            &mut png_bytes,
-            CompressionType::Fast,
-            FilterType::NoFilter,
-        );
-        encoder
-            .write_image(rgba, w, h, ExtendedColorType::Rgba8)
-            .map_err(|e| IpcError::Unknown {
-                trace_id: format!("paste_clipboard:encode:{e}"),
-            })?;
-        let t_encode = t_enc_start.elapsed();
-
-        vibeterm_config::save_clipboard_image_at(&target, &png_bytes).map_err(|e| {
-            IpcError::Unknown {
-                trace_id: format!("paste_clipboard:save:{e}"),
+        if let Ok(text) = clip.read_text() {
+            if !text.is_empty() {
+                tracing::debug!(
+                    len = text.len(),
+                    total_ms = t0.elapsed().as_millis() as u64,
+                    "paste_clipboard text"
+                );
+                return Ok(PasteResult::Text { text });
             }
-        })?;
-        // FIFO 清理(用统一上限)
-        let (max_count, max_bytes) = vibeterm_config::clipboard_images_caps();
-        let _ = vibeterm_config::enforce_clipboard_images_caps(&dir, max_count, max_bytes);
-
-        tracing::info!(
-            w,
-            h,
-            hash = short,
-            png_kb = png_bytes.len() / 1024,
-            read_ms = t_read.as_millis() as u64,
-            encode_ms = t_encode.as_millis() as u64,
-            total_ms = t0.elapsed().as_millis() as u64,
-            "paste_clipboard image (saved)"
-        );
-        return Ok(PasteResult::Image { path: target_str });
-    }
-    if let Ok(text) = clip.read_text() {
-        if !text.is_empty() {
-            tracing::debug!(
-                len = text.len(),
-                total_ms = t0.elapsed().as_millis() as u64,
-                "paste_clipboard text"
-            );
-            return Ok(PasteResult::Text { text });
         }
-    }
-    Ok(PasteResult::Empty)
+        Ok(PasteResult::Empty)
+    })
+    .await
+    .map_err(|e| IpcError::Unknown {
+        trace_id: format!("paste_clipboard:join:{e}"),
+    })?
 }
 
 // 写文本进系统剪贴板 —— 右键菜单"复制"用。
@@ -785,6 +963,7 @@ pub(crate) async fn close_pty(
         },
     });
     emit_tasks_changed(&app, &state.tasks);
+    refresh_dock_badge(&app, &state.tasks);
     r
 }
 
@@ -802,7 +981,12 @@ pub(crate) fn default_shell() -> &'static str {
 
 #[cfg(not(target_os = "windows"))]
 pub(crate) fn default_shell() -> &'static str {
-    "/bin/zsh"
+    for candidate in ["/bin/zsh", "/bin/bash", "/bin/sh"] {
+        if std::path::Path::new(candidate).exists() {
+            return candidate;
+        }
+    }
+    "/bin/sh"
 }
 
 /// macOS: 用 lsof 直接拿进程 cwd. 这是不需要 shell integration 的"内核回退路径",
@@ -848,13 +1032,21 @@ pub(crate) fn kernel_cwd_of(pid: u32) -> Option<String> {
         .map(|p| p.to_string_lossy().into_owned())
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+/// Linux: 直接读 `/proc/<pid>/cwd` 符号链接拿进程真实 cwd。
+#[cfg(target_os = "linux")]
+pub(crate) fn kernel_cwd_of(pid: u32) -> Option<String> {
+    std::fs::read_link(format!("/proc/{pid}/cwd"))
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 pub(crate) fn kernel_cwd_of(_pid: u32) -> Option<String> {
     None
 }
 
 /// 取某终端当前 cwd(per-terminal 完成检测用):优先 OSC 633(shell 集成,最准),退到内核
-/// cwd(macOS lsof / Windows sysinfo)。与 get_terminal_cwd 同源,供后台 3s 轮询直接调(非
+/// cwd(macOS lsof / Windows sysinfo / Linux /proc)。与 get_terminal_cwd 同源,供后台 3s 轮询直接调(非
 /// IPC),让每个 agent 终端按各自 cwd 定位 transcript —— 这是多 agent 完成检测 per-terminal
 /// 工作的前提。
 pub(crate) fn terminal_cwd_for(state: &AppState, terminal_id: TerminalId) -> Option<String> {
@@ -872,12 +1064,28 @@ pub(crate) fn terminal_cwd_for(state: &AppState, terminal_id: TerminalId) -> Opt
 
 /// 拿某个 terminal 当前 cwd:
 ///   1. 优先用 StatusDetector 解析的 OSC 633 Cwd (要 shell integration, 最准)
-///   2. 退到 lsof 拉 PTY 子进程 (或更深的后裔) 的内核 cwd — 无需 shell 配置
+///   2. 退到 lsof / sysinfo / /proc 拉 PTY 子进程的内核 cwd — 无需 shell 配置(走 spawn_blocking)
 /// 双路径都失败返回 None.
 #[tauri::command]
 pub(crate) async fn get_terminal_cwd(
     terminal_id: TerminalId,
     state: tauri::State<'_, AppState>,
 ) -> IpcResult<Option<String>> {
-    Ok(terminal_cwd_for(&state, terminal_id))
+    if let Ok(map) = state.status_detectors.lock() {
+        if let Some(det) = map.get(&terminal_id) {
+            if let Ok(d) = det.lock() {
+                if let Some(cwd) = d.current_cwd() {
+                    return Ok(Some(cwd.to_string()));
+                }
+            }
+        }
+    }
+    let Some(pid) = state.terminals.pid_of(terminal_id) else {
+        return Ok(None);
+    };
+    tokio::task::spawn_blocking(move || kernel_cwd_of(pid))
+        .await
+        .map_err(|e| IpcError::Unknown {
+            trace_id: format!("get_terminal_cwd:join:{e}"),
+        })
 }

@@ -35,16 +35,16 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: TypeScript check
         run: pnpm typecheck
-      - name: eslint
+      - name: eslint (zero warnings)
         run: pnpm lint
       - name: i18n completeness(所有 locale 与 en 对齐,缺 key 即 fail)
         run: node scripts/check-i18n.mjs
       - name: cargo fmt
         working-directory: src-tauri
         run: cargo fmt --all -- --check
-      - name: ts 镜像逐字节比对(generated.ts 与 Rust IPC 类型一致)
+      - name: vibeterm 主 crate 单元测试(含 ts_mirror 逐字节比对)
         working-directory: src-tauri
-        run: cargo test --bin vibeterm ts_mirror
+        run: cargo test --bin vibeterm
       - name: cargo clippy
         working-directory: src-tauri
         run: cargo clippy --workspace --all-targets -- -D warnings

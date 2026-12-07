@@ -12,8 +12,12 @@ import type { RenderContext } from "../widgets";
 import { Row, Section } from "./atoms";
 
 export const TerminalPanel: Component<{ ctx: RenderContext }> = (props) => {
-  const { cwd, git, gitStashCount, prStatus, task } = props.ctx;
-  const kind = props.ctx.agentKind;
+  const cwd = () => props.ctx.cwd();
+  const git = () => props.ctx.git();
+  const gitStashCount = () => props.ctx.gitStashCount();
+  const prStatus = () => props.ctx.prStatus();
+  const task = () => props.ctx.task();
+  const kind = () => props.ctx.agentKind();
   return (
     <>
       <Show when={task()}>

@@ -32,6 +32,7 @@ import {
 } from "@vibeterm/ui-core";
 
 const CURSOR_STYLES: readonly CursorStyle[] = ["block", "bar", "underline"];
+const DEFAULT_FONT_SIZE = 13;
 
 export const TerminalTab: Component = () => {
   // shell 集成开关来自后端 config.toml(spawn 时读),非 localStorage
@@ -56,7 +57,14 @@ export const TerminalTab: Component = () => {
         <SectionTitle
           title={t("settings.terminal.appearance")}
           action={
-            <button onClick={resetTerminalPrefs} title={t("settings.terminal.reset")} style={resetBtn()}>
+            <button
+              onClick={() => {
+                resetTerminalPrefs();
+                setTerminalFontSize(DEFAULT_FONT_SIZE);
+              }}
+              title={t("settings.terminal.reset")}
+              style={resetBtn()}
+            >
               <RotateCcw size={11} /> {t("settings.terminal.reset")}
             </button>
           }
@@ -163,7 +171,7 @@ export const TerminalTab: Component = () => {
           />
           {t("settings.terminal.confirm_close")}
         </label>
-        <div style={{ "font-size": "11px", color: "var(--color-text-2)", "line-height": 1.5, "padding-left": "24px" }}>
+        <div style={{ "font-size": "11px", color: "var(--color-text-2)", "line-height": "1.5", "padding-left": "24px" }}>
           {t("settings.terminal.confirm_close_hint")}
         </div>
 
@@ -175,7 +183,7 @@ export const TerminalTab: Component = () => {
           />
           {t("settings.terminal.shell_integration")}
         </label>
-        <div style={{ "font-size": "11px", color: "var(--color-text-2)", "line-height": 1.5, "padding-left": "24px" }}>
+        <div style={{ "font-size": "11px", color: "var(--color-text-2)", "line-height": "1.5", "padding-left": "24px" }}>
           {t("settings.terminal.shell_integration_hint")}
         </div>
       </section>

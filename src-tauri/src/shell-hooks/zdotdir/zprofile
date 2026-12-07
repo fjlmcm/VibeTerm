@@ -2,15 +2,29 @@
 #
 # 仅 login shell 串接用户原始 .zprofile。移植自 VS Code shell integration (MIT)。
 if [[ -n "$VIBETERM_PROFILE_INITIALIZED" ]]; then
-	return
+	builtin return
 fi
-export VIBETERM_PROFILE_INITIALIZED=1
+VIBETERM_PROFILE_INITIALIZED=1
 
-if [[ $options[norcs] = off && -o "login" ]]; then
-	if [[ -f $VIBETERM_USER_ZDOTDIR/.zprofile ]]; then
-		VIBETERM_ZDOTDIR=$ZDOTDIR
-		ZDOTDIR=$VIBETERM_USER_ZDOTDIR
-		. $VIBETERM_USER_ZDOTDIR/.zprofile
-		ZDOTDIR=$VIBETERM_ZDOTDIR
+if [[ -z "$VIBETERM_USER_ZDOTDIR" ]]; then
+	VIBETERM_USER_ZDOTDIR="$HOME"
+fi
+
+if [[ "$options[norcs]" = off && -o "login" ]]; then
+	if [[ -n "$VIBETERM_USER_ZDOTDIR" && -f "$VIBETERM_USER_ZDOTDIR/.zprofile" ]]; then
+		VIBETERM_ZDOTDIR="${VIBETERM_ZDOTDIR:-$ZDOTDIR}"
+		if [[ -n "$VIBETERM_HAD_ZDOTDIR" ]]; then
+			ZDOTDIR="$VIBETERM_USER_ZDOTDIR"
+		else
+			builtin unset ZDOTDIR
+		fi
+		if [[ "$VIBETERM_USER_ZDOTDIR" != "$VIBETERM_ZDOTDIR" ]]; then
+			builtin . "$VIBETERM_USER_ZDOTDIR/.zprofile"
+		fi
+		if [[ -n "${ZDOTDIR:-}" && "$ZDOTDIR" != "$VIBETERM_ZDOTDIR" ]]; then
+			VIBETERM_HAD_ZDOTDIR=1
+			VIBETERM_USER_ZDOTDIR="$ZDOTDIR"
+		fi
+		ZDOTDIR="$VIBETERM_ZDOTDIR"
 	fi
 fi

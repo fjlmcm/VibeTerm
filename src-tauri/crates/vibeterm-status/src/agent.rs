@@ -2,7 +2,7 @@
 //!
 //! 输入:shell 子进程 pid。
 //! 流程:
-//!   1. 每轮拉一次全进程表 `ProcessTable::snapshot()`(unix:`ps -ax -o pid=,ppid=,command=`),
+//!   1. 每轮拉一次全进程表 `ProcessTable::snapshot()`(unix:`ps -axww -o pid=,ppid=,command=`),
 //!      对各 shell pid 做 PPID 链 DFS 枚举子孙进程
 //!   2. 取每行 command 第一个 token,小写归一
 //!   3. 对照 AGENT_DEFS 表识别 → 返回 AgentKind
@@ -133,9 +133,10 @@ pub static AGENT_DEFS: [AgentDef; 12] = [
         &["aider"],
         &[
             r"(?i)yes/no",
-            r"\(y\)",
+            r"(?i)\(y\)",
+            r"(?i)\(y\)es",
             r"(?i)add .* to the chat\?",
-            r"(?i)edit the files",
+            r"(?i)edit the files\?",
         ]
     ),
     // Gemini CLI — Google 官方, 多用 ? 结尾的英文确认 + y/n
@@ -171,7 +172,7 @@ pub static AGENT_DEFS: [AgentDef; 12] = [
             r"\(y/n\)",
             r"\[y/n\]",
             r"(?i)approve\?",
-            r"(?i)proceed with",
+            r"(?i)proceed with [^.\n]{0,40}\?",
         ]
     ),
     // OpenCode — 开源 Claude Code-like
@@ -179,7 +180,13 @@ pub static AGENT_DEFS: [AgentDef; 12] = [
         AgentKind::OpenCode,
         &["opencode", "open-code"],
         &["opencode"],
-        &[r"\(y/n\)", r"\[y/n\]", r"(?i)yes/no", r"(?i)confirm"]
+        &[
+            r"\(y/n\)",
+            r"\[y/n\]",
+            r"(?i)yes/no",
+            r"(?i)\(y\)es",
+            r"(?i)\bconfirm\b[^.\n]{0,40}\?",
+        ]
     ),
     // GitHub Copilot CLI / ghcs
     agent_def!(
@@ -217,7 +224,12 @@ pub static AGENT_DEFS: [AgentDef; 12] = [
         AgentKind::Amp,
         &["amp", "amp-local"],
         &[],
-        &[r"\(y/n\)", r"\[y/n\]", r"(?i)approve", r"(?i)proceed"]
+        &[
+            r"\(y/n\)",
+            r"\[y/n\]",
+            r"(?i)\(y\)es",
+            r"(?i)\b(approve|proceed)\b[^.\n]{0,40}\?",
+        ]
     ),
     // Pi — "pi" 太泛(pip/pipx…), 不参与 cmdline 关键字扫描
     agent_def!(AgentKind::Pi, &["pi"], &[], &[r"\(y/n\)", r"\[y/n\]"]),
@@ -326,10 +338,10 @@ impl ProcessTable {
 }
 
 /// `kw` 是否在 cmdline(已 lowercase)里作为**路径 basename 或独立 token**出现:
-/// 其前一个字符须为 `/`、`\`(Windows 路径)、引号、空白或字符串开头。这样命中真正的
-/// 二进制调用(`/opt/homebrew/bin/codex`、`node codex`、`node c:\…\claude-code\cli.js`),
-/// 但排除 `~/.codex/...` 这类点目录路径(前缀是 `.`)—— 否则任何引用过 agent 配置目录
-/// 的进程都会让终端被误判成该 agent。
+/// 左边界须为 `/`、`\`(Windows 路径)、引号、空白或字符串开头;
+/// 右边界须为字符串结尾、空白、`/`、`\`、引号、`.`、`-`、`)`、`:`。
+/// 这样命中真正的二进制调用(`/opt/homebrew/bin/codex`、`node codex`、`node c:\…\claude-code\cli.js`),
+/// 排除 `~/.codex/...` 点目录路径(前缀是 `.`)以及 `codexify` 等前缀粘连词。
 fn mentions_binary(hay: &str, kw: &str) -> bool {
     let mut from = 0;
     while let Some(rel) = hay[from..].find(kw) {
@@ -337,9 +349,15 @@ fn mentions_binary(hay: &str, kw: &str) -> bool {
         let before_ok = idx == 0
             || matches!(
                 hay[..idx].chars().next_back(),
-                Some('/' | '\\' | '"' | ' ' | '\t')
+                Some('/' | '\\' | '"' | '\'' | ' ' | '\t')
             );
-        if before_ok {
+        let end = idx + kw.len();
+        let after_ok = end == hay.len()
+            || matches!(
+                hay[end..].chars().next(),
+                Some(' ' | '\t' | '/' | '\\' | '"' | '\'' | '.' | '-' | ')' | ':')
+            );
+        if before_ok && after_ok {
             return true;
         }
         from = idx + kw.len();
@@ -347,17 +365,53 @@ fn mentions_binary(hay: &str, kw: &str) -> bool {
     false
 }
 
+fn has_win_exec_ext(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    [".exe", ".cmd", ".bat", ".ps1"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+/// 拆分 cmdline 为 `(argv0, rest)`，兼容引号路径与未加引号的 Windows 含空格可执行路径
+/// (如 `C:\Program Files\nodejs\node.exe ...`)。
+fn split_argv0(cmd: &str) -> (&str, &str) {
+    let trimmed = cmd.trim_start();
+    if let Some(after_open) = trimmed.strip_prefix('"') {
+        if let Some(close) = after_open.find('"') {
+            let end = 1 + close + 1;
+            return (&trimmed[..end], trimmed[end..].trim_start());
+        }
+    }
+    let first_ws = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+    let first_tok = &trimmed[..first_ws];
+    if first_tok.contains('\\') && !has_win_exec_ext(first_tok) {
+        let lower = trimmed.to_ascii_lowercase();
+        for ext in [".exe", ".cmd", ".bat", ".ps1"] {
+            let mut search_from = 0;
+            while let Some(rel) = lower[search_from..].find(ext) {
+                let pos = search_from + rel;
+                let end = pos + ext.len();
+                let at_boundary = end == lower.len() || lower.as_bytes()[end].is_ascii_whitespace();
+                if at_boundary && end <= trimmed.len() && trimmed.is_char_boundary(end) {
+                    return (&trimmed[..end], trimmed[end..].trim_start());
+                }
+                search_from = end;
+            }
+        }
+    }
+    (first_tok, trimmed[first_ws..].trim_start())
+}
+
 /// 在后裔进程 cmdline 列表上跑识别(纯字符串逻辑,跨平台,单测友好)
 fn detect_agent_in_cmdlines(cmdlines: &[String]) -> Option<AgentKind> {
     for cmd in cmdlines {
-        let mut tokens = cmd.split_whitespace();
-        let argv0 = tokens.next().unwrap_or("");
+        let (argv0, rest) = split_argv0(cmd);
         if let Some(name) = token_to_name(argv0) {
             if let Some(agent) = classify(&name) {
                 return Some(agent);
             }
             if is_wrapper(&name) {
-                for t in tokens {
+                for t in rest.split_whitespace() {
                     if let Some(n) = token_to_name(t) {
                         if let Some(agent) = classify(&n) {
                             return Some(agent);
@@ -367,16 +421,22 @@ fn detect_agent_in_cmdlines(cmdlines: &[String]) -> Option<AgentKind> {
             }
         }
     }
-    // 兜底: cmdline 把 agent 名作为**路径 basename / 独立 token**出现 — 修 codex 这种被
+    // 兜底: cmdline 把 agent 名作为**路径 basename / 独立 token**出现 — 修 codex/claude 这种被
     // wrapper 隐藏在长 path 里、token 切分丢失的情况。
-    // 关键: 用 mentions_binary 而非裸 contains —— 否则 `~/.codex/...` 配置目录路径
-    // (开发 / 读配置 / 任何进程引用过)会让无 agent 的终端被误判成 codex("被 codex 抢")。
+    // 仅对 wrapper 进程扫完整 cmdline, 非 wrapper 只查 argv0 自身: 防止 `vim claude-notes.md`、
+    // `grep codex README.md`、`git commit -m "fix claude"` 等普通命令被误判为运行 AI agent。
     for cmd in cmdlines {
-        let lower = cmd.to_lowercase();
+        let (argv0, _) = split_argv0(cmd);
+        let wrapper = token_to_name(argv0).is_some_and(|n| is_wrapper(&n));
+        let hay = if wrapper {
+            cmd.to_lowercase()
+        } else {
+            argv0.to_lowercase()
+        };
         // 关键字从 AGENT_DEFS 派生(cmdline_keywords 只含低假阳性的独特词)
         for def in &AGENT_DEFS {
             for kw in def.cmdline_keywords {
-                if mentions_binary(&lower, kw) {
+                if mentions_binary(&hay, kw) {
                     return Some(def.kind);
                 }
             }
@@ -389,7 +449,7 @@ fn detect_agent_in_cmdlines(cmdlines: &[String]) -> Option<AgentKind> {
 #[cfg(unix)]
 fn list_all_processes() -> Option<Vec<(u32, u32, String)>> {
     let out = std::process::Command::new("ps")
-        .args(["-ax", "-o", "pid=,ppid=,command="])
+        .args(["-axww", "-o", "pid=,ppid=,command="])
         .output()
         .ok()?;
     if !out.status.success() {
@@ -462,8 +522,44 @@ mod tests {
             "codex"
         ));
         assert!(!mentions_binary("grep foo ~/.codex/config.toml", "codex"));
-        // 粘连词不命中
+        // 粘连词不命中(左右边界均须匹配)
         assert!(!mentions_binary("xcodex", "codex"));
+        assert!(!mentions_binary("codexify --help", "codex"));
+        assert!(!mentions_binary("/usr/local/bin/claudebot", "claude"));
+        assert!(mentions_binary("/usr/local/bin/codex-cli --json", "codex"));
+        assert!(mentions_binary("node '/opt/claude/index.js'", "claude"));
+    }
+
+    #[test]
+    fn ordinary_commands_referencing_agent_names_not_misclassified() {
+        assert_eq!(
+            detect_agent_in_cmdlines(&["vim claude-notes.md".into()]),
+            None
+        );
+        assert_eq!(
+            detect_agent_in_cmdlines(&["grep codex README.md".into()]),
+            None
+        );
+        assert_eq!(
+            detect_agent_in_cmdlines(&[r#"git commit -m "fix claude""#.into()]),
+            None
+        );
+        assert_eq!(
+            detect_agent_in_cmdlines(&["less /tmp/cline/output.log".into()]),
+            None
+        );
+        // Wrapper 进程仍能通过路径识别真实 agent
+        assert_eq!(
+            detect_agent_in_cmdlines(&[
+                "node /usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js".into()
+            ]),
+            Some(AgentKind::Claude)
+        );
+        // argv0 自身包含 agent 二进制名变体仍能识别
+        assert_eq!(
+            detect_agent_in_cmdlines(&["/opt/homebrew/bin/codex-cli --json".into()]),
+            Some(AgentKind::Codex)
+        );
     }
 
     #[test]

@@ -8,7 +8,8 @@
 //!
 //! 不写文件, 不联网, 不需要权限.
 
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use notify::{Event, EventKind, RecursiveMode, Watcher};
@@ -32,16 +33,47 @@ pub fn cache_path() -> Option<PathBuf> {
 /// usage_cache.json 通常 < 50KB. 4MB 是宽松上限, 防异常文件 OOM.
 const USAGE_CACHE_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
-/// 同步读一次 cache 文件; 文件不存在或解析失败都返回 None.
+/// 同步读一次 cache 文件; 文件不存在、非普通文件(含 symlink)、超限或解析失败都返回 None.
 /// 调用方应只在 Claude 可能已用过的场景下调用 (UI 显示降级).
 pub fn read_once() -> Option<UsageCache> {
     let path = cache_path()?;
-    let meta = std::fs::metadata(&path).ok()?;
+    read_once_at(&path)
+}
+
+fn read_bounded_cache_bytes(path: &Path) -> Option<(Vec<u8>, i64)> {
+    // symlink_metadata 不跟随符号链接: FileType::is_file() 对 symlink/目录/FIFO 均为 false
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        tracing::warn!("usage_cache: refusing non-regular file {}", path.display());
+        return None;
+    }
     if meta.len() > USAGE_CACHE_MAX_BYTES {
         tracing::warn!("usage_cache: refusing oversized {} bytes", meta.len());
         return None;
     }
-    let bytes = std::fs::read(&path).ok()?;
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::with_capacity(meta.len().min(USAGE_CACHE_MAX_BYTES) as usize);
+    file.take(USAGE_CACHE_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > USAGE_CACHE_MAX_BYTES {
+        tracing::warn!(
+            "usage_cache: refusing file exceeding {} bytes during read",
+            USAGE_CACHE_MAX_BYTES
+        );
+        return None;
+    }
+    Some((bytes, mtime_ms))
+}
+
+fn read_once_at(path: &Path) -> Option<UsageCache> {
+    let (bytes, _) = read_bounded_cache_bytes(path)?;
     serde_json::from_slice::<UsageCache>(&bytes)
         .map_err(|e| {
             tracing::warn!("usage_cache parse failed: {e}");
@@ -57,24 +89,22 @@ fn read_with_mtime() -> UsageCacheUpdate {
             mtime_ms: 0,
         };
     };
-    let meta = match std::fs::metadata(&path) {
-        Ok(m) => m,
-        Err(_) => {
-            return UsageCacheUpdate {
-                cache: None,
-                mtime_ms: 0,
-            }
-        }
+    read_with_mtime_at(&path)
+}
+
+fn read_with_mtime_at(path: &Path) -> UsageCacheUpdate {
+    let Some((bytes, mtime_ms)) = read_bounded_cache_bytes(path) else {
+        return UsageCacheUpdate {
+            cache: None,
+            mtime_ms: 0,
+        };
     };
-    let mtime_ms = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
-    let cache = std::fs::read(&path)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<UsageCache>(&b).ok());
+    let cache = serde_json::from_slice::<UsageCache>(&bytes)
+        .map_err(|e| {
+            tracing::warn!("usage_cache parse failed: {e}");
+            e
+        })
+        .ok();
     UsageCacheUpdate { cache, mtime_ms }
 }
 
@@ -98,6 +128,11 @@ pub fn spawn_watcher(tx: mpsc::UnboundedSender<UsageCacheUpdate>) {
     // 用 std::thread 而非 tokio spawn_blocking: setup 阶段可能还没进 tokio runtime,
     // 且 watcher 是纯阻塞 loop, 不需要 tokio 调度.
     std::thread::spawn(move || {
+        // 目录可能尚未存在(用户从未跑过 Claude): 轮询等待出现后再挂 watcher, 通道关闭则退出
+        let existed = watch_dir.is_dir();
+        if !crate::wait_for_dir(&watch_dir, &tx) {
+            return;
+        }
         let (notify_tx, notify_rx) = std::sync::mpsc::channel::<notify::Result<Event>>();
         let mut watcher = match notify::recommended_watcher(notify_tx) {
             Ok(w) => w,
@@ -106,19 +141,14 @@ pub fn spawn_watcher(tx: mpsc::UnboundedSender<UsageCacheUpdate>) {
                 return;
             }
         };
-        // 目录可能不存在 (用户从未跑过 Claude); 这种情况下直接返回, 不报错
-        if !watch_dir.exists() {
-            tracing::info!(
-                "usage_cache: {} doesn't exist, watcher skipped",
-                watch_dir.display()
-            );
-            return;
-        }
         if let Err(e) = watcher.watch(&watch_dir, RecursiveMode::NonRecursive) {
             tracing::warn!("usage_cache: watch {} failed: {e}", watch_dir.display());
             return;
         }
         tracing::info!("usage_cache: watching {}", watch_dir.display());
+        if !existed && tx.send(read_with_mtime()).is_err() {
+            return;
+        }
 
         // 简单 debounce: 收到事件后等 100ms, 期间继续吸收事件
         let target_name = path.file_name().map(|n| n.to_os_string());
@@ -193,5 +223,39 @@ mod tests {
             .resets_at
             .is_none());
         assert!(!parsed.extra_usage.as_ref().unwrap().is_enabled);
+    }
+
+    #[test]
+    fn read_with_mtime_rejects_oversized_and_reads_valid() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 合法 cache 文件正常解析并返回非零 mtime
+        let valid = dir.path().join("usage_cache.json");
+        std::fs::write(
+            &valid,
+            r#"{"five_hour":{"utilization":12.5,"resets_at":null}}"#,
+        )
+        .unwrap();
+        let u = read_with_mtime_at(&valid);
+        assert!(u.mtime_ms > 0);
+        assert_eq!(u.cache.unwrap().five_hour.unwrap().utilization, 12.5);
+
+        // 超出 USAGE_CACHE_MAX_BYTES 的文件必须被 read_with_mtime_at 和 read_once_at 拒绝
+        let huge = dir.path().join("oversized.json");
+        let f = std::fs::File::create(&huge).unwrap();
+        f.set_len(USAGE_CACHE_MAX_BYTES + 1).unwrap();
+        let u2 = read_with_mtime_at(&huge);
+        assert!(u2.cache.is_none(), "oversized cache must be rejected");
+        assert_eq!(u2.mtime_ms, 0);
+        assert!(read_once_at(&huge).is_none());
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.json");
+            std::os::unix::fs::symlink(&valid, &link).unwrap();
+            let u3 = read_with_mtime_at(&link);
+            assert!(u3.cache.is_none(), "symlink must not be followed");
+            assert!(read_once_at(&link).is_none());
+        }
     }
 }

@@ -34,7 +34,11 @@ import type {
   NotifySoundData,
   BuiltinSound,
   AgentTerminalCompleted,
+  PasteResult,
+  ScrollbackEntry,
 } from "@vibeterm/ipc-types";
+
+export type { PasteResult, ScrollbackEntry };
 
 // ===== Terminal =====
 export async function spawnTerminalInTask(
@@ -73,12 +77,6 @@ export async function terminalSize(id: TerminalId): Promise<[number, number]> {
 // 一次 IPC 同时 try files + image + text。
 // 优先顺序:files(剪贴板含文件 URL,如 Finder Cmd+C)→ image(截图 bitmap)→ text。
 // files 在 image 之前是为了避免 Finder 把缩略 icon 当 bitmap 拿到。
-export type PasteResult =
-  | { kind: "files"; paths: string[] }
-  | { kind: "image"; path: string }
-  | { kind: "text"; text: string }
-  | { kind: "empty" };
-
 export async function pasteClipboard(): Promise<PasteResult> {
   return invoke<PasteResult>("paste_clipboard");
 }
@@ -352,7 +350,7 @@ export async function ghPrStatus(cwd: string): Promise<string | null> {
 }
 
 /** 保存全部终端 scrollback 快照(会话恢复用,覆盖式)。 */
-export async function saveScrollback(entries: { key: string; data: string }[]): Promise<void> {
+export async function saveScrollback(entries: ScrollbackEntry[]): Promise<void> {
   return invoke<void>("save_scrollback", { entries });
 }
 

@@ -9,12 +9,12 @@
 //! VibeTerm 只需要"当前活跃 block"统计 (累积 token + 剩余时间), 不需要历史块.
 //! 所以这里做了简化版: 单遍扫 jsonl 求 active block, O(N).
 
-use std::io::{BufRead, BufReader};
+use std::io::BufReader;
 use std::path::Path;
 
 use serde::Serialize;
 
-use super::project::{newest_jsonl_under, projects_root, JSONL_MAX_BYTES};
+use super::project::{newest_jsonl_under, project_dir_for_cwd, JSONL_MAX_BYTES};
 
 const FIVE_HOURS_MS: i64 = 5 * 60 * 60 * 1000;
 
@@ -61,12 +61,27 @@ struct Entry {
     total_tokens: u64,
 }
 
-/// 解析 jsonl 文件, 算当前活跃 5h block. 文件不存在或全空返回 None.
+/// 解析 jsonl 文件, 算当前活跃 5h block. 文件不存在、非普通文件、全空或已过期返回 None.
 /// BufReader 逐行流式读, 不整读进内存(调用方负责大小守门, 见 `active_block_for_cwd`).
 pub fn active_block_for_file(path: &Path) -> Option<ActiveBlock> {
-    let reader = BufReader::new(std::fs::File::open(path).ok()?);
+    active_block_for_file_at(path, now_ms())
+}
+
+fn active_block_for_file_at(path: &Path, now: i64) -> Option<ActiveBlock> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let mut reader = BufReader::new(std::fs::File::open(path).ok()?);
+    let mut buf = Vec::with_capacity(8192);
     let mut entries: Vec<Entry> = Vec::new();
-    for line in reader.lines().map_while(Result::ok) {
+    while let Ok(Some(oversized)) =
+        crate::read_bounded_line(&mut reader, &mut buf, crate::MAX_LINE_BYTES)
+    {
+        if oversized {
+            continue;
+        }
+        let line = String::from_utf8_lossy(&buf);
         let trimmed = line.trim();
         if !trimmed.starts_with('{') || !trimmed.contains("\"type\":\"assistant\"") {
             continue;
@@ -117,7 +132,6 @@ pub fn active_block_for_file(path: &Path) -> Option<ActiveBlock> {
     }
     entries.sort_by_key(|e| e.ts_ms);
 
-    let now = now_ms();
     let mut current_start: Option<i64> = None;
     let mut current_last: i64 = 0;
     let mut current_tokens: u64 = 0;
@@ -145,6 +159,9 @@ pub fn active_block_for_file(path: &Path) -> Option<ActiveBlock> {
 
     let start = current_start?;
     let end = start + FIVE_HOURS_MS;
+    if now >= end || now - current_last >= FIVE_HOURS_MS {
+        return None;
+    }
     let elapsed = (now - start).max(0);
     let remaining = (end - now).max(0);
     let elapsed_min = (elapsed as f64) / 60_000.0;
@@ -193,39 +210,29 @@ pub fn active_block_for_file(path: &Path) -> Option<ActiveBlock> {
 /// 按 cwd 取 active block — 找该 project 下 mtime 最新、且 ≤ `JSONL_MAX_BYTES` 的 jsonl, 跑算法.
 /// (超限的巨型会话跳过, 与 `project::read_for_cwd` 同一守门, 不整读几百 MB.)
 ///
-/// **安全**: canonicalize 后必须仍在 `projects_root()` 内, 防止前端构造路径
-/// + symlink 把读取引向 ~/.ssh 等敏感目录 (与 `project::read_for_cwd` 同一防护).
+/// **安全**: 复用 `project_dir_for_cwd` 拒绝空 cwd 及 symlink 逃逸。
 pub fn active_block_for_cwd(cwd: &str) -> Option<ActiveBlock> {
-    let root = projects_root()?;
-    let project_dir_name = super::project::cwd_to_project_dir(cwd);
-    let dir = root.join(&project_dir_name);
-    let canon_dir = std::fs::canonicalize(&dir).ok()?;
-    let canon_root = std::fs::canonicalize(&root).ok()?;
-    if !canon_dir.starts_with(&canon_root) {
-        tracing::warn!(
-            "claude block: refusing symlink escape {} → {}",
-            dir.display(),
-            canon_dir.display()
-        );
-        return None;
-    }
+    let (canon_dir, _) = project_dir_for_cwd(cwd)?;
     let jsonl = newest_jsonl_under(&canon_dir, JSONL_MAX_BYTES)?;
     active_block_for_file(&jsonl)
 }
 
 /// 最小化的 ISO8601 → unix ms 解析. 不引入 chrono 依赖 (该 crate 已小, 避免膨胀).
-/// 仅支持 RFC3339 形如 `2026-05-27T15:23:25.486Z` 或 `2026-05-27T15:23:25+00:00`.
+/// 仅支持 RFC3339 形如 `2026-05-27T15:23:25.486Z` 或 `2026-05-27T15:23:25+00:00`(兼容小写 `t`/`z`).
 pub(crate) fn chrono_parse_iso(s: &str) -> Option<i64> {
-    // 简单 parser: yyyy-MM-ddTHH:mm:ss(.fff)?(Z|±HH:MM)
+    // 简单 parser: yyyy-MM-dd(T|t)HH:mm:ss(.fff)?(Z|z|±HH:MM)
     // 用 std 实现, 不依赖 chrono.
     let bytes = s.as_bytes();
     if bytes.len() < 19
         || bytes[4] != b'-'
         || bytes[7] != b'-'
-        || bytes[10] != b'T'
+        || !matches!(bytes[10], b'T' | b't')
         || bytes[13] != b':'
         || bytes[16] != b':'
     {
+        return None;
+    }
+    if !bytes[0..4].iter().all(u8::is_ascii_digit) {
         return None;
     }
     let year: i64 = std::str::from_utf8(&bytes[0..4]).ok()?.parse().ok()?;
@@ -263,10 +270,18 @@ pub(crate) fn chrono_parse_iso(s: &str) -> Option<i64> {
     // 时区
     let tz_offset_min: i64 = if idx < bytes.len() {
         let c = bytes[idx];
-        if c == b'Z' {
+        if matches!(c, b'Z' | b'z') {
+            if idx + 1 != bytes.len() {
+                return None;
+            }
             0
         } else if c == b'+' || c == b'-' {
-            if idx + 5 >= bytes.len() {
+            if idx + 6 != bytes.len() || bytes[idx + 3] != b':' {
+                return None;
+            }
+            if !bytes[idx + 1..idx + 3].iter().all(u8::is_ascii_digit)
+                || !bytes[idx + 4..idx + 6].iter().all(u8::is_ascii_digit)
+            {
                 return None;
             }
             let sign = if c == b'+' { 1i64 } else { -1i64 };
@@ -278,9 +293,12 @@ pub(crate) fn chrono_parse_iso(s: &str) -> Option<i64> {
                 .ok()?
                 .parse()
                 .ok()?;
+            if hh > 23 || mm > 59 {
+                return None;
+            }
             sign * (hh * 60 + mm)
         } else {
-            0
+            return None;
         }
     } else {
         0
@@ -358,19 +376,43 @@ mod tests {
     }
 
     #[test]
+    fn iso_parse_hardening() {
+        // 接受小写 t / z
+        let lower = chrono_parse_iso("2026-01-01t00:00:00z").unwrap();
+        let upper = chrono_parse_iso("2026-01-01T00:00:00Z").unwrap();
+        assert_eq!(lower, upper);
+        // 拒绝缺少冒号或非法偏移分隔符、越界时区、多余尾缀
+        assert!(chrono_parse_iso("2026-01-01T08:00:00+0800").is_none());
+        assert!(chrono_parse_iso("2026-01-01T08:00:00+08x00").is_none());
+        assert!(chrono_parse_iso("2026-01-01T08:00:00+24:00").is_none());
+        assert!(chrono_parse_iso("2026-01-01T08:00:00+08:60").is_none());
+        assert!(chrono_parse_iso("2026-01-01T08:00:00Zextra").is_none());
+        assert!(chrono_parse_iso("2026-01-01T08:00:00garbage").is_none());
+    }
+
+    #[test]
     fn active_block_single_session() {
+        let dir = tempfile::tempdir().unwrap();
         // 写一个临时 jsonl, 两条 assistant 在同一小时
         let jsonl = r#"{"type":"assistant","timestamp":"2026-05-27T15:23:25.486Z","model":"claude-opus-4-7","usage":{"input_tokens":100,"cache_creation_input_tokens":50,"cache_read_input_tokens":200,"output_tokens":40}}
 {"type":"assistant","timestamp":"2026-05-27T15:25:00.000Z","model":"claude-opus-4-7","usage":{"input_tokens":200,"cache_creation_input_tokens":0,"cache_read_input_tokens":390,"output_tokens":80}}
 "#;
-        let tmp = std::env::temp_dir().join("vt-test-block.jsonl");
+        let tmp = dir.path().join("block.jsonl");
         std::fs::write(&tmp, jsonl).unwrap();
-        let blk = active_block_for_file(&tmp).unwrap();
+        let now_active = chrono_parse_iso("2026-05-27T16:00:00.000Z").unwrap();
+        let blk = active_block_for_file_at(&tmp, now_active).unwrap();
         // 起点是 2026-05-27T15:00:00 (floor to hour)
         let expected_start = chrono_parse_iso("2026-05-27T15:00:00Z").unwrap();
         assert_eq!(blk.start_at_ms, expected_start);
         // tokens = sum of all input+cache+output
         // 100+50+200+40 + 200+0+390+80 = 1060
         assert_eq!(blk.tokens_used, 1060);
+
+        // 过期检查: now >= end (20:00:00Z) 返回 None
+        let now_expired = chrono_parse_iso("2026-05-27T20:00:00.000Z").unwrap();
+        assert!(
+            active_block_for_file_at(&tmp, now_expired).is_none(),
+            "expired 5h block must return None"
+        );
     }
 }

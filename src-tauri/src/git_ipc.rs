@@ -77,11 +77,18 @@ pub(crate) async fn git_add_worktree(
 ) -> IpcResult<vibeterm_ipc::WorktreeRef> {
     let repo = git_repo_dir(&repo_path)?;
     let repo = repo.as_path();
-    let new = std::path::Path::new(&new_path);
-    let _entry = vibeterm_git::add_worktree(repo, new, spec)
+    let expanded = vibeterm_config::expand_user_path(new_path.trim());
+    let new = if expanded.is_absolute() {
+        expanded
+    } else {
+        repo.join(expanded)
+    };
+    let entry = vibeterm_git::add_worktree(repo, &new, spec)
         .await
         .map_err(map_git_err)?;
-    build_worktree_ref(repo, new).await.map_err(map_git_err)
+    build_worktree_ref(repo, std::path::Path::new(&entry.path))
+        .await
+        .map_err(map_git_err)
 }
 
 #[tauri::command]
@@ -196,7 +203,7 @@ pub(crate) async fn git_diff(
             trace_id: format!("git_diff:{e}"),
         })?;
     // 限额 ~2MB,防超大 diff 卡死前端渲染(借鉴 cmux DiffViewerLimits).
-    const MAX: usize = 2_000_000;
+    const MAX: usize = vibeterm_git::MAX_DIFF_BYTES;
     let truncated = raw.len() > MAX;
     let raw = if truncated {
         let mut end = MAX;
@@ -225,27 +232,34 @@ pub(crate) async fn gh_pr_status(cwd: String) -> IpcResult<Option<String>> {
     let Some(path) = safe_cwd(&cwd) else {
         return Ok(None);
     };
-    let fut = tokio::process::Command::new("gh")
-        .args([
-            "pr",
-            "view",
-            "--json",
-            "state,isDraft",
-            "-q",
-            ".state,.isDraft",
-        ])
-        .current_dir(&path)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .output();
-    let out = match tokio::time::timeout(std::time::Duration::from_secs(5), fut).await {
-        Ok(r) => r,
-        Err(_) => {
-            tracing::debug!("gh_pr_status: 5s timeout, treat as no PR");
-            return Ok(None);
-        }
+    let mut cmd = tokio::process::Command::new("gh");
+    cmd.args([
+        "pr",
+        "view",
+        "--json",
+        "state,isDraft",
+        "-q",
+        ".state,.isDraft",
+    ])
+    .current_dir(&path)
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::null())
+    .kill_on_drop(true);
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => return Ok(None),
     };
+    let out =
+        match tokio::time::timeout(std::time::Duration::from_secs(5), child.wait_with_output())
+            .await
+        {
+            Ok(r) => r,
+            Err(_) => {
+                tracing::debug!("gh_pr_status: 5s timeout, treat as no PR");
+                return Ok(None);
+            }
+        };
     let Ok(out) = out else { return Ok(None) };
     if !out.status.success() {
         return Ok(None);

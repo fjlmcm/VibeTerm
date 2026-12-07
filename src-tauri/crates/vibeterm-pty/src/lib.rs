@@ -75,6 +75,30 @@ type SharedKiller = Arc<Mutex<Box<dyn portable_pty::ChildKiller + Send + Sync>>>
 const SCROLLBACK_CAP: usize = 256 * 1024;
 type Scrollback = Arc<Mutex<std::collections::VecDeque<u8>>>;
 
+/// 把 scrollback 裁剪到 <= cap 字节,并对齐到合法 UTF-8 / 行边界,
+/// 避免回放开头出现截断的多字节 UTF-8 或半截 ANSI 转义序列。
+fn trim_scrollback(sb: &mut std::collections::VecDeque<u8>, cap: usize) {
+    if sb.len() <= cap {
+        return;
+    }
+    let excess = sb.len() - cap;
+    sb.drain(..excess);
+    // 1) 跳过截断产生的 UTF-8 续字节 (10xxxxxx)
+    while let Some(&b) = sb.front() {
+        if (b & 0xC0) == 0x80 {
+            sb.pop_front();
+        } else {
+            break;
+        }
+    }
+    // 2) 若前 4KB 内有换行符,推进到首个 '\n' 之后,保证从完整行起头(不落进半截 ANSI/OSC)
+    const MAX_LINE_SCAN: usize = 4096;
+    let scan_limit = sb.len().min(MAX_LINE_SCAN);
+    if let Some(nl_pos) = sb.iter().take(scan_limit).position(|&b| b == b'\n') {
+        sb.drain(..=nl_pos);
+    }
+}
+
 /// 一个活的 PTY + 子进程句柄。Drop 时强 kill。
 pub struct Terminal {
     writer: SharedWriter,
@@ -89,9 +113,9 @@ pub struct Terminal {
     /// shell 进程 pid。用于扫前台进程识别 agent。
     /// portable-pty 的 process_id() 在 unix 返回 Some(pid)。
     child_pid: Option<u32>,
-    /// 子进程是否已被读线程 wait() 收尸。Drop 的 kill 链以此守卫:已收尸的 pid 可能
-    /// 已被系统复用,再补刀会误杀无关进程。
-    reaped: Arc<AtomicBool>,
+    /// 串行化「child.try_wait() 收尸置位」与「Drop / pty-kill 检查并 killpg」:
+    /// 已收尸(*reaped == true)的 pid 可能立刻被系统复用,绝不再对其发信号。
+    reaped_lock: Arc<Mutex<bool>>,
     /// Drop 置位 → 读线程进入收口模式(unix):非阻塞 try_wait 子进程 + 读空 master,
     /// 子进程一退出就结束(≤200ms 轮询)。没有它,逃出进程组的后代(交互 shell 有
     /// job control,`nohup x & disown` 的进程自成一组)仍持 slave fd,master read 永不
@@ -156,8 +180,8 @@ impl Terminal {
             .map_err(|e| PtyError::Spawn(format!("take_writer: {e}")))?;
         let killer = child.clone_killer();
         let child_pid = child.process_id();
-        let reaped = Arc::new(AtomicBool::new(false));
-        let reaped_for_read = reaped.clone();
+        let reaped_lock = Arc::new(Mutex::new(false));
+        let reaped_lock_for_read = reaped_lock.clone();
         let closing = Arc::new(AtomicBool::new(false));
         let closing_for_read = closing.clone();
 
@@ -190,8 +214,12 @@ impl Terminal {
                     #[cfg(unix)]
                     {
                         if closing {
+                            let mut reaped = reaped_lock_for_read
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner());
                             match child.try_wait() {
                                 Ok(Some(status)) => {
+                                    *reaped = true;
                                     early_status = Some(status);
                                     break;
                                 }
@@ -224,10 +252,7 @@ impl Terminal {
                             match scrollback_for_read.lock() {
                                 Ok(mut sb) => {
                                     sb.extend(chunk.iter().copied());
-                                    if sb.len() > SCROLLBACK_CAP {
-                                        let excess = sb.len() - SCROLLBACK_CAP;
-                                        sb.drain(..excess);
-                                    }
+                                    trim_scrollback(&mut sb, SCROLLBACK_CAP);
                                 }
                                 Err(_) => {
                                     drop(lock);
@@ -240,6 +265,13 @@ impl Terminal {
                             }
                             drop(lock);
                         }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        #[cfg(unix)]
+                        Err(e) if e.raw_os_error() == Some(libc::EIO) => {
+                            // Unix PTY: 最后一个 slave fd 关闭时 master read 常返回 EIO,属正常 EOF
+                            tracing::debug!(error = %e, "pty read EIO (normal EOF)");
+                            break;
+                        }
                         Err(e) => {
                             tracing::warn!(error = %e, "pty read error");
                             break;
@@ -248,12 +280,46 @@ impl Terminal {
                 }
                 let waited = match early_status {
                     Some(status) => Ok(status),
-                    None => child.wait(),
+                    None => {
+                        #[cfg(unix)]
+                        {
+                            // 在 reaped_lock 内做非阻塞 try_wait 并原子置 *reaped = true,
+                            // 既避免阻塞 wait() 持锁与 Drop::killpg 死锁,又彻底消除
+                            // 「收尸后 pid 被复用 → 延迟 killpg 误杀」竞态窗口。
+                            let mut backoff_ms = 5u64;
+                            loop {
+                                {
+                                    let mut reaped = reaped_lock_for_read
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner());
+                                    match child.try_wait() {
+                                        Ok(Some(status)) => {
+                                            *reaped = true;
+                                            break Ok(status);
+                                        }
+                                        Ok(None) => {}
+                                        Err(e) => break Err(e),
+                                    }
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+                                backoff_ms = (backoff_ms * 2).min(50);
+                            }
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            let res = child.wait();
+                            if res.is_ok() {
+                                let mut reaped = reaped_lock_for_read
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner());
+                                *reaped = true;
+                            }
+                            res
+                        }
+                    }
                 };
                 let info = match waited {
                     Ok(status) => {
-                        // 已收尸:Drop 的 kill 链据此跳过(pid 此后可能被复用)
-                        reaped_for_read.store(true, Ordering::SeqCst);
                         let raw_code = status.exit_code();
                         // u32→i32:unix 上恒为 0-255,绝不溢出;仅 Windows 异常退出码
                         // (如 0xC0000005)可能 >= 2^31,此时记录警告而非静默丢失。
@@ -316,7 +382,7 @@ impl Terminal {
             next_sink_id: Arc::new(Mutex::new(1)), // 0 = initial
             scrollback,
             child_pid,
-            reaped,
+            reaped_lock,
             closing,
             last_size: Arc::new(Mutex::new((0, 0))),
         })
@@ -459,27 +525,52 @@ impl Drop for Terminal {
     fn drop(&mut self) {
         // 先让读线程进入收口模式:逃出进程组、仍持 slave 的后代不会给 EOF,靠这个退出。
         self.closing.store(true, Ordering::SeqCst);
-        if self.reaped.load(Ordering::SeqCst) {
-            return;
-        }
         #[cfg(unix)]
         if let Some(pid) = self.child_pid {
             let pgid = pid as libc::pid_t;
-            // SAFETY: 纯 FFI;pgid 未被收尸(reaped=false),仍是本进程子进程的进程组。
-            unsafe { libc::killpg(pgid, libc::SIGHUP) };
+            {
+                let reaped = self.reaped_lock.lock().unwrap_or_else(|p| p.into_inner());
+                if *reaped {
+                    return;
+                }
+                // SAFETY: 纯 FFI;持 reaped_lock 且 *reaped == false,子进程尚未被收尸,
+                // pgid 仍属本进程子进程的进程组,不可能被复用。
+                unsafe { libc::killpg(pgid, libc::SIGHUP) };
+            }
             // SIGHUP 免疫进程(nohup/自定义 handler)500ms 后仍未退出 → SIGKILL。
-            // 分离线程执行,不阻塞 Drop 调用方(close_pty IPC 持 registry 锁)。
-            let reaped = self.reaped.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(500));
-                if !reaped.load(Ordering::SeqCst) {
+            // 分离线程执行,不阻塞 Drop 调用方;用 Builder 避免线程创建失败时 panic。
+            let reaped_lock = self.reaped_lock.clone();
+            let spawned = std::thread::Builder::new()
+                .name("pty-kill".to_string())
+                .spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    let reaped = reaped_lock.lock().unwrap_or_else(|p| p.into_inner());
+                    if !*reaped {
+                        // SAFETY: 同上,持 reaped_lock 且尚未收尸。
+                        unsafe { libc::killpg(pgid, libc::SIGKILL) };
+                    }
+                });
+            if let Err(e) = spawned {
+                tracing::warn!(
+                    error = %e,
+                    pgid,
+                    "spawn pty-kill thread failed, falling back to immediate SIGKILL"
+                );
+                let reaped = self.reaped_lock.lock().unwrap_or_else(|p| p.into_inner());
+                if !*reaped {
                     // SAFETY: 同上。
                     unsafe { libc::killpg(pgid, libc::SIGKILL) };
                 }
-            });
+            }
             return;
         }
         // Windows(TerminateProcess)/ unix 无 pid 兜底
+        {
+            let reaped = self.reaped_lock.lock().unwrap_or_else(|p| p.into_inner());
+            if *reaped {
+                return;
+            }
+        }
         if let Ok(mut k) = self.killer.lock() {
             let _ = k.kill();
         }
@@ -559,6 +650,79 @@ mod drop_tests {
             "读线程退出耗时 {elapsed:?}"
         );
     }
+
+    #[test]
+    fn drop_after_child_already_exited_is_clean() {
+        struct FinishNotifySink {
+            done_tx: mpsc::Sender<ExitInfo>,
+        }
+        impl ChunkSink for FinishNotifySink {
+            fn push(&self, _chunk: Vec<u8>) {}
+            fn finish(&self, info: ExitInfo) {
+                let _ = self.done_tx.send(info);
+            }
+        }
+        let (done_tx, done_rx) = mpsc::channel();
+        let t = Terminal::spawn(
+            SpawnOpts {
+                rows: 24,
+                cols: 80,
+                cwd: "/".into(),
+                command: "/bin/sh".into(),
+                args: vec!["-c".into(), "echo DONE; exit 0".into()],
+                env: vec![("TERM".into(), "dumb".into())],
+            },
+            FinishNotifySink { done_tx },
+        )
+        .expect("spawn");
+        let info = done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("子进程 3s 内未触发 finish");
+        assert_eq!(info.exit_code, Some(0));
+        // 已收尸后再 drop:直接命中 *reaped == true 返回,不发信号也不 panic
+        assert!(*t.reaped_lock.lock().unwrap());
+        drop(t);
+    }
+}
+
+#[cfg(test)]
+mod scrollback_tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    #[test]
+    fn trim_scrollback_preserves_utf8_and_line_boundary() {
+        let mut sb = VecDeque::new();
+        // 先写带 ANSI + 中文的行,把长度推过 cap
+        sb.extend(b"\x1B[31m\xE4\xB8\xAD\xE6\x96\x87\x1B[0m first line\n");
+        sb.extend(b"second line \xE4\xBD\xA0\xE5\xA5\xBD\n");
+        sb.extend(b"third line ok\n");
+        let cap = 36;
+        trim_scrollback(&mut sb, cap);
+        assert!(sb.len() <= cap);
+        let bytes: Vec<u8> = sb.into_iter().collect();
+        let s = std::str::from_utf8(&bytes).expect("trimmed scrollback must be valid UTF-8");
+        assert!(
+            s.starts_with("third line ok\n") || s.starts_with("second line"),
+            "should start on a clean line boundary without torn ANSI/UTF-8, got {s:?}"
+        );
+        assert!(!s.contains('\x1B'), "torn ANSI prefix should be dropped");
+    }
+
+    #[test]
+    fn trim_scrollback_without_newline_skips_utf8_continuation_bytes() {
+        let mut sb = VecDeque::new();
+        // 纯中文无换行,每个汉字 3 字节,故意选非 3 倍数的 cap 使 drain 落在字符中间
+        let text = "中文测试字符".repeat(20);
+        sb.extend(text.as_bytes());
+        let cap = 20; // 20 % 3 != 0
+        trim_scrollback(&mut sb, cap);
+        assert!(sb.len() <= cap);
+        let bytes: Vec<u8> = sb.into_iter().collect();
+        let s = std::str::from_utf8(&bytes).expect("must skip leading UTF-8 continuation bytes");
+        assert!(!s.is_empty());
+        assert!(text.ends_with(s));
+    }
 }
 
 // 公开标准 sink 实现:把 chunk 推进 std mpsc channel,供测试 / 简单消费者用。
@@ -594,22 +758,213 @@ pub mod sinks {
         inner: Arc<Mutex<TailInner>>,
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum AnsiState {
+        Ground,
+        Esc,
+        /// ESC 后跟中间字节 0x20..=0x2F(如 `ESC ( B` / `ESC ) 0` / `ESC # 8`)或 SS2/SS3,
+        /// 等待单个终结字节 0x30..=0x7E 结束。
+        EscIntermediate,
+        /// CSI (`ESC [`): 消费参数/中间字节直到终结字节 0x40..=0x7E。
+        Csi,
+        /// 字符串类控制序列(OSC `ESC ]` / DCS `ESC P` / PM `ESC ^` / APC `ESC _`):
+        /// 消费直到 BEL (`\x07`) 或 ST (`ESC \`)。
+        Osc,
+        /// 在 Osc 态读到 ESC,若下一字符是 `\` 则结束回到 Ground。
+        OscEsc,
+    }
+
     struct TailInner {
         current_line: String,
+        current_line_chars: usize,
         last_line: String,
         max_chars: usize,
         /// 最近一次有可见输出的 Unix 毫秒时间戳; 0 表示从未更新.
         /// 分屏场景下 emit_tasks_changed 用这个挑该 task 下"最近活跃"的终端.
         last_update_ms: u64,
+        ansi_state: AnsiState,
+        /// 跨 chunk 截断的不完整 UTF-8 多字节前缀(最多 3 字节)。
+        utf8_tail: [u8; 3],
+        utf8_len: usize,
+    }
+
+    impl TailInner {
+        fn push_char(&mut self, c: char, touched: &mut bool) {
+            match self.ansi_state {
+                AnsiState::Ground => {
+                    if c == '\x1B' {
+                        self.ansi_state = AnsiState::Esc;
+                    } else if c == '\n' || c == '\r' {
+                        let trimmed = self.current_line.trim();
+                        if !trimmed.is_empty() {
+                            self.last_line = truncate_chars(trimmed, self.max_chars);
+                            *touched = true;
+                        }
+                        self.current_line.clear();
+                        self.current_line_chars = 0;
+                    } else if (c as u32) >= 0x20 && c != '\x7F' {
+                        // 排除 DEL(0x7F):它满足 >= 0x20 但不是可见字形
+                        self.current_line.push(c);
+                        self.current_line_chars += 1;
+                        *touched = true;
+                        // 防爆 — current_line 不要无限增长;按增量计数 O(1) 触发,消除 O(N^2)
+                        let cap = self.max_chars.saturating_mul(4);
+                        if cap > 0 && self.current_line_chars > cap {
+                            let keep = self.max_chars.saturating_mul(2);
+                            let skip = self.current_line_chars - keep;
+                            if let Some((byte_idx, _)) = self.current_line.char_indices().nth(skip)
+                            {
+                                self.current_line.drain(..byte_idx);
+                                self.current_line_chars = keep;
+                            }
+                        }
+                    }
+                }
+                AnsiState::Esc => {
+                    self.ansi_state = match c {
+                        '[' => AnsiState::Csi,
+                        ']' | 'P' | '^' | '_' => AnsiState::Osc,
+                        '\x20'..='\x2F' | 'O' | 'N' => AnsiState::EscIntermediate,
+                        '\x1B' => AnsiState::Esc,
+                        _ => AnsiState::Ground,
+                    };
+                }
+                AnsiState::EscIntermediate => {
+                    self.ansi_state = match c {
+                        '\x20'..='\x2F' => AnsiState::EscIntermediate,
+                        '\x1B' => AnsiState::Esc,
+                        _ => AnsiState::Ground,
+                    };
+                }
+                AnsiState::Csi => {
+                    if matches!(c, '\x40'..='\x7E' | '\x07' | '\x18' | '\x1A') {
+                        self.ansi_state = AnsiState::Ground;
+                    } else if c == '\x1B' {
+                        self.ansi_state = AnsiState::Esc;
+                    }
+                }
+                AnsiState::Osc => {
+                    if matches!(c, '\x07' | '\x18' | '\x1A') {
+                        self.ansi_state = AnsiState::Ground;
+                    } else if c == '\x1B' {
+                        self.ansi_state = AnsiState::OscEsc;
+                    }
+                }
+                AnsiState::OscEsc => {
+                    self.ansi_state = match c {
+                        '\\' | '\x07' => AnsiState::Ground,
+                        '\x1B' => AnsiState::OscEsc,
+                        '[' => AnsiState::Csi,
+                        _ => AnsiState::Osc,
+                    };
+                }
+            }
+        }
+    }
+
+    /// 增量 UTF-8 解码:衔接跨 chunk 截断的多字节序列(CJK / Emoji),避免产生 `\u{FFFD}`。
+    fn decode_utf8_stream(
+        tail: &mut [u8; 3],
+        tail_len: &mut usize,
+        chunk: &[u8],
+        mut on_str: impl FnMut(&str),
+    ) {
+        let mut rest = chunk;
+        while *tail_len > 0 && !rest.is_empty() {
+            let mut combined = [0u8; 4];
+            combined[..*tail_len].copy_from_slice(&tail[..*tail_len]);
+            let take = (4 - *tail_len).min(rest.len());
+            combined[*tail_len..*tail_len + take].copy_from_slice(&rest[..take]);
+            let total = *tail_len + take;
+
+            match std::str::from_utf8(&combined[..total]) {
+                Ok(s) => {
+                    on_str(s);
+                    *tail_len = 0;
+                    rest = &rest[take..];
+                }
+                Err(e) => {
+                    let valid_len = e.valid_up_to();
+                    if valid_len > 0 {
+                        if let Ok(s) = std::str::from_utf8(&combined[..valid_len]) {
+                            on_str(s);
+                        }
+                        if valid_len >= *tail_len {
+                            let consumed_from_rest = valid_len - *tail_len;
+                            *tail_len = 0;
+                            rest = &rest[consumed_from_rest..];
+                        } else {
+                            let rem = *tail_len - valid_len;
+                            tail.copy_within(valid_len..*tail_len, 0);
+                            *tail_len = rem;
+                        }
+                    } else {
+                        match e.error_len() {
+                            None => {
+                                tail[..total].copy_from_slice(&combined[..total]);
+                                *tail_len = total;
+                                return;
+                            }
+                            Some(err_len) => {
+                                on_str("\u{FFFD}");
+                                if err_len >= *tail_len {
+                                    let consumed_from_rest = err_len - *tail_len;
+                                    *tail_len = 0;
+                                    rest = &rest[consumed_from_rest..];
+                                } else {
+                                    let rem = *tail_len - err_len;
+                                    tail.copy_within(err_len..*tail_len, 0);
+                                    *tail_len = rem;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        while !rest.is_empty() {
+            match std::str::from_utf8(rest) {
+                Ok(s) => {
+                    on_str(s);
+                    break;
+                }
+                Err(e) => {
+                    let valid_len = e.valid_up_to();
+                    if valid_len > 0 {
+                        if let Ok(s) = std::str::from_utf8(&rest[..valid_len]) {
+                            on_str(s);
+                        }
+                        rest = &rest[valid_len..];
+                    }
+                    match e.error_len() {
+                        None => {
+                            let rem = rest.len().min(3);
+                            tail[..rem].copy_from_slice(&rest[..rem]);
+                            *tail_len = rem;
+                            break;
+                        }
+                        Some(err_len) => {
+                            on_str("\u{FFFD}");
+                            rest = &rest[err_len..];
+                        }
+                    }
+                }
+            }
+        }
     }
 
     impl TailSink {
         pub fn new(max_chars: usize) -> (Self, TailSinkHandle) {
             let inner = Arc::new(Mutex::new(TailInner {
                 current_line: String::new(),
+                current_line_chars: 0,
                 last_line: String::new(),
                 max_chars,
                 last_update_ms: 0,
+                ansi_state: AnsiState::Ground,
+                utf8_tail: [0; 3],
+                utf8_len: 0,
             }));
             (
                 Self {
@@ -663,79 +1018,23 @@ pub mod sinks {
 
     impl ChunkSink for TailSink {
         fn push(&self, chunk: Vec<u8>) {
-            let text = String::from_utf8_lossy(&chunk).into_owned();
-            let stripped = strip_ansi(&text);
             let Ok(mut inner) = self.inner.lock() else {
                 return;
             };
             let mut touched = false;
-            for c in stripped.chars() {
-                if c == '\n' || c == '\r' {
-                    let trimmed = inner.current_line.trim();
-                    if !trimmed.is_empty() {
-                        inner.last_line = truncate_chars(trimmed, inner.max_chars);
-                        touched = true;
-                    }
-                    inner.current_line.clear();
-                } else if (c as u32) >= 0x20 && c != '\x7F' {
-                    // 排除 DEL(0x7F):它满足 >= 0x20 但不是可见字形
-                    inner.current_line.push(c);
-                    touched = true;
-                    // 防爆 — current_line 不要无限增长
-                    if inner.current_line.chars().count() > inner.max_chars * 4 {
-                        let new_start = inner.current_line.chars().count() - inner.max_chars * 2;
-                        inner.current_line = inner.current_line.chars().skip(new_start).collect();
-                    }
+            let mut tail = inner.utf8_tail;
+            let mut tail_len = inner.utf8_len;
+            decode_utf8_stream(&mut tail, &mut tail_len, &chunk, |s| {
+                for c in s.chars() {
+                    inner.push_char(c, &mut touched);
                 }
-            }
+            });
+            inner.utf8_tail = tail;
+            inner.utf8_len = tail_len;
             if touched {
                 inner.last_update_ms = now_ms();
             }
         }
-    }
-
-    /// 去除 ANSI CSI(ESC[)、OSC(ESC])及 DCS/PM/APC(ESC P / ESC ^ / ESC _)、
-    /// SS2/SS3(ESC N / ESC O)等控制序列;保留可见字符 + \n \r。
-    fn strip_ansi(s: &str) -> String {
-        let mut out = String::with_capacity(s.len());
-        let mut chars = s.chars().peekable();
-        // 跳到字符串终止符:BEL(\x07)或 ST(ESC \\)。OSC/DCS/PM/APC 共用。
-        let skip_to_st = |chars: &mut std::iter::Peekable<std::str::Chars>| {
-            while let Some(c2) = chars.next() {
-                if c2 == '\x07' {
-                    break;
-                }
-                if c2 == '\x1B' && chars.peek() == Some(&'\\') {
-                    let _ = chars.next();
-                    break;
-                }
-            }
-        };
-        while let Some(c) = chars.next() {
-            if c == '\x1B' {
-                match chars.next() {
-                    Some('[') => {
-                        // CSI:跳到第一个 ASCII 字母(end byte 0x40-0x7E)
-                        for c2 in chars.by_ref() {
-                            if matches!(c2, '\x40'..='\x7E') {
-                                break;
-                            }
-                        }
-                    }
-                    // OSC / DCS / PM / APC:跳到 BEL 或 ST(ESC \\)
-                    Some(']') | Some('P') | Some('^') | Some('_') => skip_to_st(&mut chars),
-                    // SS3 / SS2:仅影响紧随的一个字符
-                    Some('O') | Some('N') => {
-                        let _ = chars.next();
-                    }
-                    // 其余两字节 Fe 序列(ESC + 单字符)已消耗完毕,无正文
-                    Some(_) | None => {}
-                }
-            } else {
-                out.push(c);
-            }
-        }
-        out
     }
 
     fn truncate_chars(s: &str, max: usize) -> String {
@@ -754,12 +1053,58 @@ pub mod sinks {
 
         #[test]
         fn strips_csi() {
-            assert_eq!(strip_ansi("\x1B[31mhello\x1B[0m world"), "hello world");
+            let (sink, h) = TailSink::new(80);
+            sink.push(b"\x1B[31mhello\x1B[0m world".to_vec());
+            assert_eq!(h.snapshot().as_deref(), Some("hello world"));
         }
 
         #[test]
         fn strips_osc_bel() {
-            assert_eq!(strip_ansi("\x1B]0;title\x07rest"), "rest");
+            let (sink, h) = TailSink::new(80);
+            sink.push(b"\x1B]0;title\x07rest".to_vec());
+            assert_eq!(h.snapshot().as_deref(), Some("rest"));
+        }
+
+        #[test]
+        fn tail_handles_chunk_split_utf8() {
+            let (sink, h) = TailSink::new(80);
+            let msg = "你好世界🚀done";
+            // 逐字节推送,强制拆裂所有 3 字节 CJK 与 4 字节 Emoji
+            for b in msg.as_bytes() {
+                sink.push(vec![*b]);
+            }
+            assert_eq!(h.snapshot().as_deref(), Some(msg));
+        }
+
+        #[test]
+        fn tail_handles_chunk_split_csi_and_osc() {
+            let (sink, h) = TailSink::new(80);
+            sink.push(b"\x1B[38;5;".to_vec());
+            sink.push(b"196mRED ".to_vec());
+            sink.push(b"\x1B]0;win title\x1B".to_vec());
+            sink.push(b"\\OK\x1B[0m".to_vec());
+            assert_eq!(h.snapshot().as_deref(), Some("RED OK"));
+        }
+
+        #[test]
+        fn tail_strips_charset_designation_sequences() {
+            let (sink, h) = TailSink::new(80);
+            // ESC ( B 与 ESC ) 0,包括跨 chunk 拆开
+            sink.push(b"\x1B(Bhello\x1B".to_vec());
+            sink.push(b")0 world\x1B(".to_vec());
+            sink.push(b"B!".to_vec());
+            assert_eq!(h.snapshot().as_deref(), Some("hello world!"));
+        }
+
+        #[test]
+        fn tail_long_line_caps_memory_incrementally() {
+            let (sink, h) = TailSink::new(10);
+            // 推入超过 4 * max_chars 的单行文本(含多字节 CJK)
+            let chunk = "甲乙丙丁戊己庚辛壬癸".repeat(20);
+            sink.push(chunk.into_bytes());
+            let snap = h.snapshot().expect("non-empty");
+            assert_eq!(snap.chars().count(), 11); // 10 chars + '…'
+            assert!(snap.ends_with('…'));
         }
 
         #[test]

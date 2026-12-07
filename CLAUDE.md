@@ -9,14 +9,14 @@
 
 ## 技术栈与架构
 
-**Tauri 2 + Rust(workspace)+ SolidJS + xterm.js(WebglAddon GPU 渲染);pnpm monorepo。** 当前版本 1.1.10,标识 `com.vibeterm.desktop`,macOS 11+。
+**Tauri 2 + Rust(workspace)+ SolidJS + xterm.js 6.1(精确锁定 `6.1.0-beta.340` lockstep 快照,WebglAddon GPU 渲染 + Kitty Keyboard Protocol + Win32 Input Mode);pnpm monorepo。** 当前版本 1.1.10,标识 `com.vibeterm.desktop`,macOS 13+ / Windows。
 
 ### Rust 侧(`src-tauri/`)— 主 app + 8 个业务 crate(单向依赖分层)
 | crate | 职责 |
 |---|---|
 | `vibeterm-core` | 领域核心:`TerminalRegistry` + `TaskRegistry`(纯领域,不依赖 Tauri) |
 | `vibeterm-pty` | PTY 抽象:每 PTY 独立阻塞读线程,`ChunkSink` 多 sink 订阅(浮窗 attach),256KB scrollback ring |
-| `vibeterm-status` | **状态嗅探**:OSC 133/633 解析 + agent stdout 规则(12 个 agent)+ 16KB ring 跨 chunk 正则,5 态判定 |
+| `vibeterm-status` | **状态嗅探**:OSC 7 / 133 / 633 解析 + agent stdout 规则(12 个 agent)+ 16KB ring 跨 chunk 正则,5 态判定 |
 | `vibeterm-agent-watch` | **只读**监听 transcript/rollout → model / ctx / effort / 额度;`AgentProvider` trait 统一 claude/codex |
 | `vibeterm-config` | 配置加载 / 原子写 / 主题 / 热加载(notify 50ms debounce);含 `config_dir()` 安全门(见红线 2) |
 | `vibeterm-tasks` | 任务持久化(`tasks.json` 原子写),分屏树 + git worktree 挂载 |
@@ -42,7 +42,7 @@
 **数据流**:PTY chunk → `StatusDetector::feed()`(`main.rs` 的 `LazyChannelSink::push`,逐 chunk)+ 全局 200ms `tick()` → 状态变更 emit `task_status_changed` / 通知。
 
 **三层嗅探**(`vibeterm-status/src/lib.rs`):
-1. **OSC 133/633**(shell 集成,最可靠):`133;C`→Running、`133;D[;code]`→Idle 并 finalize 真完成、`133;A/B`→prompt ready;`633` 取 VSCode cmdline/cwd。
+1. **OSC 7 / 133 / 633**(shell 集成,最可靠):`133;C`→Running、`133;D[;code]`→Idle 并 finalize 真完成、`133;A/B`→prompt ready;`7` / `633` 取 cwd / cmdline。
 2. **agent stdout 正则**:claude/codex/aider 等 12 个 agent 的授权框文案匹配 → WaitingInput。
 3. **OSC 0/2 标题 braille spinner**(U+2800–28FF 在动 = working)→ Running。
 
@@ -62,7 +62,7 @@
 pnpm dev          # tauri dev(Vite :1420 热重载)
 pnpm build        # tauri build(typecheck + cargo + web bundle + 打包)
 pnpm typecheck    # web 子包递归 tsc
-pnpm lint         # eslint(typescript-eslint + solid recommended;CI lint job 必跑)
+pnpm lint         # eslint --max-warnings 0(typescript-eslint + solid recommended;CI lint job 必跑)
 
 # Rust(在 src-tauri/ 下)
 cargo build --release
@@ -76,7 +76,11 @@ scripts/fix-launchpad.sh         # 装包后修 macOS Launchpad/Spotlight 找不
 scripts/build-sounds.py          # ffmpeg 压缩提示音 → src-tauri/resources/sounds/
 ```
 
-CI(`.github/workflows/ci.yml`):lint + cargo test(全部 8 个子 crate)+ Playwright + app-smoke + build-smoke。发布(`release.yml`):推 `v*` tag 自动签名公证并 publish(也可 `workflow_dispatch` 手动触发),流程见 `/release` skill。
+CI(`.github/workflows/ci.yml`):lint(含 `cargo test --bin vibeterm` 与 `eslint --max-warnings 0`)+ cargo test(全部 8 个子 crate)+ Playwright(17 用例)+ app-smoke + build-smoke。发布(`release.yml`):推 `v*` tag 自动签名公证并 publish(也可 `workflow_dispatch` 手动触发,仅限 `v*` tag),流程见 `/release` skill。
+
+**打包注意(macOS 27)**:`src-tauri/Cargo.toml` 的 `[profile.release]` 必须保持 `strip = false`(release 默认 `debug = false` 无 DWARF)。macOS 27 下 Apple `strip` 在 `strip = true` / `"debuginfo"` 时有 ~50% 概率写出未 8 字节对齐的 `LC_SYMTAB.stroff`,触发 `dyld` 拒载(`mis-aligned LINKEDIT string pool`)。
+
+**权限拆分**:`src-tauri/capabilities/default.json`(主窗 `main`)与 `floating.json`(浮窗 `floating*`)按最小权限拆分;主进程 `entitlements.plist` 已移除 `allow-dyld-environment-variables` 与 `disable-library-validation`。
 
 ---
 

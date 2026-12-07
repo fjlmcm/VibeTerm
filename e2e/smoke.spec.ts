@@ -368,6 +368,56 @@ test.describe("VibeTerm Web Smoke", () => {
     expect(all).toContain("中文,");
   });
 
+  test("Shift+Enter:普通模式发 ESC+CR (\\x1b\\r),Kitty 协议开启后原生发 CSI 13;2u", async ({ page }) => {
+    await installTerminalWithPtyCapture(page);
+    await page.goto("/");
+    await page.locator('[data-terminal-id="1"]').waitFor({ state: "attached", timeout: 10_000 });
+    const pressShiftEnter = () =>
+      page.evaluate(() => {
+        const ta = document.querySelector(".xterm-helper-textarea") as HTMLTextAreaElement;
+        ta.focus();
+        ta.dispatchEvent(
+          new KeyboardEvent("keydown", { key: "Enter", code: "Enter", shiftKey: true, bubbles: true, cancelable: true }),
+        );
+        ta.dispatchEvent(
+          new KeyboardEvent("keyup", { key: "Enter", code: "Enter", shiftKey: true, bubbles: true, cancelable: true }),
+        );
+      });
+    // 1. 普通模式 → \x1b\r
+    await pressShiftEnter();
+    await expect(async () => {
+      expect(await decodedPtyWrites(page)).toBe("\x1b\r");
+    }).toPass({ timeout: 3000 });
+
+    // 2. TUI 开启 Kitty Keyboard Protocol (CSI > 1 u) → xterm 6.1 原生发送 \x1b[13;2u
+    await page.evaluate(async () => {
+      const w = window as Window & { __ptyWrites__?: number[][] };
+      w.__ptyWrites__!.length = 0;
+      const host = document.querySelector('[data-terminal-id="1"]') as HTMLElement & {
+        __vibeterm_term__: { write: (s: string, cb?: () => void) => void };
+      };
+      await new Promise<void>((r) => host.__vibeterm_term__.write("\x1b[>1u", r));
+    });
+    await pressShiftEnter();
+    await expect(async () => {
+      expect(await decodedPtyWrites(page)).toBe("\x1b[13;2u");
+    }).toPass({ timeout: 3000 });
+
+    // 3. TUI 退出 Kitty 协议 (CSI < u) → 恢复发 \x1b\r
+    await page.evaluate(async () => {
+      const w = window as Window & { __ptyWrites__?: number[][] };
+      w.__ptyWrites__!.length = 0;
+      const host = document.querySelector('[data-terminal-id="1"]') as HTMLElement & {
+        __vibeterm_term__: { write: (s: string, cb?: () => void) => void };
+      };
+      await new Promise<void>((r) => host.__vibeterm_term__.write("\x1b[<u", r));
+    });
+    await pressShiftEnter();
+    await expect(async () => {
+      expect(await decodedPtyWrites(page)).toBe("\x1b\r");
+    }).toPass({ timeout: 3000 });
+  });
+
   test("PTY resize:聚焦对账触发尺寸断言,且 in-flight 全程串行", async ({ page }) => {
     // 回归:偶发排版错乱(PTY 与 xterm 列数失同步,过去要开关分屏才恢复)。
     // 两道防线:1) focusin 对账 —— 点进终端即 fit + 断言 PTY 尺寸;
@@ -509,8 +559,34 @@ test.describe("VibeTerm Web Smoke", () => {
     }
   });
 
-  test("WebGL 只挂在可见终端:切换任务时前者释放、后者挂载", async ({ page }) => {
+  test("WebGL 只挂在可见终端:切换任务时前者释放(含 loseContext)、后者挂载", async ({ page }) => {
     await page.addInitScript(() => {
+      // 观测 WEBGL_lose_context.loseContext() 调用次数(防 xterm 6.0 dispose 遗留僵尸 GL context)
+      const w = window as Window & { __webglLoseContextCalls__?: number };
+      w.__webglLoseContextCalls__ = 0;
+      const proto = WebGL2RenderingContext?.prototype;
+      if (proto && typeof proto.getExtension === "function") {
+        const origGetExt = proto.getExtension;
+        proto.getExtension = function (name: string) {
+          const ext = origGetExt.call(this, name);
+          if (name === "WEBGL_lose_context" && ext && typeof ext.loseContext === "function") {
+            const origLose = ext.loseContext.bind(ext);
+            return new Proxy(ext, {
+              get(target, prop, receiver) {
+                if (prop === "loseContext") {
+                  return () => {
+                    w.__webglLoseContextCalls__ = (w.__webglLoseContextCalls__ ?? 0) + 1;
+                    return origLose();
+                  };
+                }
+                const v = Reflect.get(target, prop, receiver);
+                return typeof v === "function" ? v.bind(target) : v;
+              },
+            });
+          }
+          return ext;
+        };
+      }
       let nextTerm = 1;
       const internals = (window as Window & {
         __TAURI_INTERNALS__?: { invoke: (cmd: string) => Promise<unknown> };
@@ -552,7 +628,7 @@ test.describe("VibeTerm Web Smoke", () => {
       { visible: false, canvases: 0 },
     ]);
     expect((await canvasCounts())[0].canvases).toBeGreaterThan(0);
-    // 切到 task-3:task-1 释放,task-3 挂载
+    // 切到 task-3:task-1 释放(并主动 loseContext 归还 GL 上下文),task-3 挂载
     await page.locator(".task-row", { hasText: "task-3" }).click();
     await expect.poll(canvasCounts, { timeout: 15000 }).toEqual([
       { visible: false, canvases: 0 },
@@ -560,5 +636,9 @@ test.describe("VibeTerm Web Smoke", () => {
       { visible: true, canvases: expect.any(Number) },
     ]);
     expect((await canvasCounts())[2].canvases).toBeGreaterThan(0);
+    const loseCalls = await page.evaluate(
+      () => (window as Window & { __webglLoseContextCalls__?: number }).__webglLoseContextCalls__ ?? 0,
+    );
+    expect(loseCalls).toBeGreaterThanOrEqual(1);
   });
 });

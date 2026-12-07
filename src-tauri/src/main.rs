@@ -140,10 +140,10 @@ fn main() {
     init_tracing();
     // CJK 根因兜底:必须最早(建任何线程前 set_var 才安全)。让全进程及所有子进程继承 UTF-8 ctype。
     fix_locale_for_gui_launch();
+    // 必须早于任何后台线程(含音频线程)和 which::which / PTY spawn — 单线程期 set_var("PATH") 才安全。
+    fix_path_for_gui_launch();
     // 常驻音频线程(通知声音用 rodio 进程内播放,替代反复 fork 的 afplay)。早启动,后续直接 send。
     init_audio_thread();
-    // 必须早于任何 which::which / PTY spawn — 否则 GUI 启动的 .app 看不到用户 PATH
-    fix_path_for_gui_launch();
 
     // 创建配置目录(首启动)
     if let Err(e) = vibeterm_config::config_dir() {

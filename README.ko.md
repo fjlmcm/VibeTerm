@@ -83,7 +83,7 @@ _여느 터미널 기능은 그대로, 화면 가득한 AI 에이전트를 위�
 
 ## 한번 써볼까?
 
-macOS 11+와 Windows, 같은 페이지에서.
+macOS 13+와 Windows, 같은 페이지에서.
 
 **[다운로드 →](https://github.com/fjlmcm/VibeTerm/releases)** — macOS `.dmg` · Windows `.exe` / `.msi`.
 

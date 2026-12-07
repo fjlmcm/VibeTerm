@@ -6,7 +6,7 @@
 //   - 状态点(idle / running / waiting_input,呼吸动画)
 //   - 拖拽排序
 
-import { For, Show, createMemo, createSignal, onCleanup, onMount, type Component } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount, type Component } from "solid-js";
 import { Portal } from "solid-js/web";
 import { GitBranch } from "lucide-solid";
 import type { TaskDto, TaskId } from "@vibeterm/ipc-types";
@@ -151,6 +151,7 @@ export const TaskList: Component<TaskListProps> = (props) => {
     return null;
   };
 
+  let disposed = false;
   let unlistenFlash: (() => void) | undefined;
   onMount(() => {
     window.addEventListener("pointermove", onWinPointerMove);
@@ -162,15 +163,35 @@ export const TaskList: Component<TaskListProps> = (props) => {
       setTimeout(() => setFlashingId((cur) => (cur === id ? null : cur)), 800);
     })
       .then((un) => {
-        unlistenFlash = un;
+        if (disposed) {
+          un();
+        } else {
+          unlistenFlash = un;
+        }
       })
       .catch(console.error);
   });
   onCleanup(() => {
+    disposed = true;
     window.removeEventListener("pointermove", onWinPointerMove);
     window.removeEventListener("pointerup", onWinPointerUp);
     window.removeEventListener("pointercancel", onWinPointerUp);
     unlistenFlash?.();
+    unlistenFlash = undefined;
+  });
+
+  // 右键菜单打开时按 Escape 关闭
+  createEffect(() => {
+    if (!ctxMenu()) return;
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setCtxMenu(null);
+      }
+    };
+    window.addEventListener("keydown", onEsc, true);
+    onCleanup(() => window.removeEventListener("keydown", onEsc, true));
   });
 
 
@@ -557,6 +578,19 @@ export const TaskList: Component<TaskListProps> = (props) => {
         {(menu) => (
           // Portal 到 body:逃出侧栏的 stacking context,配合视口夹取保证菜单完整可见。
           <Portal>
+            {/* 全屏透明 backdrop:点击终端或任意外部区域关闭菜单 */}
+            <div
+              onClick={() => setCtxMenu(null)}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                setCtxMenu(null);
+              }}
+              style={{
+                position: "fixed",
+                inset: 0,
+                "z-index": 10000,
+              }}
+            />
             <div
               data-testid="task-ctx-menu"
               data-task-id={menu.task.id}
@@ -578,14 +612,14 @@ export const TaskList: Component<TaskListProps> = (props) => {
               <MenuItem
                 testid="task-ctx-floating"
                 label={menu.task.location.kind === "Floating" ? t("ctx.return_to_main") : t("ctx.open_in_floating")}
-                onClick={async () => {
+                onClick={() => {
                   const tt = menu.task;
-                  if (tt.location.kind === "Floating") {
-                    await closeFloating(tt.location.label).catch(console.error);
-                  } else {
-                    await openFloating(tt.id).catch(console.error);
-                  }
                   setCtxMenu(null);
+                  if (tt.location.kind === "Floating") {
+                    void closeFloating(tt.location.label).catch(console.error);
+                  } else {
+                    void openFloating(tt.id).catch(console.error);
+                  }
                 }}
               />
               <MenuItem
@@ -630,7 +664,7 @@ export const TaskList: Component<TaskListProps> = (props) => {
 const MenuItem: Component<{ label: string; onClick: () => void; testid?: string }> = (props) => (
   <div
     data-testid={props.testid}
-    onClick={props.onClick}
+    onClick={() => props.onClick()}
     style={{
       padding: "6px 12px",
       cursor: "pointer",

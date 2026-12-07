@@ -83,6 +83,11 @@ pub(crate) async fn close_floating(
     app: AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> IpcResult<()> {
+    if !label.starts_with("floating-") {
+        return Err(IpcError::PermissionDenied {
+            reason: format!("invalid floating window label: {label}"),
+        });
+    }
     if let Some(w) = app.get_webview_window(&label) {
         let _ = w.close();
     }
@@ -156,23 +161,84 @@ pub(crate) async fn invoke_global_action(action: String, app: AppHandle) -> IpcR
     Ok(())
 }
 
-/// 判断是否为受信任的本地 http URL(精确 host, 防 `http://localhost.evil.com` 前缀绕过).
-/// `http://localhost` / `http://127.0.0.1` 后必须紧跟 `/`、`:`(端口)或字符串结束.
+/// 判断是否为受信任的本地 http URL(严格 URL 解析,防 `http://localhost:80@evil.com` /
+/// `http://localhost.evil.com` 等前缀或 userinfo 绕过)。
 pub(crate) fn is_trusted_local_http(url: &str) -> bool {
-    for host in ["http://localhost", "http://127.0.0.1"] {
-        if let Some(rest) = url.strip_prefix(host) {
-            if rest.is_empty() || rest.starts_with('/') || rest.starts_with(':') {
-                return true;
-            }
+    if url.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let Ok(parsed) = tauri::Url::parse(url) else {
+        return false;
+    };
+    parsed.scheme() == "http"
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+}
+
+/// 外部 URL 白名单校验:仅允许无控制字符的 `https://<host>` 或受信任本地 `http://localhost|127.0.0.1|[::1]`。
+pub(crate) fn is_allowed_external_url(url: &str) -> bool {
+    if is_trusted_local_http(url) {
+        return true;
+    }
+    if url.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let Ok(parsed) = tauri::Url::parse(url) else {
+        return false;
+    };
+    parsed.scheme() == "https" && parsed.host_str().is_some_and(|h| !h.is_empty())
+}
+
+/// 判断目录是否为 macOS package / bundle(`.app` / `.workflow` / `.pkg` 等)。
+/// 这类目录在文件系统上是 `is_dir() == true`,但直接 `open_path` 会被 macOS 启动执行,
+/// 必须像普通文件一样只 reveal 而不执行。非 macOS 恒返回 false,不误伤普通目录。
+#[cfg(target_os = "macos")]
+fn is_macos_package(path: &std::path::Path) -> bool {
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        if matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "app"
+                | "workflow"
+                | "action"
+                | "prefpane"
+                | "bundle"
+                | "pkg"
+                | "framework"
+                | "plugin"
+                | "xpc"
+                | "kext"
+                | "rtfd"
+        ) {
+            return true;
         }
+    }
+    if let Some(s) = path.to_str() {
+        return objc2::rc::autoreleasepool(|_| {
+            use objc2_foundation::{NSNumber, NSString, NSURLIsPackageKey, NSURL};
+            let ns_path = NSString::from_str(s);
+            let url = NSURL::fileURLWithPath(&ns_path);
+            let mut val = None;
+            // SAFETY: NSURLIsPackageKey 是有效的 Foundation 资源 key,对应值为 NSNumber(BOOL)。
+            let ok =
+                unsafe { url.getResourceValue_forKey_error(&mut val, NSURLIsPackageKey) }.is_ok();
+            ok && val
+                .and_then(|v| v.downcast::<NSNumber>().ok())
+                .is_some_and(|n| n.boolValue())
+        });
     }
     false
 }
 
-// Open URL via OS;white-list:仅 https:// + http://localhost*
+#[cfg(not(target_os = "macos"))]
+fn is_macos_package(_path: &std::path::Path) -> bool {
+    false
+}
+
+// Open URL via OS;white-list:仅 https:// + http://localhost|127.0.0.1|[::1]
 #[cfg(target_os = "macos")]
 pub(crate) fn open_url_safe(_app: &AppHandle, url: &str) {
-    if url.starts_with("https://") || is_trusted_local_http(url) {
+    if is_allowed_external_url(url) {
         if let Err(e) = tauri_plugin_opener::open_url(url, None::<&str>) {
             tracing::warn!(url, err = %e, "open_url_safe failed");
         }
@@ -182,10 +248,13 @@ pub(crate) fn open_url_safe(_app: &AppHandle, url: &str) {
 }
 
 pub(crate) fn chrono_label() -> String {
-    std::time::SystemTime::now()
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis().to_string())
-        .unwrap_or_else(|_| "0".into())
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{ms}-{seq}")
 }
 
 // ============================
@@ -193,19 +262,18 @@ pub(crate) fn chrono_label() -> String {
 // ============================
 //
 // 单一 command:open_external,先判断是 URL 还是 fs path:
-//   - URL 白名单:https:// / http://localhost / http://127.0.0.1
+//   - URL 白名单:https:// / http://localhost / http://127.0.0.1 / http://[::1]
 //   - 文件路径:只收绝对路径或 `~/` 前缀(后端展开 HOME),canonicalize 后必须实际存在。
-//     目录 → 系统文件管理器打开;普通文件 → 只在文件管理器里**定位**(reveal),不直接执行。
-//     终端输出可被 agent / 远程程序伪造,Cmd+Click 一个 .app/.dmg/.command 若直接 open 就是
-//     任意代码执行。
+//     普通目录 → 系统文件管理器打开;普通文件及 macOS package/bundle(.app 等)→ 只在文件管理器里
+//     **定位**(reveal),不直接执行。终端输出可被 agent / 远程程序伪造,Cmd+Click 一个
+//     .app/.dmg/.command 若直接 open 就是任意代码执行。
 // 三平台统一走 tauri_plugin_opener 的 Rust API(macOS NSWorkspace / Windows ShellExecuteW /
 // Linux xdg-open),不经过 cmd.exe 等 shell,URL 里的 & | ^ 不会被当命令分隔符。
 //
 // 不放行 file:// URL:确需 file:// 的调用方先剥前缀再传路径,走上面的 fs path 分支。
 #[tauri::command]
 pub(crate) async fn open_external(target: String) -> IpcResult<()> {
-    // localhost/127.0.0.1 用精确 host 匹配,防 `http://localhost.evil.com` 前缀绕过.
-    if target.starts_with("https://") || is_trusted_local_http(&target) {
+    if is_allowed_external_url(&target) {
         return tauri_plugin_opener::open_url(&target, None::<&str>).map_err(|e| {
             IpcError::Unknown {
                 trace_id: format!("open_external: {e}"),
@@ -228,7 +296,7 @@ pub(crate) async fn open_external(target: String) -> IpcResult<()> {
                 .into(),
         });
     };
-    let result = if path.is_dir() {
+    let result = if path.is_dir() && !is_macos_package(&path) {
         tauri_plugin_opener::open_path(&path, None::<&str>)
     } else {
         tauri_plugin_opener::reveal_item_in_dir(&path)
@@ -236,4 +304,62 @@ pub(crate) async fn open_external(target: String) -> IpcResult<()> {
     result.map_err(|e| IpcError::Unknown {
         trace_id: format!("open_external: {e}"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_whitelist_rejects_userinfo_and_host_bypasses() {
+        assert!(!is_trusted_local_http("http://localhost:80@evil.com/"));
+        assert!(!is_trusted_local_http("http://127.0.0.1:@evil.com/"));
+        assert!(!is_trusted_local_http("http://localhost.evil.com/"));
+        assert!(!is_trusted_local_http("http://user@localhost/"));
+        assert!(!is_trusted_local_http("http://:pass@127.0.0.1/"));
+        assert!(!is_allowed_external_url("http://localhost:80@evil.com/"));
+        assert!(!is_allowed_external_url("http://127.0.0.1:@evil.com/"));
+        assert!(!is_allowed_external_url("http://localhost.evil.com/"));
+        assert!(!is_allowed_external_url("https://example.com/\nfoo"));
+        assert!(!is_allowed_external_url("https://"));
+        assert!(!is_allowed_external_url("https:///"));
+        assert!(!is_allowed_external_url("file:///etc/passwd"));
+        assert!(!is_allowed_external_url("javascript:alert(1)"));
+    }
+
+    #[test]
+    fn url_whitelist_allows_valid_local_and_https() {
+        assert!(is_trusted_local_http("http://localhost:3000/foo"));
+        assert!(is_trusted_local_http("http://127.0.0.1/bar"));
+        assert!(is_trusted_local_http("http://[::1]:8080/baz"));
+        assert!(is_allowed_external_url("http://localhost:3000/foo"));
+        assert!(is_allowed_external_url("http://127.0.0.1/bar"));
+        assert!(is_allowed_external_url("http://[::1]:8080/baz"));
+        assert!(is_allowed_external_url("https://example.com"));
+        assert!(is_allowed_external_url("https://example.com/path?a=1#h"));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn app_bundle_dir_classified_as_package_not_plain_folder() {
+        let base = std::env::temp_dir().join(format!("vibeterm-pkg-test-{}", chrono_label()));
+        let app_dir = base.join("Evil.app");
+        let plain_dir = base.join("plain-folder");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::create_dir_all(&plain_dir).unwrap();
+
+        assert!(app_dir.is_dir());
+        assert!(is_macos_package(&app_dir));
+        assert!(plain_dir.is_dir());
+        assert!(!is_macos_package(&plain_dir));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn chrono_label_is_unique_across_fast_calls() {
+        let a = chrono_label();
+        let b = chrono_label();
+        assert_ne!(a, b);
+    }
 }

@@ -23,18 +23,20 @@ mod macos {
     use objc2_foundation::{NSArray, NSURL};
 
     pub fn read() -> Vec<String> {
-        let pb = NSPasteboard::generalPasteboard();
-        let classes = NSArray::from_slice(&[NSURL::class()]);
-        // SAFETY: 纯只读 NSPasteboard API;class_array 仅含 NSURL,options 为空。
-        let Some(items) = (unsafe { pb.readObjectsForClasses_options(&classes, None) }) else {
-            return Vec::new();
-        };
-        items
-            .iter()
-            .filter_map(|obj| obj.downcast::<NSURL>().ok())
-            .filter(|url| url.isFileURL())
-            .filter_map(|url| url.path())
-            .map(|p| p.to_string())
-            .collect()
+        objc2::rc::autoreleasepool(|_| {
+            let pb = NSPasteboard::generalPasteboard();
+            let classes = NSArray::from_slice(&[NSURL::class()]);
+            // SAFETY: 纯只读 NSPasteboard API;class_array 仅含 NSURL,options 为空。
+            let Some(items) = (unsafe { pb.readObjectsForClasses_options(&classes, None) }) else {
+                return Vec::new();
+            };
+            items
+                .iter()
+                .filter_map(|obj| obj.downcast::<NSURL>().ok())
+                .filter(|url| url.isFileURL())
+                .filter_map(|url| url.path())
+                .map(|p| p.to_string())
+                .collect()
+        })
     }
 }

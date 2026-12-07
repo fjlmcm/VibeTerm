@@ -11,6 +11,7 @@
 import { previewNotifySound } from "./ipc";
 
 let currentAudio: HTMLAudioElement | null = null;
+let playGen = 0;
 
 // LRU-ish 缓存: 最多 4 个最近用过的 sound, 命中直接复用 Blob URL.
 // audio 文件 < 1MB, 4 个占内存 < 4MB, 可忽略.
@@ -85,9 +86,11 @@ async function urlFor(sound: string): Promise<string | null> {
  * 失败时调用方应静默(后端已有自己的 fallback).
  */
 export async function playNotifySound(sound: string): Promise<boolean> {
+  const gen = ++playGen;
   stopCurrent();
   const url = await urlFor(sound);
-  if (!url) return false;
+  if (!url || gen !== playGen) return false;
+  stopCurrent();
   const audio = new Audio(url);
   currentAudio = audio;
   audio.addEventListener("ended", () => {
@@ -97,21 +100,23 @@ export async function playNotifySound(sound: string): Promise<boolean> {
   });
   try {
     await audio.play();
-    return true;
+    return gen === playGen;
   } catch (e) {
     console.warn("[notify-audio] play failed", e);
-    stopCurrent();
+    if (currentAudio === audio) stopCurrent();
     return false;
   }
 }
 
 /** 停止当前预览 (设置面板"停止"按钮) */
 export function stopNotifySound() {
+  playGen++;
   stopCurrent();
 }
 
 /** App unmount 时清理所有 Blob URL */
 export function disposeNotifyAudio() {
+  playGen++;
   stopCurrent();
   for (const { url } of cache.values()) URL.revokeObjectURL(url);
   cache.clear();

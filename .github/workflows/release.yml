@@ -57,6 +57,15 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
+      - name: Verify release ref is a v* tag
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF_NAME}" != v* ]]; then
+            echo "ERROR: workflow_dispatch must be run against a v* tag, got '${GITHUB_REF_NAME}'" >&2
+            exit 1
+          fi
+
       - name: Tauri build
         uses: tauri-apps/tauri-action@v0
         env:

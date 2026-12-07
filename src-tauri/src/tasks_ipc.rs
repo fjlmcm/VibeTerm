@@ -1,6 +1,6 @@
 //! Tasks IPC:任务 CRUD / 通知偏好 / 排序与分屏树写回。从 main.rs 拆出(行为不变)。
 
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use vibeterm_config::NotifyFile;
 use vibeterm_ipc::{CreateTaskOpts, IpcError, IpcResult, TaskDto};
 
@@ -42,7 +42,27 @@ pub(crate) async fn close_task(
     state: tauri::State<'_, AppState>,
     app: AppHandle,
 ) -> IpcResult<()> {
+    let floating_label =
+        state
+            .tasks
+            .task_dto(id)
+            .ok()
+            .flatten()
+            .and_then(|dto| match dto.location {
+                vibeterm_ipc::TaskLocation::Floating(label) => Some(label),
+                _ => None,
+            });
     let term_ids = state.tasks.close(id).map_err(map_task_err)?;
+    if let Some(label) = floating_label {
+        if let Some(w) = app.get_webview_window(&label) {
+            let _ = w.close();
+        }
+        let _ = app.emit("floating_closed", &label);
+        #[cfg(target_os = "macos")]
+        if let Ok(menu) = crate::menu::build_menu(&app, crate::menu::current_menu_lang(&state)) {
+            let _ = app.set_menu(menu);
+        }
+    }
     for tid in &term_ids {
         if let Err(e) = state.terminals.close(*tid) {
             tracing::warn!(err = %e, terminal_id = %tid, "close_task: terminal close failed");

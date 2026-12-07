@@ -46,7 +46,7 @@
       "resources/sounds/sounds.json"
     ],
     "macOS": {
-      "minimumSystemVersion": "11.0",
+      "minimumSystemVersion": "13.0",
       "entitlements": "entitlements.plist"
     },
     "windows": {

@@ -10,7 +10,7 @@
 // 借鉴 tabby `splitTab.component.ts` 的 n-ary 递归;normalize / removeLeaf /
 // splitLeaf 树操作与之前版本兼容,API 不变。
 
-import { For, Show, createSignal, type Component, type JSX } from "solid-js";
+import { For, Show, createMemo, createSignal, onCleanup, type Component, type JSX } from "solid-js";
 
 // SplitNode/Orientation 直接复用 ipc-types(Rust 生成的单一来源)——
 // 此前前端平行定义一份,与后端 schema 漂移无人发现(specta 接入后统一)。
@@ -164,6 +164,8 @@ type Rect = { x: number; y: number; w: number; h: number };
 type SplitterInfo = {
   /** splitter 中心位置 + 跨越的另一轴范围(% 0..100) */
   rect: Rect;
+  /** 父 split 节点在拖动轴上占根容器的百分比(0..100),嵌套分屏 1:1 跟随指针用 */
+  parentSpanPct: number;
   /** 父 split 节点的方向(决定 splitter 是垂直线 h 还是水平线 v) */
   orientation: Orientation;
   /** 从根到父 split 节点的 child-index 路径 */
@@ -205,6 +207,7 @@ function layoutTree(
         : { x: childRect.x, y: childRect.y + childRect.h, w: childRect.w, h: 0 };
       splitters.push({
         rect: splitterRect,
+        parentSpanPct: isH ? rect.w : rect.h,
         orientation: node.orientation,
         nodePath: path,
         childIdx: i,
@@ -242,18 +245,26 @@ export const SplitView: Component<SplitViewProps> = (props) => {
     path: number[];
     ratios: number[];
   } | null>(null);
-  const effectiveNode = () => {
+  const effectiveNode = createMemo(() => {
     const d = dragOverride();
     return d ? setRatiosAt(props.node, d.path, d.ratios) : props.node;
-  };
-  const layout = () => layoutTree(effectiveNode());
-  const slotIds = () => collectSlots(props.node);
+  });
+  const layout = createMemo(() => layoutTree(effectiveNode()));
+  const slotIds = createMemo(() => collectSlots(props.node));
+
+  let cleanupDrag: (() => void) | null = null;
+  onCleanup(() => {
+    cleanupDrag?.();
+    cleanupDrag = null;
+  });
 
   const startDrag = (s: SplitterInfo, e: MouseEvent) => {
     e.preventDefault();
+    cleanupDrag?.();
     const containerRect = containerEl.getBoundingClientRect();
     const totalPx = s.orientation === "h" ? containerRect.width : containerRect.height;
-    if (totalPx <= 0) return;
+    const parentPx = (s.parentSpanPct / 100) * totalPx;
+    if (parentPx <= 0) return;
     const startPos = s.orientation === "h" ? e.clientX : e.clientY;
 
     const parent = getSplitNodeAt(props.node, s.nodePath);
@@ -271,7 +282,7 @@ export const SplitView: Component<SplitViewProps> = (props) => {
     let lastRatios: number[] | null = null;
     const onMove = (mv: MouseEvent) => {
       const cur = s.orientation === "h" ? mv.clientX : mv.clientY;
-      const deltaFrac = (cur - startPos) / totalPx;
+      const deltaFrac = (cur - startPos) / parentPx;
       const newLeft = normalized[i] + deltaFrac;
       const newRight = sumLR - newLeft;
       const minFrac = 0.05;
@@ -282,13 +293,18 @@ export const SplitView: Component<SplitViewProps> = (props) => {
       lastRatios = updated;
       setDragOverride({ path: s.nodePath, ratios: updated });
     };
-    const onUp = () => {
+    const detach = () => {
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
+      if (cleanupDrag === detach) cleanupDrag = null;
+    };
+    const onUp = () => {
+      detach();
       // 仅 mouseup 落盘一次;清掉本地覆盖,改由父组件写回的树驱动布局
       if (lastRatios) props.onRatiosChange?.(s.nodePath, lastRatios);
       setDragOverride(null);
     };
+    cleanupDrag = detach;
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
   };

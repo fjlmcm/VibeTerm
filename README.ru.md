@@ -83,7 +83,7 @@ _Все обычные функции терминала, плюс понима�
 
 ## Хотите попробовать?
 
-macOS 11+ и Windows — с одной и той же страницы загрузки.
+macOS 13+ и Windows — с одной и той же страницы загрузки.
 
 **[Скачать →](https://github.com/fjlmcm/VibeTerm/releases)** — macOS `.dmg` · Windows `.exe` / `.msi`.
 

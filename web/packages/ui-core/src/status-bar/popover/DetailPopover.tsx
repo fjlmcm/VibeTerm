@@ -19,15 +19,25 @@ export interface DetailPopoverProps {
 }
 
 export const DetailPopover: Component<DetailPopoverProps> = (props) => {
-  const [pos, setPos] = createSignal(computeAnchor(props.anchor?.getBoundingClientRect()));
+  const [pos, setPos] = createSignal(computeAnchor(undefined));
   onMount(() => {
     const recompute = () => setPos(computeAnchor(props.anchor?.getBoundingClientRect()));
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        props.onClose();
+      }
+    };
     recompute();
     window.addEventListener("resize", recompute);
-    onCleanup(() => window.removeEventListener("resize", recompute));
+    window.addEventListener("keydown", onKeyDown);
+    onCleanup(() => {
+      window.removeEventListener("resize", recompute);
+      window.removeEventListener("keydown", onKeyDown);
+    });
   });
 
-  const kind = props.ctx.agentKind;
+  const kind = () => props.ctx.agentKind();
 
   return (
     <div
@@ -68,7 +78,7 @@ export const DetailPopover: Component<DetailPopoverProps> = (props) => {
       >
         <span>{kind() ?? t("statusbar.popover.tab.terminal")}</span>
         <button
-          onClick={props.onClose}
+          onClick={() => props.onClose()}
           title={t("statusbar.popover.toggle_close")}
           style={{
             background: "transparent",

@@ -17,7 +17,7 @@ cask "vibeterm" do
 
   # 应用内自更新由 tauri-plugin-updater 处理;Homebrew 不再重复管理 livecheck。
   auto_updates true
-  depends_on macos: ">= :big_sur"
+  depends_on macos: ">= :ventura"
 
   app "VibeTerm.app"
 

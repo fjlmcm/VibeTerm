@@ -19,6 +19,85 @@ use serde::{Deserialize, Serialize};
 pub mod claude;
 pub mod codex;
 
+/// 单行字节硬上限 (4MB): 跳过超长畸形行(防 OOM), 但继续扫后续行不中断。
+pub(crate) const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+/// 从 `BufRead` 读取单行原始字节存入 `buf`(复用缓冲区, 避免每行堆分配)。
+///
+/// 返回:
+/// - `Ok(None)` = EOF
+/// - `Ok(Some(false))` = 正常完整行(长度 ≤ `max_bytes`), 内容在 `buf` 中
+/// - `Ok(Some(true))` = 单行超过 `max_bytes`, 已丢弃至下一个 `\n` 或 EOF(`buf` 已清空)
+///
+/// 与 `BufRead::lines()` 不同: 永不因单行含非法 UTF-8 字节而中止后续行迭代,
+/// 也永不为超长畸形行分配超过 `max_bytes` 的内存。
+pub(crate) fn read_bounded_line<R: std::io::BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<Option<bool>> {
+    buf.clear();
+    let mut oversized = false;
+    let mut read_any = false;
+    loop {
+        let chunk = match reader.fill_buf() {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if chunk.is_empty() {
+            return Ok(if read_any { Some(oversized) } else { None });
+        }
+        read_any = true;
+        if let Some(nl) = chunk.iter().position(|&b| b == b'\n') {
+            let take = nl + 1;
+            if !oversized && buf.len() + take <= max_bytes {
+                buf.extend_from_slice(&chunk[..take]);
+            } else {
+                oversized = true;
+                buf.clear();
+            }
+            reader.consume(take);
+            return Ok(Some(oversized));
+        }
+        let len = chunk.len();
+        if !oversized && buf.len() + len <= max_bytes {
+            buf.extend_from_slice(chunk);
+        } else {
+            oversized = true;
+            buf.clear();
+        }
+        reader.consume(len);
+    }
+}
+
+/// 等待目标监听目录出现(每 5s 轮询一次, 以 500ms 切片检查发送端是否关闭以快速响应退出)。
+/// 返回 `true` 表示目录已存在, `false` 表示发送端已关闭应退出线程。
+pub(crate) fn wait_for_dir<T>(
+    dir: &std::path::Path,
+    tx: &tokio::sync::mpsc::UnboundedSender<T>,
+) -> bool {
+    if dir.is_dir() {
+        return true;
+    }
+    tracing::info!(
+        "agent-watch: {} doesn't exist yet, polling until created",
+        dir.display()
+    );
+    while !dir.is_dir() {
+        if tx.is_closed() {
+            return false;
+        }
+        for _ in 0..10 {
+            if tx.is_closed() {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    }
+    true
+}
+
 // ---- Claude ----
 
 /// `~/.claude/usage_cache.json` 完整反序列化结构
@@ -125,4 +204,53 @@ pub struct RateLimit {
     /// unix seconds — 上游可能为 null → Option
     #[serde(default)]
     pub resets_at: Option<i64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn read_bounded_line_skips_oversized_and_preserves_subsequent_lines() {
+        let mut data = Vec::new();
+        data.extend_from_slice(b"first\n");
+        data.extend_from_slice(&[b'x'; 128]);
+        data.push(b'\n');
+        data.extend_from_slice(b"bad\xFF\xFEutf8\n");
+        data.extend_from_slice(b"last");
+
+        let mut reader = Cursor::new(data);
+        let mut buf = Vec::new();
+
+        assert_eq!(
+            read_bounded_line(&mut reader, &mut buf, 32).unwrap(),
+            Some(false)
+        );
+        assert_eq!(buf, b"first\n");
+
+        // 129-byte line > 32-byte cap → skipped, buf empty
+        assert_eq!(
+            read_bounded_line(&mut reader, &mut buf, 32).unwrap(),
+            Some(true)
+        );
+        assert!(buf.is_empty());
+
+        // Invalid UTF-8 line still returned cleanly without aborting iteration
+        assert_eq!(
+            read_bounded_line(&mut reader, &mut buf, 32).unwrap(),
+            Some(false)
+        );
+        assert_eq!(buf, b"bad\xFF\xFEutf8\n");
+
+        // Final line without trailing newline
+        assert_eq!(
+            read_bounded_line(&mut reader, &mut buf, 32).unwrap(),
+            Some(false)
+        );
+        assert_eq!(buf, b"last");
+
+        // EOF
+        assert_eq!(read_bounded_line(&mut reader, &mut buf, 32).unwrap(), None);
+    }
 }

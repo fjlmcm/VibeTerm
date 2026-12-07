@@ -12,7 +12,7 @@
 //!   - 当前 active = 最后一条 entry 在 5h 内
 //!   - burn rate 取最近 N=10 条 entry 的 tokens/min
 
-use std::io::{BufRead, BufReader};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
 use crate::claude::blocks::{chrono_parse_iso, ActiveBlock};
@@ -56,26 +56,26 @@ fn recent_rollouts() -> Vec<PathBuf> {
     let mut day_dirs: Vec<(PathBuf, i64)> = Vec::new();
     if let Ok(ys) = std::fs::read_dir(&root) {
         for y in ys.flatten() {
-            let yp = y.path();
-            if !yp.is_dir() {
+            if !y.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                 continue;
             }
+            let yp = y.path();
             let Ok(ms) = std::fs::read_dir(&yp) else {
                 continue;
             };
             for m in ms.flatten() {
-                let mp = m.path();
-                if !mp.is_dir() {
+                if !m.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                     continue;
                 }
+                let mp = m.path();
                 let Ok(ds) = std::fs::read_dir(&mp) else {
                     continue;
                 };
                 for d in ds.flatten() {
-                    let dp = d.path();
-                    if !dp.is_dir() {
+                    if !d.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                         continue;
                     }
+                    let dp = d.path();
                     let mtime = d
                         .metadata()
                         .ok()
@@ -97,6 +97,9 @@ fn recent_rollouts() -> Vec<PathBuf> {
             continue;
         };
         for f in entries.flatten() {
+            if !f.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                continue;
+            }
             let fp = f.path();
             if fp.extension().and_then(|e| e.to_str()) != Some("jsonl") {
                 continue;
@@ -115,11 +118,14 @@ fn recent_rollouts() -> Vec<PathBuf> {
     files.into_iter().map(|(p, _)| p).collect()
 }
 
-/// 从单个 rollout 流式提取 token_count entries. 文件过大跳过.
+/// 从单个常规 rollout 流式提取 token_count entries. symlink 或文件过大跳过.
 fn extract_entries_from(path: &Path, out: &mut Vec<Entry>) {
-    let Ok(meta) = std::fs::metadata(path) else {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
         return;
     };
+    if !meta.file_type().is_file() {
+        return;
+    }
     if meta.len() > ROLLOUT_MAX_BYTES {
         tracing::debug!(
             "codex blocks: skip oversized {} ({} bytes)",
@@ -131,8 +137,15 @@ fn extract_entries_from(path: &Path, out: &mut Vec<Entry>) {
     let Ok(file) = std::fs::File::open(path) else {
         return;
     };
-    let reader = BufReader::new(file);
-    for line in reader.lines().map_while(Result::ok) {
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::with_capacity(8192);
+    while let Ok(Some(oversized)) =
+        crate::read_bounded_line(&mut reader, &mut buf, crate::MAX_LINE_BYTES)
+    {
+        if oversized {
+            continue;
+        }
+        let line = String::from_utf8_lossy(&buf);
         let trimmed = line.trim();
         if trimmed.is_empty() || !trimmed.starts_with('{') {
             continue;
@@ -205,18 +218,21 @@ pub fn active_block_for_cwd(_cwd: &str) -> Option<ActiveBlock> {
     for f in files {
         extract_entries_from(&f, &mut entries);
     }
+    compute_active_block(&mut entries, now_ms())
+}
+
+fn compute_active_block(entries: &mut [Entry], now: i64) -> Option<ActiveBlock> {
     if entries.is_empty() {
         return None;
     }
     entries.sort_by_key(|e| e.ts_ms);
 
-    let now = now_ms();
     let mut current_start: Option<i64> = None;
     let mut current_last: i64 = 0;
     let mut current_tokens: u64 = 0;
     let mut current_entries: Vec<(i64, u64)> = Vec::new();
 
-    for e in &entries {
+    for e in entries.iter() {
         match current_start {
             Some(start) => {
                 let since_start = e.ts_ms - start;
@@ -238,6 +254,9 @@ pub fn active_block_for_cwd(_cwd: &str) -> Option<ActiveBlock> {
 
     let start = current_start?;
     let end = start + FIVE_HOURS_MS;
+    if now >= end || now - current_last >= FIVE_HOURS_MS {
+        return None;
+    }
     let elapsed = (now - start).max(0);
     let remaining = (end - now).max(0);
     let elapsed_min = (elapsed as f64) / 60_000.0;
@@ -294,14 +313,12 @@ mod tests {
 
     #[test]
     fn extract_token_count_entries() {
-        let tmp = std::env::temp_dir().join("vt-codex-blocks-test");
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let body = r#"{"timestamp":"2026-05-27T20:00:00.000Z","type":"session_meta","payload":{"id":"x","cwd":"/x"}}
 {"timestamp":"2026-05-27T20:05:00.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"output_tokens":10,"total_tokens":110},"last_token_usage":{"input_tokens":100,"cached_input_tokens":50,"output_tokens":10,"reasoning_output_tokens":5,"total_tokens":165},"model_context_window":200000}}}
 {"timestamp":"2026-05-27T20:10:00.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":200,"output_tokens":20,"total_tokens":220},"last_token_usage":{"input_tokens":200,"cached_input_tokens":100,"output_tokens":20,"reasoning_output_tokens":10,"total_tokens":330},"model_context_window":200000}}}
 "#;
-        let p = write_rollout(&tmp, "rollout-test.jsonl", body);
+        let p = write_rollout(dir.path(), "rollout-test.jsonl", body);
         let mut entries = Vec::new();
         extract_entries_from(&p, &mut entries);
         assert_eq!(entries.len(), 2);
@@ -309,5 +326,16 @@ mod tests {
         assert_eq!(entries[0].total_tokens, 165);
         // 第二条: 200 + 100 + 20 + 10 = 330
         assert_eq!(entries[1].total_tokens, 330);
+
+        // 活跃窗口内返回 Some, 过期 (now >= end = 2026-05-28T01:00:00Z) 返回 None
+        let active_now = chrono_parse_iso("2026-05-27T21:00:00.000Z").unwrap();
+        let blk = compute_active_block(&mut entries, active_now).expect("block should be active");
+        assert_eq!(blk.tokens_used, 495);
+
+        let expired_now = chrono_parse_iso("2026-05-28T01:00:00.000Z").unwrap();
+        assert!(
+            compute_active_block(&mut entries, expired_now).is_none(),
+            "expired codex 5h block must return None"
+        );
     }
 }

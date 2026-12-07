@@ -159,3 +159,31 @@ export const TERMINAL_PREF_DEFAULTS = {
   paddingX: DEFAULT_PAD_X,
   paddingY: DEFAULT_PAD_Y,
 } as const;
+
+// 跨窗口同步:主窗 Settings 修改 localStorage 后,浮窗通过 storage 事件即时跟进
+if (typeof window !== "undefined") {
+  window.addEventListener("storage", (e) => {
+    const k = e.key;
+    if (k === null || k === K_FONT_FAMILY) {
+      setFontFamilySig(readStr(K_FONT_FAMILY, DEFAULT_FONT_FAMILY));
+    }
+    if (k === null || k === K_LINE_HEIGHT) {
+      setLineHeightSig(readNum(K_LINE_HEIGHT, DEFAULT_LINE_HEIGHT, LINE_HEIGHT_MIN, LINE_HEIGHT_MAX));
+    }
+    if (k === null || k === K_CURSOR_STYLE) {
+      setCursorStyleSig(readCursorStyle());
+    }
+    if (k === null || k === K_CURSOR_BLINK) {
+      setCursorBlinkSig(readBool(K_CURSOR_BLINK, DEFAULT_CURSOR_BLINK));
+    }
+    if (k === null || k === K_PAD_X) {
+      setPaddingXSig(readNum(K_PAD_X, DEFAULT_PAD_X, 0, PAD_MAX));
+    }
+    if (k === null || k === K_PAD_Y) {
+      setPaddingYSig(readNum(K_PAD_Y, DEFAULT_PAD_Y, 0, PAD_MAX));
+    }
+    if (k === null || k === K_CONFIRM_CLOSE) {
+      setConfirmCloseTaskSig(readBool(K_CONFIRM_CLOSE, DEFAULT_CONFIRM_CLOSE));
+    }
+  });
+}

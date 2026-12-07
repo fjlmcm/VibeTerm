@@ -8,7 +8,7 @@
 // agent 独有的字段用 Show 隐藏行, agent 缺失数据的 quota 槽位由 collect 函数填 pct=null
 // (QuotaRow 显示 "—"). 视觉上 Claude / Codex panel 永远对齐.
 
-import { For, Show, type Component } from "solid-js";
+import { For, Show, createMemo, type Component } from "solid-js";
 import { t } from "../../i18n";
 import type { RenderContext } from "../widgets";
 import { formatTokens } from "../widgets";
@@ -21,7 +21,7 @@ import {
 } from "./collect";
 
 const AgentPanel: Component<{ data: AgentPanelData }> = (props) => {
-  const d = () => props.data;
+  const d = createMemo(() => props.data);
   const hasQuota = () => d().quotas.length > 0 || d().extraCredits != null;
   const hasUsage = () =>
     d().tokensUsed != null ||
@@ -49,7 +49,7 @@ const AgentPanel: Component<{ data: AgentPanelData }> = (props) => {
         <Show when={d().sessionId}>
           <Row label={t("statusbar.popover.session")} value={d().sessionId!} mono />
         </Show>
-        <Show when={d().contextTokens != null && d().contextWindow != null}>
+        <Show when={d().contextTokens != null && d().contextWindow != null && d().contextWindow! > 0}>
           <Row
             label={t("statusbar.popover.context_full")}
             value={`${formatTokens(d().contextTokens!)} / ${formatTokens(d().contextWindow!)} (${Math.round(

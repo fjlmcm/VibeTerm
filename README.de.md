@@ -83,7 +83,7 @@ Fast jedes große KI-Terminal-Repo hat offene CJK-Bugs, vergraben unter den drin
 
 ## Lust, es auszuprobieren?
 
-macOS 11+ und Windows, von derselben Download-Seite.
+macOS 13+ und Windows, von derselben Download-Seite.
 
 **[Download →](https://github.com/fjlmcm/VibeTerm/releases)** — macOS `.dmg` · Windows `.exe` / `.msi`.
 

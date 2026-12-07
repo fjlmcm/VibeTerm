@@ -123,7 +123,7 @@
   "section.download.subtitle": "무료, 오픈소스, 전부 로컬. 받아서 바로 실행, 가입 불필요.",
   "download.macos": "다운로드",
   "download.github": "GitHub 저장소",
-  "download.note": "macOS 11+와 Windows, 같은 페이지에서.",
+  "download.note": "macOS 13+와 Windows, 같은 페이지에서.",
   "download.build": "또는 소스에서 빌드",
   "footer.tagline": "곳곳에 불꽃, 한눈에 또렷이.",
   "footer.license": "MIT License",

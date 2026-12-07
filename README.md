@@ -83,7 +83,7 @@ Almost every major AI-terminal repo has CJK bugs sitting open, buried under Engl
 
 ## Give it a go?
 
-macOS 11+ and Windows — same download page.
+macOS 13+ and Windows — same download page.
 
 **[Download →](https://github.com/fjlmcm/VibeTerm/releases)** — macOS `.dmg` · Windows `.exe` / `.msi`.
 

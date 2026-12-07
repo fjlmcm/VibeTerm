@@ -86,7 +86,8 @@ function detectInitialLang(): Lang {
   return DICTS[DEFAULT_LANG] ? DEFAULT_LANG : LANGS[0] ?? DEFAULT_LANG;
 }
 
-const [lang, setLangSignal] = createSignal<Lang>(detectInitialLang());
+const initialLang = detectInitialLang();
+const [lang, setLangSignal] = createSignal<Lang>(initialLang);
 
 export const currentLang = lang;
 
@@ -97,7 +98,17 @@ function syncMenuLang(l: Lang) {
 }
 
 // 启动时同步一次 — 让后端 menu_lang 跟前端初始语言一致
-syncMenuLang(lang());
+syncMenuLang(initialLang);
+
+// 跨窗口同步:主窗切换语言写 localStorage 后,浮窗通过 storage 事件即时切换
+if (typeof window !== "undefined") {
+  window.addEventListener("storage", (e) => {
+    if (e.key === STORAGE_KEY || e.key === null) {
+      const next = e.newValue && DICTS[e.newValue] ? e.newValue : detectInitialLang();
+      setLangSignal(next);
+    }
+  });
+}
 
 export function setLang(l: Lang) {
   setLangSignal(l);

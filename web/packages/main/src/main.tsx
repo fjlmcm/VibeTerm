@@ -6,7 +6,7 @@
 import { For, Show, createEffect, createMemo, createSignal, onMount, onCleanup } from "solid-js";
 import { render } from "solid-js/web";
 
-import { Terminal, TaskList, Titlebar, theme as themeMod, ipc, t, SplitView, singleLeaf, splitLeaf, removeLeaf, newSlotId, bumpSlotIdAtLeast, collectSlots, setRatiosAt, initKeybindings, createKeybindingDispatcher, focusTerminal, rightmostBottomSlot, StatusBar, playNotifySound, shouldConfirmCloseTask, loadSavedScrollback, startScrollbackAutosave, modKeyLabel, isWindowsPlatform, type SplitNode } from "@vibeterm/ui-core";
+import { Terminal, TaskList, Titlebar, theme as themeMod, ipc, t, SplitView, singleLeaf, splitLeaf, removeLeaf, newSlotId, bumpSlotIdAtLeast, collectSlots, setRatiosAt, initKeybindings, createKeybindingDispatcher, focusTerminal, rightmostBottomSlot, StatusBar, playNotifySound, shouldConfirmCloseTask, loadSavedScrollback, startScrollbackAutosave, modKeyLabel, isMacPlatform, isWindowsPlatform, type SplitNode } from "@vibeterm/ui-core";
 import { Plus, X, Settings as SettingsIcon, SplitSquareHorizontal, SplitSquareVertical } from "lucide-solid";
 import { check as checkUpdate } from "@tauri-apps/plugin-updater";
 import type { TaskDto, Theme, LayoutTemplate } from "@vibeterm/ipc-types";
@@ -59,9 +59,13 @@ function App() {
   const SIDEBAR_MIN = 140;
   const SIDEBAR_MAX = 480;
   const readStoredWidth = (): number => {
-    const raw = localStorage.getItem(SIDEBAR_KEY);
-    const n = raw ? parseInt(raw, 10) : NaN;
-    return Number.isFinite(n) && n >= SIDEBAR_MIN && n <= SIDEBAR_MAX ? n : 220;
+    try {
+      const raw = localStorage.getItem(SIDEBAR_KEY);
+      const n = raw ? parseInt(raw, 10) : NaN;
+      return Number.isFinite(n) && n >= SIDEBAR_MIN && n <= SIDEBAR_MAX ? n : 220;
+    } catch {
+      return 220;
+    }
   };
   const [sidebarWidth, setSidebarWidth] = createSignal<number>(readStoredWidth());
   const persistSidebarWidth = (w: number) => {
@@ -74,9 +78,9 @@ function App() {
   const startSidebarDrag = (e: MouseEvent) => {
     e.preventDefault();
     const startX = e.clientX;
-    const startW = sidebarWidth();
+    const initialWidth = sidebarWidth();
     const onMove = (mv: MouseEvent) => {
-      const next = Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, startW + (mv.clientX - startX)));
+      const next = Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, initialWidth + (mv.clientX - startX)));
       setSidebarWidth(next);
     };
     const onUp = () => {
@@ -185,15 +189,245 @@ function App() {
     });
   });
 
+  // Custom Actions(A4)— shortcut 表,响应 keydown 即时触发
+  const [actionsList, setActionsList] = createSignal<import("@vibeterm/ipc-types").ActionEntry[]>([]);
+  const reloadActions = async () => {
+    try {
+      const f = await ipc.getActions();
+      setActionsList(f.actions);
+    } catch (e) {
+      console.error("[main] getActions failed", e);
+    }
+  };
+
   // onMount 内 await 之后注册的 onCleanup 会被 Solid 丢弃(owner 已失效),
   // 故在同步上下文注册,监听句柄在 await 后逐个推入。
+  let disposed = false;
   const unlisteners: (() => void)[] = [];
+  const registerUnlisten = (off: () => void) => {
+    if (disposed) off();
+    else unlisteners.push(off);
+  };
   onCleanup(() => {
+    disposed = true;
     for (const off of unlisteners.splice(0)) off();
   });
 
-  // 启动:加载主题 + 任务 + 监听变化
+  const cycleTask = (delta: number) => {
+    const order = tasks();
+    const idx = order.findIndex((t) => t.id === activeTaskId());
+    if (idx < 0) return;
+    const next = idx + delta;
+    if (next >= 0 && next < order.length) setActiveTaskId(order[next].id);
+  };
+
+  // 全局快捷键 — 从 keybindings.toml 路由 (用户改 toml / 设置 UI 立刻生效).
+  const globalDispatcher = createKeybindingDispatcher({
+    command_palette: () => setPaletteOpen((v) => !v),
+    new_task: () => handleCreateTask(),
+    open_settings: () => setSettingsOpen(true),
+    prompt_picker: () => setPromptPickerOpen(true),
+    new_terminal: () => splitActive("h"),
+    close_terminal: () => closeActiveSlot(),
+    close_split: () => closeActiveSlot(),
+    split_horizontal: () => splitActive("h"),
+    split_vertical: () => splitActive("v"),
+    next_task: () => cycleTask(1),
+    prev_task: () => cycleTask(-1),
+  });
+
+  const onKey = (e: KeyboardEvent) => {
+    // 🔴 红线4:IME 组合态(中文/日文候选)下任何按键交给输入法,不驱动全局快捷键——
+    // 子组件(palette 等)各自守门后事件仍会冒泡到 window,Esc 取消候选若不在这拦,
+    // 会把整个面板关掉、输入全丢(7daf710 修的症状漏了这条冒泡路径)。
+    if (e.isComposing || e.keyCode === 229) return;
+    // custom action (A4 自定义快捷键):焦点在可编辑控件(任务重命名/对话框输入)时跳过,
+    // 防止 Shift+字母 这类宽松 shortcut 把用户正常打字劫持成命令注入终端。
+    const target = e.target as HTMLElement | null;
+    const inEditable =
+      !!target &&
+      (target.tagName === "INPUT" ||
+        target.tagName === "TEXTAREA" ||
+        target.isContentEditable);
+    const norm = normalizeShortcut(e);
+    if (norm && !inEditable) {
+      const a = actionsList().find((x) => x.shortcut && normalizeShortcutStr(x.shortcut) === norm);
+      if (a) {
+        e.preventDefault();
+        ipc.executeAction(a.id, activeTerminalId() ?? null).catch((err) =>
+          console.error(`[main] executeAction(${a.id}) failed`, err),
+        );
+        return;
+      }
+    }
+    // keybindings.toml 命令
+    if (globalDispatcher(e)) return;
+    // Cmd+1..9 (macOS) / Ctrl+1..9 (非 macOS) 跳第 N 个任务 — 不劫持 macOS Ctrl+1..9
+    const isPrimaryMod = isMacPlatform()
+      ? e.metaKey && !e.ctrlKey
+      : e.ctrlKey && !e.metaKey;
+    if (isPrimaryMod && !e.shiftKey && !e.altKey && /^[1-9]$/.test(e.key)) {
+      e.preventDefault();
+      const idx = parseInt(e.key, 10) - 1;
+      const list = tasks();
+      if (list[idx]) setActiveTaskId(list[idx].id);
+    } else if (e.key === "Escape") {
+      setPaletteOpen(false);
+      setSettingsOpen(false);
+    }
+  };
+  window.addEventListener("keydown", onKey);
+  onCleanup(() => window.removeEventListener("keydown", onKey));
+
+  const handleTasksChanged = (list: TaskDto[]) => {
+    const prev = tasks();
+    setTasks(list);
+    // slot 计数器跟随后端树:浮窗里分屏产生的新 slot 写回后,主窗计数器若不同步,
+    // 主窗再分屏会撞 id —— 两个 pane 叠同一矩形、绑同一 PTY、删一个连删俩。
+    let maxSlot = 0;
+    for (const tk of list) {
+      for (const s of collectSlots(tk.split_tree)) {
+        if (s > maxSlot) maxSlot = s;
+      }
+    }
+    bumpSlotIdAtLeast(maxSlot);
+    // 清扫已关闭任务的本地 Map 残留(task id 不复用,残留无错误表现但缓慢泄漏)
+    const aliveIds = new Set(list.map((t) => t.id));
+    const sweepByTaskId = <V,>(m: Map<number, V>): Map<number, V> => {
+      if (![...m.keys()].some((k) => !aliveIds.has(k))) return m;
+      const nx = new Map(m);
+      for (const k of nx.keys()) if (!aliveIds.has(k)) nx.delete(k);
+      return nx;
+    };
+    const sweepByTaskKey = <V,>(m: Map<string, V>): Map<string, V> => {
+      const dead = [...m.keys()].filter(
+        (k) => !aliveIds.has(parseInt(k.split(":")[0], 10)),
+      );
+      if (dead.length === 0) return m;
+      const nx = new Map(m);
+      for (const k of dead) nx.delete(k);
+      return nx;
+    };
+    setActiveSlotByTask(sweepByTaskId);
+    setPendingFocusTermByTask(sweepByTaskId);
+    setSlotToTerm(sweepByTaskKey);
+    setPendingCommands(sweepByTaskKey);
+    // 用户反馈:关闭浮窗后该任务应回到主右侧 — 探测任意 task
+    // 由 Floating 转出(关浮窗)→ 自动 setActive 那个 task。
+    // (与 "工作区保持原状" 微妙冲突,以用户需求为准)
+    const justReturned = prev.find((p) => {
+      if (p.location.kind !== "Floating") return false;
+      const now = list.find((t) => t.id === p.id);
+      return !!now && now.location.kind !== "Floating";
+    });
+    if (justReturned) {
+      setActiveTaskId(justReturned.id);
+    }
+    // 若激活任务不在了,fallback 到第一个
+    const aid = activeTaskId();
+    if (aid !== null && !list.find((t) => t.id === aid)) {
+      setActiveTaskId(list.length > 0 ? list[0].id : null);
+    }
+  };
+
+  const handleGlobalAction = (action: string) => {
+    switch (action) {
+      case "command_palette": setPaletteOpen(true); break;
+      case "new_task": handleCreateTask(); break;
+      case "split_horizontal": splitActive("h"); break;
+      case "split_vertical": splitActive("v"); break;
+      case "close_terminal": closeActiveSlot(); break;
+      case "new_terminal": splitActive("h"); break; // 简化:新建终端 = 水平分屏
+      case "next_task": {
+        const order = tasks();
+        const idx = order.findIndex((t) => t.id === activeTaskId());
+        if (idx >= 0 && idx + 1 < order.length) setActiveTaskId(order[idx + 1].id);
+        break;
+      }
+      case "prev_task": {
+        const order = tasks();
+        const idx = order.findIndex((t) => t.id === activeTaskId());
+        if (idx > 0) setActiveTaskId(order[idx - 1].id);
+        break;
+      }
+      case "open_settings":
+        setSettingsOpen(true);
+        break;
+      case "check_update":
+        setSettingsInitialTab("update");
+        setSettingsOpen(true);
+        break;
+      default:
+        console.warn("unknown global action", action);
+    }
+  };
+
+  const handleNotifyFocus = (taskId: number) => {
+    if (tasks().some((t) => t.id === taskId)) {
+      setActiveTaskId(taskId);
+    }
+  };
+
+  const handleAgentDone = ({ task_id, terminal_id }: { task_id: number; terminal_id: number }) => {
+    if (activeTaskId() === task_id) return;
+    setPendingFocusTermByTask((m) => {
+      const n = new Map(m);
+      n.set(task_id, terminal_id);
+      return n;
+    });
+  };
+
+  // 启动:尽早注册事件监听 + 加载主题/快捷键/任务;通知权限申请与 AI CLI 检测放后台不阻塞启动。
   onMount(async () => {
+    // 先并行挂事件监听与 keybindings/actions,避免 listTasks() 后漏掉事件或快捷键延迟响应
+    const listenersReady = Promise.all([
+      ipc.onTasksChanged(handleTasksChanged).then(registerUnlisten),
+      ipc
+        .onThemeChanged((th) => {
+          themeMod.applyShellTheme(th);
+          setCurrentTheme(th);
+        })
+        .then(registerUnlisten),
+      ipc.onGlobalAction(handleGlobalAction).then(registerUnlisten),
+      ipc.onActionsChanged(reloadActions).then(registerUnlisten),
+      ipc.onNotificationFocusTarget(handleNotifyFocus).then(registerUnlisten),
+      ipc
+        .onNotificationPlaySound((sound) => {
+          playNotifySound(sound).catch((e) => console.warn("[main] play notify sound failed", e));
+        })
+        .then(registerUnlisten),
+      ipc.onAgentTerminalCompleted(handleAgentDone).then(registerUnlisten),
+    ]).catch((e) => console.error("[main] event listener setup failed", e));
+
+    void initKeybindings();
+    void reloadActions();
+
+    // 后台申请通知权限(不阻塞启动与事件注册):macOS 不会自动申请,用户从不进「设置→通知」点按钮就永远收不到横幅。
+    // 仅在尚未授权时申请(default 弹系统框;已 denied 则 request 直接返回、不打扰)。
+    void (async () => {
+      try {
+        if ((await ipc.notifyPermission()) !== "granted") {
+          await ipc.requestNotifyPermission();
+        }
+      } catch (e) {
+        console.error("[main] notify permission request failed", e);
+      }
+    })();
+
+    // 后台 AI CLI 检测(首启动 banner,不阻塞启动)
+    void (async () => {
+      try {
+        const clis = await ipc.detectAiClis();
+        const missing = clis.filter((c) => !c.installed).map((c) => c.name);
+        // 仅当全部缺失时显示 banner
+        if (missing.length === clis.length) {
+          setMissingClis(missing);
+        }
+      } catch (e) {
+        console.error("[main] detect_ai_clis failed", e);
+      }
+    })();
+
     // G5:先载入 scrollback 快照(必须早于任何终端 mount 调 takeScrollback),再起自动保存。
     await loadSavedScrollback();
     startScrollbackAutosave();
@@ -215,15 +449,7 @@ function App() {
       console.error("[main] config/theme load failed", e);
     }
 
-    // 启动主动申请通知权限:macOS 不会自动申请,用户从不进「设置→通知」点按钮就永远收不到横幅。
-    // 仅在尚未授权时申请(default 弹系统框;已 denied 则 request 直接返回、不打扰)。
-    try {
-      if ((await ipc.notifyPermission()) !== "granted") {
-        await ipc.requestNotifyPermission();
-      }
-    } catch (e) {
-      console.error("[main] notify permission request failed", e);
-    }
+    await listenersReady;
 
     try {
       const list = await ipc.listTasks();
@@ -254,219 +480,6 @@ function App() {
     } catch (e) {
       console.error("[main] list_tasks failed", e);
     }
-
-    // AI CLI 检测(首启动 banner)
-    try {
-      const clis = await ipc.detectAiClis();
-      const missing = clis.filter((c) => !c.installed).map((c) => c.name);
-      // 仅当全部缺失时显示 banner
-      if (missing.length === clis.length) {
-        setMissingClis(missing);
-      }
-    } catch (e) {
-      console.error("[main] detect_ai_clis failed", e);
-    }
-
-    const offTasks = await ipc.onTasksChanged((list) => {
-      const prev = tasks();
-      setTasks(list);
-      // slot 计数器跟随后端树:浮窗里分屏产生的新 slot 写回后,主窗计数器若不同步,
-      // 主窗再分屏会撞 id —— 两个 pane 叠同一矩形、绑同一 PTY、删一个连删俩。
-      let maxSlot = 0;
-      for (const tk of list) {
-        for (const s of collectSlots(tk.split_tree)) {
-          if (s > maxSlot) maxSlot = s;
-        }
-      }
-      bumpSlotIdAtLeast(maxSlot);
-      // 清扫已关闭任务的本地 Map 残留(task id 不复用,残留无错误表现但缓慢泄漏)
-      const aliveIds = new Set(list.map((t) => t.id));
-      const sweepByTaskId = <V,>(m: Map<number, V>): Map<number, V> => {
-        if (![...m.keys()].some((k) => !aliveIds.has(k))) return m;
-        const nx = new Map(m);
-        for (const k of nx.keys()) if (!aliveIds.has(k)) nx.delete(k);
-        return nx;
-      };
-      const sweepByTaskKey = <V,>(m: Map<string, V>): Map<string, V> => {
-        const dead = [...m.keys()].filter(
-          (k) => !aliveIds.has(parseInt(k.split(":")[0], 10)),
-        );
-        if (dead.length === 0) return m;
-        const nx = new Map(m);
-        for (const k of dead) nx.delete(k);
-        return nx;
-      };
-      setActiveSlotByTask(sweepByTaskId);
-      setPendingFocusTermByTask(sweepByTaskId);
-      setSlotToTerm(sweepByTaskKey);
-      setPendingCommands(sweepByTaskKey);
-      // 用户反馈:关闭浮窗后该任务应回到主右侧 — 探测任意 task
-      // 由 Floating 转出(关浮窗)→ 自动 setActive 那个 task。
-      // (与 "工作区保持原状" 微妙冲突,以用户需求为准)
-      const justReturned = prev.find((p) => {
-        if (p.location.kind !== "Floating") return false;
-        const now = list.find((t) => t.id === p.id);
-        return !!now && now.location.kind !== "Floating";
-      });
-      if (justReturned) {
-        setActiveTaskId(justReturned.id);
-      }
-      // 若激活任务不在了,fallback 到第一个
-      const aid = activeTaskId();
-      if (aid !== null && !list.find((t) => t.id === aid)) {
-        setActiveTaskId(list.length > 0 ? list[0].id : null);
-      }
-    });
-    const offTheme = await ipc.onThemeChanged((th) => {
-      themeMod.applyShellTheme(th);
-      setCurrentTheme(th);
-    });
-
-    // 收到浮窗触发的全局 action
-    const offGlobal = await ipc.onGlobalAction((action) => {
-      switch (action) {
-        case "command_palette": setPaletteOpen(true); break;
-        case "new_task": handleCreateTask(); break;
-        case "split_horizontal": splitActive("h"); break;
-        case "split_vertical": splitActive("v"); break;
-        case "close_terminal": closeActiveSlot(); break;
-        case "new_terminal": splitActive("h"); break; // 简化:新建终端 = 水平分屏
-        case "next_task": {
-          const order = tasks();
-          const idx = order.findIndex((t) => t.id === activeTaskId());
-          if (idx >= 0 && idx + 1 < order.length) setActiveTaskId(order[idx + 1].id);
-          break;
-        }
-        case "prev_task": {
-          const order = tasks();
-          const idx = order.findIndex((t) => t.id === activeTaskId());
-          if (idx > 0) setActiveTaskId(order[idx - 1].id);
-          break;
-        }
-        case "open_settings":
-          setSettingsOpen(true);
-          break;
-        case "check_update":
-          setSettingsInitialTab("update");
-          setSettingsOpen(true);
-          break;
-        default:
-          console.warn("unknown global action", action);
-      }
-    });
-
-    // Custom Actions(A4)— shortcut 表,响应 keydown 即时触发
-    const [actionsList, setActionsList] = createSignal<import("@vibeterm/ipc-types").ActionEntry[]>([]);
-    const reloadActions = async () => {
-      try {
-        const f = await ipc.getActions();
-        setActionsList(f.actions);
-      } catch (e) {
-        console.error("[main] getActions failed", e);
-      }
-    };
-    reloadActions();
-    const offActions = await ipc.onActionsChanged(reloadActions);
-
-    // 通知点击 → 主窗口 focused → 后端发 notification_focus_target. 切到对应 task.
-    // task_id 在当前任务列表里才切;不在(已删)忽略,避免抖动.
-    const offNotifyFocus = await ipc.onNotificationFocusTarget((taskId) => {
-      if (tasks().some((t) => t.id === taskId)) {
-        setActiveTaskId(taskId);
-      }
-    });
-
-    // 自定义本地音频文件通知 → 后端 emit 字段, 前端用 <audio> 放.
-    // 系统通知子系统只接受系统声音名, 文件路径走这个旁路.
-    const offNotifySound = await ipc.onNotificationPlaySound((sound) => {
-      playNotifySound(sound).catch((e) => console.warn("[main] play notify sound failed", e));
-    });
-
-    // 某 task 的某终端 agent 完成:若该 task 当前不是激活 task(用户在别处),记下来,
-    // 等用户切回该 task 时把焦点定位到这个终端(见上方消费 effect)。已在看则不打扰。
-    const offAgentDone = await ipc.onAgentTerminalCompleted(({ task_id, terminal_id }) => {
-      if (activeTaskId() === task_id) return;
-      setPendingFocusTermByTask((m) => {
-        const n = new Map(m);
-        n.set(task_id, terminal_id);
-        return n;
-      });
-    });
-
-    // 全局快捷键 — 从 keybindings.toml 路由 (用户改 toml / 设置 UI 立刻生效).
-    // 旧版硬编码 Mod+K/N/, 已删, 全部走 dispatcher.
-    await initKeybindings();
-    const cycleTask = (delta: number) => {
-      const order = tasks();
-      const idx = order.findIndex((t) => t.id === activeTaskId());
-      if (idx < 0) return;
-      const next = idx + delta;
-      if (next >= 0 && next < order.length) setActiveTaskId(order[next].id);
-    };
-    const globalDispatcher = createKeybindingDispatcher({
-      command_palette: () => setPaletteOpen((v) => !v),
-      new_task: () => handleCreateTask(),
-      open_settings: () => setSettingsOpen(true),
-      prompt_picker: () => setPromptPickerOpen(true),
-      new_terminal: () => splitActive("h"),
-      close_terminal: () => closeActiveSlot(),
-      close_split: () => closeActiveSlot(),
-      split_horizontal: () => splitActive("h"),
-      split_vertical: () => splitActive("v"),
-      next_task: () => cycleTask(1),
-      prev_task: () => cycleTask(-1),
-    });
-
-    const onKey = (e: KeyboardEvent) => {
-      // 🔴 红线4:IME 组合态(中文/日文候选)下任何按键交给输入法,不驱动全局快捷键——
-      // 子组件(palette 等)各自守门后事件仍会冒泡到 window,Esc 取消候选若不在这拦,
-      // 会把整个面板关掉、输入全丢(7daf710 修的症状漏了这条冒泡路径)。
-      if (e.isComposing || e.keyCode === 229) return;
-      // custom action (A4 自定义快捷键):焦点在可编辑控件(任务重命名/对话框输入)时跳过,
-      // 防止 Shift+字母 这类宽松 shortcut 把用户正常打字劫持成命令注入终端。
-      const target = e.target as HTMLElement | null;
-      const inEditable =
-        !!target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.isContentEditable);
-      const norm = normalizeShortcut(e);
-      if (norm && !inEditable) {
-        const a = actionsList().find((x) => x.shortcut && normalizeShortcutStr(x.shortcut) === norm);
-        if (a) {
-          e.preventDefault();
-          ipc.executeAction(a.id, activeTerminalId() ?? null).catch((err) =>
-            console.error(`[main] executeAction(${a.id}) failed`, err),
-          );
-          return;
-        }
-      }
-      // keybindings.toml 命令
-      if (globalDispatcher(e)) return;
-      // Cmd+1..9 跳第 N 个任务 — 不放进 keybindings 因为是数字范围
-      const mod = e.metaKey || e.ctrlKey;
-      if (mod && !e.shiftKey && !e.altKey && /^[1-9]$/.test(e.key)) {
-        e.preventDefault();
-        const idx = parseInt(e.key, 10) - 1;
-        const list = tasks();
-        if (list[idx]) setActiveTaskId(list[idx].id);
-      } else if (e.key === "Escape") {
-        setPaletteOpen(false);
-        setSettingsOpen(false);
-      }
-    };
-    window.addEventListener("keydown", onKey);
-
-    unlisteners.push(
-      offTasks,
-      offTheme,
-      offGlobal,
-      offActions,
-      offNotifyFocus,
-      offNotifySound,
-      offAgentDone,
-      () => window.removeEventListener("keydown", onKey),
-    );
   });
 
   // splitTree 读自 task.split_tree(后端 source of truth)。
@@ -513,8 +526,9 @@ function App() {
       if (!p.cwd) return p.command;
       if (isWindowsPlatform()) {
         // 双引号 + `;`:pwsh 7 与 powershell 5 都认(`&&` 仅 pwsh 7、单引号 cmd 不认)。
-        // 默认 shell 链 pwsh → powershell → cmd,cmd 用户极少,接受其 `;` 不可用的局限。
-        return `cd "${p.cwd}"; ${p.command}`;
+        // 转义 PowerShell 双引号元字符(` / $ / "),防路径注入或变量展开。
+        const escaped = p.cwd.replace(/([`$"])/g, "`$1");
+        return `cd "${escaped}"; ${p.command}`;
       }
       // 单引号包裹 cwd 防空格/特殊字符;内部单引号转义
       return `cd '${p.cwd.replace(/'/g, "'\\''")}' && ${p.command}`;
@@ -852,12 +866,10 @@ function App() {
               }
               ipc.closeTask(task.id).catch((e) => console.error("[main] close_task failed", e));
             }}
-            onReorder={async (newOrder) => {
-              try {
-                await ipc.reorderTasks(newOrder);
-              } catch (e) {
+            onReorder={(newOrder) => {
+              void ipc.reorderTasks(newOrder).catch((e) => {
                 console.error("[main] reorderTasks failed", e);
-              }
+              });
             }}
           />
         </div>

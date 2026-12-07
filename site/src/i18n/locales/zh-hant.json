@@ -123,7 +123,7 @@
   "section.download.subtitle": "免費、開源、東西都在本機。下載就能用,不用註冊。",
   "download.macos": "下載",
   "download.github": "GitHub 儲存庫",
-  "download.note": "支援 macOS 11+ 與 Windows,同一個下載頁。",
+  "download.note": "支援 macOS 13+ 與 Windows,同一個下載頁。",
   "download.build": "或者自己從原始碼編譯",
   "footer.tagline": "滿螢幕星火,一目了然。",
   "footer.license": "MIT License",

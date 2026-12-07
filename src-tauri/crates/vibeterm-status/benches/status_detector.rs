@@ -27,7 +27,7 @@ fn bench_generic_running(c: &mut Criterion) {
 fn bench_claude_rules(c: &mut Criterion) {
     // 模拟 Claude 大段输出,最后一行是 waiting_input
     let mut bulk = "Thinking...\n".repeat(50);
-    bulk.push_str("Do you want to proceed? (y/n) ");
+    bulk.push_str("Do you want to proceed?\n❯ 1. Yes\n  2. Yes, and don't ask again\n  3. No, and tell Claude what to do differently\n");
     let mut group = c.benchmark_group("status_detector/claude");
     group.throughput(Throughput::Bytes(bulk.len() as u64));
     group.bench_function("feed_with_match", |b| {

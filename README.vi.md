@@ -83,7 +83,7 @@ Gần như mọi repo terminal AI lớn đều có lỗi CJK còn mở, bị ch�
 
 ## Thử nhé?
 
-macOS 11+ và Windows, chung một trang tải.
+macOS 13+ và Windows, chung một trang tải.
 
 **[Tải về →](https://github.com/fjlmcm/VibeTerm/releases)** — macOS `.dmg` · Windows `.exe` / `.msi`.
 

@@ -50,6 +50,8 @@ mod tests {
         t.register::<crate::NotifySoundData>();
         t.register::<crate::BuiltinSound>();
         t.register::<crate::ExecuteActionResult>();
+        t.register::<crate::PasteResult>();
+        t.register::<crate::ScrollbackEntry>();
         t
     }
 

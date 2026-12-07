@@ -53,11 +53,14 @@ pub fn config_dir() -> Result<PathBuf, ConfigError> {
     // 导致 save_statusline_config 写到任意攻击者控制路径.
     #[cfg(debug_assertions)]
     if let Ok(override_path) = std::env::var("VIBETERM_CONFIG_DIR") {
-        let dir = PathBuf::from(override_path);
-        if !dir.exists() {
-            std::fs::create_dir_all(&dir)?;
+        let trimmed = override_path.trim();
+        if !trimmed.is_empty() {
+            let dir = PathBuf::from(trimmed);
+            if !dir.exists() {
+                std::fs::create_dir_all(&dir)?;
+            }
+            return Ok(dir);
         }
-        return Ok(dir);
     }
     let base = dirs::data_dir().ok_or(ConfigError::NoDataDir)?;
     let dir = base.join("VibeTerm");
@@ -167,6 +170,12 @@ fn default_clipboard_images_dir() -> Result<PathBuf, ConfigError> {
 /// 校验(对齐 git/cwd 路径校验的 canonicalize + starts_with 范式),
 /// 这样既能解析 `..`/符号链接,又不要求目标目录已存在。
 fn validate_clipboard_images_dir(candidate: PathBuf) -> Result<PathBuf, ConfigError> {
+    let candidate = if candidate.is_absolute() {
+        candidate
+    } else {
+        config_dir()?.join(candidate)
+    };
+
     let mut allowed: Vec<PathBuf> = Vec::new();
     if let Some(home) = dirs::home_dir() {
         if let Ok(c) = home.canonicalize() {
@@ -189,12 +198,32 @@ fn validate_clipboard_images_dir(candidate: PathBuf) -> Result<PathBuf, ConfigEr
     let mut existing = candidate.as_path();
     while !existing.exists() {
         match existing.parent() {
-            Some(parent) => existing = parent,
-            None => break,
+            Some(parent) if !parent.as_os_str().is_empty() => existing = parent,
+            _ => {
+                return Err(ConfigError::Invalid(
+                    "clipboard_images.dir has no existing ancestor".into(),
+                ));
+            }
         }
     }
     let canon_base = existing.canonicalize().map_err(ConfigError::Io)?;
-    let suffix = candidate.strip_prefix(existing).unwrap_or(&candidate);
+    let suffix = candidate
+        .strip_prefix(existing)
+        .map_err(|_| ConfigError::Invalid("clipboard_images.dir strip_prefix failed".into()))?;
+    // 未创建后缀若含 `..`,Path::starts_with 不会折叠它,导致 `~/nonexistent/../../../tmp/victim`
+    // 绕过前缀校验 —— 必须显式拒绝。
+    if suffix
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        tracing::warn!(
+            dir = ?candidate,
+            "clipboard_images.dir contains '..' traversal in non-existent suffix, rejecting",
+        );
+        return Err(ConfigError::Invalid(
+            "clipboard_images.dir must not contain '..' traversal".into(),
+        ));
+    }
     let resolved = canon_base.join(suffix);
 
     if allowed.iter().any(|base| resolved.starts_with(base)) {
@@ -260,6 +289,68 @@ pub fn save_clipboard_image_in(
     )
 }
 
+/// 共享 FIFO 淘汰核心:按 mtime 升序删除最旧 `*.png`,直到腾出足够配额容纳
+/// `incoming_count` / `incoming_bytes`。并发删除导致的 `NotFound` 静默跳过,不中断淘汰。
+fn evict_clipboard_images(
+    dir: &Path,
+    max_count: usize,
+    max_bytes: u64,
+    incoming_count: usize,
+    incoming_bytes: u64,
+) -> Result<usize, ConfigError> {
+    let mut entries: Vec<(PathBuf, std::time::SystemTime, u64)> = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(ConfigError::Io(e)),
+        };
+        let p = entry.path();
+        if p.extension().and_then(|s| s.to_str()) != Some("png") {
+            continue;
+        }
+        let md = match entry.metadata() {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(ConfigError::Io(e)),
+        };
+        let mtime = md.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        entries.push((p, mtime, md.len()));
+    }
+    entries.sort_by_key(|(_, t, _)| *t);
+
+    let mut total: u64 = entries.iter().map(|(_, _, l)| *l).sum();
+    let mut count = entries.len();
+    let mut removed = 0usize;
+    for (p, _, l) in &entries {
+        if count + incoming_count <= max_count && total + incoming_bytes <= max_bytes {
+            break;
+        }
+        match std::fs::remove_file(p) {
+            Ok(()) => {
+                total = total.saturating_sub(*l);
+                count = count.saturating_sub(1);
+                removed += 1;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                total = total.saturating_sub(*l);
+                count = count.saturating_sub(1);
+            }
+            Err(e) => {
+                // 淘汰受阻:best-effort 软配额,记录当前/目标差距便于诊断。
+                tracing::warn!(
+                    path = ?p,
+                    err = %e,
+                    count, max_count, total, incoming_bytes, max_bytes,
+                    "clipboard-image evict failed; caps may be temporarily exceeded",
+                );
+                break;
+            }
+        }
+    }
+    Ok(removed)
+}
+
 /// 与 [`save_clipboard_image_in`] 相同,但 caps 可注入(供生产路径从
 /// env.toml 读出后传入)。
 pub fn save_clipboard_image_in_with_caps(
@@ -272,42 +363,7 @@ pub fn save_clipboard_image_in_with_caps(
     if !dir.exists() {
         std::fs::create_dir_all(dir)?;
     }
-    let new_len = bytes.len() as u64;
-
-    // 列已存在文件 + mtime
-    let mut entries: Vec<(PathBuf, std::time::SystemTime, u64)> = Vec::new();
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let p = entry.path();
-        if p.extension().and_then(|s| s.to_str()) != Some("png") {
-            continue;
-        }
-        let md = entry.metadata()?;
-        let mtime = md.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-        entries.push((p, mtime, md.len()));
-    }
-    entries.sort_by_key(|(_, t, _)| *t);
-
-    let mut total: u64 = entries.iter().map(|(_, _, l)| *l).sum();
-    let mut count = entries.len();
-    let mut i = 0;
-    while (count + 1 > max_count || total + new_len > max_bytes) && i < entries.len() {
-        let (p, _, l) = &entries[i];
-        if let Err(e) = std::fs::remove_file(p) {
-            // 淘汰受阻:新文件仍会写入(best-effort 软配额),记录当前/目标差距便于诊断。
-            tracing::warn!(
-                path = ?p,
-                err = %e,
-                count, max_count, total, new_len, max_bytes,
-                "clipboard-image evict failed; caps may be temporarily exceeded",
-            );
-            break;
-        }
-        total = total.saturating_sub(*l);
-        count = count.saturating_sub(1);
-        i += 1;
-    }
-
+    evict_clipboard_images(dir, max_count, max_bytes, 1, bytes.len() as u64)?;
     let target = dir.join(format!("{now_ms}.png"));
     std::fs::write(&target, bytes)?;
     Ok(target)
@@ -335,35 +391,7 @@ pub fn enforce_clipboard_images_caps(
     if !dir.exists() {
         return Ok(0);
     }
-    let mut entries: Vec<(PathBuf, std::time::SystemTime, u64)> = Vec::new();
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let p = entry.path();
-        if p.extension().and_then(|s| s.to_str()) != Some("png") {
-            continue;
-        }
-        let md = entry.metadata()?;
-        let mtime = md.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-        entries.push((p, mtime, md.len()));
-    }
-    entries.sort_by_key(|(_, t, _)| *t);
-
-    let mut total: u64 = entries.iter().map(|(_, _, l)| *l).sum();
-    let mut count = entries.len();
-    let mut removed = 0usize;
-    let mut i = 0;
-    while (count > max_count || total > max_bytes) && i < entries.len() {
-        let (p, _, l) = &entries[i];
-        if let Err(e) = std::fs::remove_file(p) {
-            tracing::warn!(path = ?p, err = %e, "clipboard-image evict failed");
-            break;
-        }
-        total = total.saturating_sub(*l);
-        count = count.saturating_sub(1);
-        removed += 1;
-        i += 1;
-    }
-    Ok(removed)
+    evict_clipboard_images(dir, max_count, max_bytes, 0, 0)
 }
 
 // ---- atomic write ----
@@ -559,7 +587,7 @@ impl ConfigWatcher {
                     EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_)
                         if ev.paths.iter().any(|p| is_config_toml(p)) =>
                     {
-                        let mut t = last_change_w.lock().unwrap();
+                        let mut t = last_change_w.lock().unwrap_or_else(|p| p.into_inner());
                         *t = std::time::Instant::now();
                         drop(t);
                         // 已有在途去抖线程则只更新时间戳,不再 spawn。
@@ -573,7 +601,9 @@ impl ConfigWatcher {
                             // 自旋等待至最后一次事件后静默满 50ms 再触发。
                             loop {
                                 std::thread::sleep(Duration::from_millis(50));
-                                if lc.lock().unwrap().elapsed() >= Duration::from_millis(50) {
+                                if lc.lock().unwrap_or_else(|p| p.into_inner()).elapsed()
+                                    >= Duration::from_millis(50)
+                                {
                                     break;
                                 }
                             }
@@ -623,5 +653,11 @@ mod tests {
         assert!(!Config::default().auto_check_updates);
         let cfg: Config = toml::from_str("").expect("empty config parses");
         assert!(!cfg.auto_check_updates);
+    }
+
+    #[test]
+    fn validate_clipboard_dir_rejects_parent_dir_traversal() {
+        let candidate = expand_user_path("~/nonexistent_vt_dir/../../../tmp/victim");
+        assert!(validate_clipboard_images_dir(candidate).is_err());
     }
 }

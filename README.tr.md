@@ -83,7 +83,7 @@ Neredeyse her büyük yapay zekâ terminali deposunda, İngilizce kullanıcılar
 
 ## Bir denesene?
 
-macOS 11+ ve Windows, aynı indirme sayfasından.
+macOS 13+ ve Windows, aynı indirme sayfasından.
 
 **[İndir →](https://github.com/fjlmcm/VibeTerm/releases)** — macOS `.dmg` · Windows `.exe` / `.msi`.
 

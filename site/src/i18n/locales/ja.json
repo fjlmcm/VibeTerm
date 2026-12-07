@@ -123,7 +123,7 @@
   "section.download.subtitle": "無料、オープンソース、全部ローカル。落としたらすぐ使える、登録不要。",
   "download.macos": "ダウンロード",
   "download.github": "GitHub リポジトリ",
-  "download.note": "macOS 11+ と Windows に対応、同じページから。",
+  "download.note": "macOS 13+ と Windows に対応、同じページから。",
   "download.build": "またはソースからビルド",
   "footer.tagline": "画面いっぱいの火花、ひと目で見渡す。",
   "footer.license": "MIT License",

@@ -1,12 +1,28 @@
 # VibeTerm shell integration — .zlogin wrapper (login shells)
 #
-# 仅 login shell 串接用户原始 .zlogin。移植自 VS Code shell integration (MIT)。
+# 仅 login shell 串接用户原始 .zlogin,并还原/清理注入环境变量。
+# 移植自 VS Code shell integration (MIT)。
 if [[ -n "$VIBETERM_LOGIN_INITIALIZED" ]]; then
-	return
+	builtin return
 fi
-export VIBETERM_LOGIN_INITIALIZED=1
+VIBETERM_LOGIN_INITIALIZED=1
 
-ZDOTDIR=$VIBETERM_USER_ZDOTDIR
-if [[ $options[norcs] = off && -o "login" && -f $ZDOTDIR/.zlogin ]]; then
-	. $ZDOTDIR/.zlogin
+if [[ -z "$VIBETERM_USER_ZDOTDIR" ]]; then
+	VIBETERM_USER_ZDOTDIR="$HOME"
 fi
+
+# 还原用户原始 ZDOTDIR 状态(原未设则 unset),并先清理 VIBETERM_INJECTION 防泄漏给 .zlogin 子进程
+if [[ -n "$VIBETERM_HAD_ZDOTDIR" ]]; then
+	ZDOTDIR="$VIBETERM_USER_ZDOTDIR"
+else
+	builtin unset ZDOTDIR
+fi
+builtin unset VIBETERM_INJECTION
+
+if [[ "$options[norcs]" = off && -o "login" && -n "$VIBETERM_USER_ZDOTDIR" && -f "$VIBETERM_USER_ZDOTDIR/.zlogin" ]]; then
+	if [[ "$VIBETERM_USER_ZDOTDIR" != "$VIBETERM_ZDOTDIR" ]]; then
+		builtin . "$VIBETERM_USER_ZDOTDIR/.zlogin"
+	fi
+fi
+
+builtin unset VIBETERM_ZDOTDIR VIBETERM_USER_ZDOTDIR VIBETERM_HAD_ZDOTDIR

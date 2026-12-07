@@ -40,7 +40,7 @@ pub(crate) fn login_shell_path() -> Option<String> {
     // 独立线程读完 stdout(避免管道写满死锁),主线程带超时等结果。
     let mut stdout = child.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    let reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = std::io::Read::read_to_end(&mut stdout, &mut buf);
         let _ = tx.send(buf);
@@ -51,10 +51,12 @@ pub(crate) fn login_shell_path() -> Option<String> {
             tracing::warn!("login_shell_path: {shell} -ilc timed out after 3s, killing");
             let _ = child.kill();
             let _ = child.wait();
+            let _ = reader.join();
             return None;
         }
     };
     let _ = child.wait();
+    let _ = reader.join();
     let s = String::from_utf8_lossy(&out);
     let a = s.find(START)? + START.len();
     let b = s[a..].find(END)? + a;

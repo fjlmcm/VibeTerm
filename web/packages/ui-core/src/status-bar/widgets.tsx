@@ -188,7 +188,7 @@ const MiniBar: Component<{ pct: number; color?: string; label?: string }> = (pro
 const Gauge: Component<{ pct: number; color?: string; label?: string }> = (props) => {
   const radius = 8;
   const circ = Math.PI * radius;
-  const dash = (Math.min(100, Math.max(0, props.pct)) / 100) * circ;
+  const dash = () => (Math.min(100, Math.max(0, props.pct)) / 100) * circ;
   return (
     <span style={{ display: "inline-flex", "align-items": "center", gap: "5px" }}>
       <Show when={props.label}>
@@ -208,7 +208,7 @@ const Gauge: Component<{ pct: number; color?: string; label?: string }> = (props
           stroke={props.color ?? pctColor(props.pct)}
           stroke-width="2"
           stroke-linecap="round"
-          stroke-dasharray={`${dash} ${circ}`}
+          stroke-dasharray={`${dash()} ${circ}`}
         />
       </svg>
       <span

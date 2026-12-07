@@ -83,7 +83,7 @@ Quasi ogni repo di un grande terminale IA ha bug CJK aperti, sepolti sotto quell
 
 ## Lo provi?
 
-macOS 11+ e Windows, dalla stessa pagina.
+macOS 13+ e Windows, dalla stessa pagina.
 
 **[Scarica →](https://github.com/fjlmcm/VibeTerm/releases)** — macOS `.dmg` · Windows `.exe` / `.msi`.
 

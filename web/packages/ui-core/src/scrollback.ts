@@ -29,7 +29,6 @@ export const RESTORE_SEPARATOR = "\r\n\x1b[2m──── session restored ─�
 const RESTORE_MARKER_TEXT = "──── session restored ────";
 
 // 仅用于"可见文本"比较:剥 SGR/CSI 与 OSC 序列(不改写回放数据本身)。
-// eslint-disable-next-line no-control-regex
 const ESC_SEQ = /\x1b(?:\[[0-9;:?]*[A-Za-z]|\][^\x07\x1b]*(?:\x07|\x1b\\))/g;
 const visibleText = (line: string) => line.replace(ESC_SEQ, "");
 
@@ -82,7 +81,6 @@ export function registerScrollbackSnapshot(key: string, fn: () => string): () =>
 
 // 剥离 OSC 10/11/12(主题前景/背景/光标色),防换主题后回放串色(对齐红线:配色按数据排查)。
 function stripThemeOsc(s: string): string {
-  // eslint-disable-next-line no-control-regex
   return s.replace(/\x1b\](1[012]);[^\x07\x1b]*(?:\x07|\x1b\\)/g, "");
 }
 
