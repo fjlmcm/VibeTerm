@@ -517,4 +517,9 @@ export async function setMenuLang(lang: string): Promise<void> {
   return invoke("set_menu_lang", { lang });
 }
 
+/** macOS 菜单投递给当前聚焦窗口的窗口级动作(edit_copy / edit_select_all / find_in_terminal / split_* / close_terminal 等)。 */
+export function onWindowAction(handler: (action: string) => void): Promise<UnlistenFn> {
+  return tauriListen<string>("window_action", (e) => handler(e.payload));
+}
+
 export { Channel } from "@tauri-apps/api/core";

@@ -418,6 +418,60 @@ test.describe("VibeTerm Web Smoke", () => {
     }).toPass({ timeout: 3000 });
   });
 
+  test("终端选区复制:Ctrl+Shift+C(非 macOS)写入剪贴板,普通 Ctrl+C 仍发 SIGINT", async ({ page }) => {
+    await installTerminalWithPtyCapture(page);
+    await page.addInitScript(() => {
+      const w = window as Window & {
+        __TAURI_INTERNALS__?: { invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown> };
+        __clipboardWrites__?: string[];
+      };
+      w.__clipboardWrites__ = [];
+      const orig = w.__TAURI_INTERNALS__!.invoke;
+      w.__TAURI_INTERNALS__!.invoke = (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === "write_clipboard_text") {
+          w.__clipboardWrites__!.push(args!.text as string);
+          return Promise.resolve(null);
+        }
+        return orig(cmd, args);
+      };
+    });
+    await page.goto("/");
+    await page.locator('[data-terminal-id="1"]').waitFor({ state: "attached", timeout: 10_000 });
+    await page.evaluate(async () => {
+      const host = document.querySelector('[data-terminal-id="1"]') as HTMLElement & {
+        __vibeterm_term__: { write: (s: string, cb?: () => void) => void; selectAll: () => void };
+      };
+      await new Promise<void>((r) => host.__vibeterm_term__.write("hello 你好世界", r));
+      host.__vibeterm_term__.selectAll();
+      const ta = document.querySelector(".xterm-helper-textarea") as HTMLTextAreaElement;
+      ta.focus();
+      // Playwright Desktop Chrome UA 为 Windows → Ctrl+Shift+C 触发复制
+      ta.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "C",
+          code: "KeyC",
+          ctrlKey: true,
+          shiftKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    await expect(async () => {
+      const copied = await page.evaluate(
+        () => (window as Window & { __clipboardWrites__?: string[] }).__clipboardWrites__ ?? [],
+      );
+      expect(copied.length).toBe(1);
+      expect(copied[0]).toContain("hello 你好世界");
+    }).toPass({ timeout: 3000 });
+    // 普通 Ctrl+C 不应被复制拦截,必须把 \x03 (SIGINT) 送到 PTY
+    await page.locator(".xterm-helper-textarea").focus();
+    await page.keyboard.press("Control+c");
+    await expect(async () => {
+      expect(await decodedPtyWrites(page)).toContain("\x03");
+    }).toPass({ timeout: 3000 });
+  });
+
   test("PTY resize:聚焦对账触发尺寸断言,且 in-flight 全程串行", async ({ page }) => {
     // 回归:偶发排版错乱(PTY 与 xterm 列数失同步,过去要开关分屏才恢复)。
     // 两道防线:1) focusin 对账 —— 点进终端即 fit + 断言 PTY 尺寸;

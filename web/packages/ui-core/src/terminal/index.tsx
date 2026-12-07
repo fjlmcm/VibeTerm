@@ -43,7 +43,7 @@ import {
   writeClipboardText,
   openExternal,
 } from "../ipc";
-import { createKeybindingDispatcher as kbCreateDispatcher, isWindowsPlatform, registerTerminalFocus } from "../keybindings";
+import { createKeybindingDispatcher as kbCreateDispatcher, isMacPlatform, isWindowsPlatform, registerTerminalFocus } from "../keybindings";
 import { shellQuotePaths } from "./shell-quote";
 import { graphemes } from "../text";
 import {
@@ -108,6 +108,65 @@ if (typeof window !== "undefined") {
 // 以匹配中/日/韩等目录名(含组合标记);\w 在非 Unicode 模式下只命中 ASCII,会截断 CJK 路径。
 const FILE_PATH_REGEX =
   /(?:^|[\s'"`(])(~?\/[\p{L}\p{M}\p{N}._\-/]+(?::\d+(?::\d+)?)?)/gu;
+
+// 窗口级终端动作路由(供 macOS 原生菜单 Cmd+C / Cmd+A / Cmd+F 调用)。
+// 优先级:① 普通输入框(排除 xterm 隐藏 textarea)→ ② 当前聚焦终端 → ③ 任一可见终端 → ④ 页面原生 DOM。
+type TerminalWindowHandlers = {
+  copy: (requireFocus: boolean) => boolean;
+  selectAll: (requireFocus: boolean) => boolean;
+  find: (requireFocus: boolean) => boolean;
+};
+const windowHandlers = new Set<TerminalWindowHandlers>();
+
+function isEditableInput(el: Element | null): el is HTMLInputElement | HTMLTextAreaElement {
+  return (
+    el instanceof HTMLInputElement ||
+    (el instanceof HTMLTextAreaElement && !el.classList.contains("xterm-helper-textarea"))
+  );
+}
+
+export function performEditCopy(): boolean {
+  const active = document.activeElement;
+  if (isEditableInput(active)) {
+    const start = active.selectionStart ?? 0;
+    const end = active.selectionEnd ?? 0;
+    if (end > start) {
+      writeClipboardText(active.value.slice(start, end)).catch(console.error);
+      return true;
+    }
+    return false;
+  }
+  for (const h of windowHandlers) if (h.copy(true)) return true;
+  for (const h of windowHandlers) if (h.copy(false)) return true;
+  const domSel = window.getSelection()?.toString() ?? "";
+  if (domSel) {
+    writeClipboardText(domSel).catch(console.error);
+    return true;
+  }
+  return false;
+}
+
+export function performSelectAll(): boolean {
+  const active = document.activeElement;
+  if (isEditableInput(active)) {
+    active.select();
+    return true;
+  }
+  for (const h of windowHandlers) if (h.selectAll(true)) return true;
+  for (const h of windowHandlers) if (h.selectAll(false)) return true;
+  const sel = window.getSelection();
+  if (sel && document.body) {
+    sel.selectAllChildren(document.body);
+    return true;
+  }
+  return false;
+}
+
+export function performFindInTerminal(): boolean {
+  for (const h of windowHandlers) if (h.find(true)) return true;
+  for (const h of windowHandlers) if (h.find(false)) return true;
+  return false;
+}
 
 // WebGL 渲染层偶发损坏自愈。
 // 现象:部分字形画错/丢失(W、h、CJK 等画成错误方块或空白)但底层数据无损——选中
@@ -593,6 +652,13 @@ export function Terminal(props: TerminalProps) {
     (ie.target as HTMLTextAreaElement).value = "";
   };
 
+  const copySelectionToClipboard = (): boolean => {
+    const sel = term?.getSelection() ?? "";
+    if (!sel) return false;
+    writeClipboardText(normalizeGraphemes(sel)).catch(console.error);
+    return true;
+  };
+
   const onWinKeydown = (e: KeyboardEvent) => {
     // CJK IME 合成期间不拦截快捷键 — 让 IME 自己消费 Enter / Esc / 上下选词.
     if (e.isComposing || e.keyCode === 229 || composing) return;
@@ -602,6 +668,25 @@ export function Terminal(props: TerminalProps) {
 
     // per-terminal 命令路由 (字号 / 搜索 / 滚动)
     if (perTerminalDispatcher(e)) return;
+
+    // Cmd+C (macOS) / Ctrl+Shift+C (Windows/Linux) 复制终端选区:
+    // 绝不拦截普通 Ctrl+C(SIGINT),仅在有选区时复制并阻止穿透到 PTY。
+    const isCopyShortcut = isMacPlatform()
+      ? e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && (e.key === "c" || e.key === "C")
+      : e.ctrlKey && e.shiftKey && !e.metaKey && !e.altKey && (e.key === "c" || e.key === "C");
+    if (isCopyShortcut && copySelectionToClipboard()) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      return;
+    }
+
+    // Cmd+A (macOS) 全选终端缓冲(兜底非菜单场景 / E2E)
+    if (isMacPlatform() && e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && (e.key === "a" || e.key === "A")) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      term.selectAll();
+      return;
+    }
 
     const mod = e.metaKey || e.ctrlKey;
     if (!mod) return;
@@ -632,6 +717,7 @@ export function Terminal(props: TerminalProps) {
     const sel = term?.getSelection() ?? "";
     if (!sel || !e.clipboardData) return;
     e.preventDefault();
+    e.stopImmediatePropagation();
     e.clipboardData.setData("text/plain", normalizeGraphemes(sel));
   };
 
@@ -665,6 +751,28 @@ export function Terminal(props: TerminalProps) {
       closePty(terminalId).catch(console.error);
     }
   };
+
+  // 注册到全局窗口级动作路由:仅在可见时响应 macOS Edit → Copy / Select All / Find
+  const isVisibleTarget = (requireFocus: boolean) => {
+    if (disposed || !hostEl || hostEl.offsetParent === null || !term) return false;
+    if (requireFocus && !focusInHost()) return false;
+    return true;
+  };
+  const handlers: TerminalWindowHandlers = {
+    copy: (requireFocus) => isVisibleTarget(requireFocus) && copySelectionToClipboard(),
+    selectAll: (requireFocus) => {
+      if (!isVisibleTarget(requireFocus) || !term) return false;
+      term.selectAll();
+      return true;
+    },
+    find: (requireFocus) => {
+      if (!isVisibleTarget(requireFocus)) return false;
+      openSearchOverlay();
+      return true;
+    },
+  };
+  windowHandlers.add(handlers);
+  onCleanup(() => windowHandlers.delete(handlers));
 
   onMount(() => {
     const initialXtermTheme = props.theme ? toXtermTheme(props.theme) : undefined;

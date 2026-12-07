@@ -781,9 +781,14 @@ pub(crate) fn build_menu(app: &AppHandle, lang: MenuLang) -> tauri::Result<Menu<
             &PredefinedMenuItem::redo(app, Some(lbl.redo))?,
             &PredefinedMenuItem::separator(app)?,
             &PredefinedMenuItem::cut(app, Some(lbl.cut))?,
-            &PredefinedMenuItem::copy(app, Some(lbl.copy))?,
+            // 复制/全选改用自定义 MenuItem 而非 PredefinedMenuItem:
+            // WebGL Canvas 渲染的终端没有原生 DOM 选区,隐藏 textarea 也为空,
+            // macOS WKWebView 对 PredefinedMenuItem::copy 的 validateUserInterfaceItem 返回 NO
+            // 会静默吞掉 Cmd+C;PredefinedMenuItem::select_all 只会选中空 textarea 或页面外框而非终端内容。
+            // 自定义 item 统一投递给当前聚焦窗口的 "window_action",由前端按焦点精准路由。
+            &MenuItem::with_id(app, "edit_copy", lbl.copy, true, Some("Cmd+C"))?,
             &PredefinedMenuItem::paste(app, Some(lbl.paste))?,
-            &PredefinedMenuItem::select_all(app, Some(lbl.select_all))?,
+            &MenuItem::with_id(app, "edit_select_all", lbl.select_all, true, Some("Cmd+A"))?,
             &PredefinedMenuItem::separator(app)?,
             &MenuItem::with_id(
                 app,

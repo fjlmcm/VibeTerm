@@ -335,6 +335,24 @@ fn main() {
                     let id = ev.id().0.clone();
                     tracing::debug!(menu_id = %id, "menu event");
                     match id.as_str() {
+                        // 当前聚焦窗口级动作(支持主窗与所有浮窗,不强切主窗前台):
+                        // 修复浮窗按 Cmd+W/D/T/F/C/A 被 macOS 菜单栏劫持到主窗口的问题。
+                        "edit_copy" | "edit_select_all" | "find_in_terminal" | "new_terminal"
+                        | "close_terminal" | "split_horizontal" | "split_vertical" => {
+                            let target_label = app_handle
+                                .webview_windows()
+                                .into_iter()
+                                .find(|(_, w)| w.is_focused().unwrap_or(false))
+                                .map(|(label, _)| label)
+                                .unwrap_or_else(|| "main".into());
+                            let _ = app_handle.emit_to(
+                                tauri::EventTarget::WebviewWindow {
+                                    label: target_label,
+                                },
+                                "window_action",
+                                id,
+                            );
+                        }
                         "open_config_dir" => {
                             if let Ok(dir) = vibeterm_config::config_dir() {
                                 #[cfg(target_os = "macos")]

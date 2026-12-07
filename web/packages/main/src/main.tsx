@@ -6,7 +6,7 @@
 import { For, Show, createEffect, createMemo, createSignal, onMount, onCleanup } from "solid-js";
 import { render } from "solid-js/web";
 
-import { Terminal, TaskList, Titlebar, theme as themeMod, ipc, t, SplitView, singleLeaf, splitLeaf, removeLeaf, newSlotId, bumpSlotIdAtLeast, collectSlots, setRatiosAt, initKeybindings, createKeybindingDispatcher, focusTerminal, rightmostBottomSlot, StatusBar, playNotifySound, shouldConfirmCloseTask, loadSavedScrollback, startScrollbackAutosave, modKeyLabel, isMacPlatform, isWindowsPlatform, type SplitNode } from "@vibeterm/ui-core";
+import { Terminal, TaskList, Titlebar, theme as themeMod, ipc, t, SplitView, singleLeaf, splitLeaf, removeLeaf, newSlotId, bumpSlotIdAtLeast, collectSlots, setRatiosAt, initKeybindings, createKeybindingDispatcher, focusTerminal, rightmostBottomSlot, StatusBar, playNotifySound, shouldConfirmCloseTask, loadSavedScrollback, startScrollbackAutosave, modKeyLabel, isMacPlatform, isWindowsPlatform, performEditCopy, performSelectAll, performFindInTerminal, type SplitNode } from "@vibeterm/ui-core";
 import { Plus, X, Settings as SettingsIcon, SplitSquareHorizontal, SplitSquareVertical } from "lucide-solid";
 import { check as checkUpdate } from "@tauri-apps/plugin-updater";
 import type { TaskDto, Theme, LayoutTemplate } from "@vibeterm/ipc-types";
@@ -100,8 +100,8 @@ function App() {
   const [missingClis, setMissingClis] = createSignal<string[]>([]);
   const [cliBannerDismissed, setCliBannerDismissed] = createSignal(false);
   const [settingsOpen, setSettingsOpen] = createSignal(false);
-  // 菜单"检查更新"→ 打开设置并定位到更新页
-  const [settingsInitialTab, setSettingsInitialTab] = createSignal<"about" | "update" | undefined>(undefined);
+  // 菜单"检查更新"/"切换主题"/"快捷键列表"→ 打开设置并定位到对应页
+  const [settingsInitialTab, setSettingsInitialTab] = createSignal<"theme" | "keys" | "about" | "update" | undefined>(undefined);
   const [promptPickerOpen, setPromptPickerOpen] = createSignal(false);
   // Diff 查看器:打开时存目标 cwd(null = 关闭)
   const [diffCwd, setDiffCwd] = createSignal<string | null>(null);
@@ -330,14 +330,29 @@ function App() {
     }
   };
 
+  const handleWindowAction = (action: string) => {
+    switch (action) {
+      case "edit_copy": performEditCopy(); break;
+      case "edit_select_all": performSelectAll(); break;
+      case "find_in_terminal": performFindInTerminal(); break;
+      case "split_horizontal": splitActive("h"); break;
+      case "split_vertical": splitActive("v"); break;
+      case "new_terminal": splitActive("h"); break;
+      case "close_terminal": closeActiveSlot(); break;
+      default:
+        console.warn("unknown window action", action);
+    }
+  };
+
   const handleGlobalAction = (action: string) => {
     switch (action) {
-      case "command_palette": setPaletteOpen(true); break;
+      case "command_palette": setPaletteOpen((v) => !v); break;
       case "new_task": handleCreateTask(); break;
       case "split_horizontal": splitActive("h"); break;
       case "split_vertical": splitActive("v"); break;
       case "close_terminal": closeActiveSlot(); break;
       case "new_terminal": splitActive("h"); break; // 简化:新建终端 = 水平分屏
+      case "find_in_terminal": performFindInTerminal(); break;
       case "next_task": {
         const order = tasks();
         const idx = order.findIndex((t) => t.id === activeTaskId());
@@ -351,6 +366,14 @@ function App() {
         break;
       }
       case "open_settings":
+        setSettingsOpen(true);
+        break;
+      case "switch_theme":
+        setSettingsInitialTab("theme");
+        setSettingsOpen(true);
+        break;
+      case "open_shortcuts":
+        setSettingsInitialTab("keys");
         setSettingsOpen(true);
         break;
       case "check_update":
@@ -389,6 +412,7 @@ function App() {
         })
         .then(registerUnlisten),
       ipc.onGlobalAction(handleGlobalAction).then(registerUnlisten),
+      ipc.onWindowAction(handleWindowAction).then(registerUnlisten),
       ipc.onActionsChanged(reloadActions).then(registerUnlisten),
       ipc.onNotificationFocusTarget(handleNotifyFocus).then(registerUnlisten),
       ipc

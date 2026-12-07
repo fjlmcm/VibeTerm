@@ -23,6 +23,9 @@ import {
   menuClampRef,
   initKeybindings,
   createKeybindingDispatcher,
+  performEditCopy,
+  performSelectAll,
+  performFindInTerminal,
   SplitView,
   singleLeaf,
   splitLeaf,
@@ -160,6 +163,19 @@ function FloatingApp() {
   window.addEventListener("keydown", onKey);
   onCleanup(() => window.removeEventListener("keydown", onKey));
 
+  const handleWindowAction = (action: string) => {
+    switch (action) {
+      case "edit_copy": performEditCopy(); break;
+      case "edit_select_all": performSelectAll(); break;
+      case "find_in_terminal": performFindInTerminal(); break;
+      case "split_horizontal": splitCurrent("h"); break;
+      case "split_vertical": splitCurrent("v"); break;
+      case "new_terminal": splitCurrent("h"); break;
+      case "close_terminal": closeCurrentSlot(); break;
+      default: break;
+    }
+  };
+
   onMount(async () => {
     await initKeybindings();
 
@@ -204,11 +220,13 @@ function FloatingApp() {
       themeMod.applyShellTheme(th);
       setTheme(th);
     });
+    const offWindowAction = await ipc.onWindowAction(handleWindowAction);
     if (disposed) {
       off();
       offTheme();
+      offWindowAction();
     } else {
-      unlisteners.push(off, offTheme);
+      unlisteners.push(off, offTheme, offWindowAction);
     }
   });
 
