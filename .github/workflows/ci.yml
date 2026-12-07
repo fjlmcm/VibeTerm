@@ -87,8 +87,8 @@ jobs:
 
   playwright-web:
     # Web 层 smoke(Tauri runtime 用 mock 替代):vite dev server + chromium。
-    # ubuntu 即可 —— Desktop Chrome 设备的 UA 固定为 Windows,与宿主平台无关。
-    runs-on: ubuntu-latest
+    # 固定 ubuntu-24.04:GitHub ubuntu-latest 已切到 26.04,Playwright 1.60 尚未支持 ubuntu26.04。
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
