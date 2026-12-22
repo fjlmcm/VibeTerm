@@ -32,6 +32,8 @@ pub(crate) struct AppState {
     /// 间歇持续提醒(persistent_unseen_sound)节流时刻。None = 当前无"未看完成"或主窗口在
     /// 前台(已 reset);Some(t) = 上次响铃时刻,下次需隔 PERSISTENT_REMIND_INTERVAL。全局单路。
     pub(crate) last_persistent_remind: std::sync::Mutex<Option<std::time::Instant>>,
+    /// 当前获得焦点的窗口 label(`"main"` / `"floating-{id}"` / `None`)。
+    pub(crate) focused_window: std::sync::Mutex<Option<String>>,
 }
 
 /// 窗口聚焦事件 → 视为"点击通知"的最大允许 gap. 超过则当作用户从 dock/Cmd-Tab
@@ -72,11 +74,80 @@ pub(crate) fn emit_tasks_changed(app: &AppHandle, tasks: &TaskRegistry) {
     let _ = app.emit("tasks_changed", &list);
 }
 
-/// 主窗口当前是否聚焦(用户正盯着 VibeTerm)。
-pub(crate) fn main_window_focused(app: &AppHandle) -> bool {
-    app.get_webview_window("main")
-        .and_then(|w| w.is_focused().ok())
-        .unwrap_or(false)
+/// 解析浮窗 label(`"floating-{task_id}"`)中的 task_id。非此格式返回 None。
+pub(crate) fn parse_floating_task_id(label: &str) -> Option<vibeterm_ipc::TaskId> {
+    label
+        .strip_prefix("floating-")
+        .and_then(|rest| rest.parse::<vibeterm_ipc::TaskId>().ok())
+}
+
+/// 从 WebviewWindow 的 label 解析浮窗归属 task_id。
+pub(crate) fn floating_task_id(window: &tauri::WebviewWindow) -> Option<vibeterm_ipc::TaskId> {
+    parse_floating_task_id(window.label())
+}
+
+/// 仅允许主窗口(`"main"`)调用的 IPC 守门。
+pub(crate) fn require_main_window(window: &tauri::WebviewWindow) -> vibeterm_ipc::IpcResult<()> {
+    if window.label() == "main" {
+        Ok(())
+    } else {
+        Err(IpcError::PermissionDenied {
+            reason: "command restricted to main window".into(),
+        })
+    }
+}
+
+/// 仅允许主窗口或拥有该 `task_id` 的浮窗(`"floating-{task_id}"`)调用。
+pub(crate) fn require_task_access(
+    window: &tauri::WebviewWindow,
+    task_id: vibeterm_ipc::TaskId,
+) -> vibeterm_ipc::IpcResult<()> {
+    if window.label() == "main" || floating_task_id(window) == Some(task_id) {
+        Ok(())
+    } else {
+        Err(IpcError::PermissionDenied {
+            reason: "window cannot access this task".into(),
+        })
+    }
+}
+
+/// 仅允许主窗口或拥有该 `terminal_id` 所属 task 的浮窗调用。
+pub(crate) fn require_terminal_access(
+    window: &tauri::WebviewWindow,
+    state: &AppState,
+    terminal_id: TerminalId,
+) -> vibeterm_ipc::IpcResult<()> {
+    if window.label() == "main" {
+        return Ok(());
+    }
+    if let Some(task_id) = floating_task_id(window) {
+        if state
+            .tasks
+            .task_owns_terminal(task_id, terminal_id)
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
+    }
+    Err(IpcError::PermissionDenied {
+        reason: "window cannot access this terminal".into(),
+    })
+}
+
+/// 查询当前聚焦的 VibeTerm 窗口 label(`"main"` 或 `"floating-{id}"`),并同步更新 `AppState::focused_window`。
+/// 以实时 OS 窗口焦点为准(macOS 切 app 时 `WindowEvent::Focused` 偶发丢失)。
+pub(crate) fn current_focused_window(app: &AppHandle) -> Option<String> {
+    let focused = app
+        .webview_windows()
+        .into_iter()
+        .find(|(_, w)| w.is_focused().unwrap_or(false))
+        .map(|(label, _)| label);
+    if let Some(state) = app.try_state::<AppState>() {
+        if let Ok(mut g) = state.focused_window.lock() {
+            *g = focused.clone();
+        }
+    }
+    focused
 }
 
 /// 通知投递方式 —— preflight 放行后告诉调用方走哪条路。
@@ -276,5 +347,15 @@ mod cwd_expand_tests {
         let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let _home = EnvGuard::set("HOME", "/Users/test");
         assert_eq!(expand_path_str("$HOME/中文目录"), "/Users/test/中文目录");
+    }
+
+    #[test]
+    fn parse_floating_task_id_validates_exact_format() {
+        assert_eq!(parse_floating_task_id("floating-0"), Some(0));
+        assert_eq!(parse_floating_task_id("floating-42"), Some(42));
+        assert_eq!(parse_floating_task_id("main"), None);
+        assert_eq!(parse_floating_task_id("floating-"), None);
+        assert_eq!(parse_floating_task_id("floating-123-0"), None);
+        assert_eq!(parse_floating_task_id("floating-abc"), None);
     }
 }

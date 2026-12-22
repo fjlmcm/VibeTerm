@@ -187,14 +187,68 @@ async fn diff_caps_large_output_and_ignores_ext_diff() {
     let big = "a".repeat(vibeterm_git::MAX_DIFF_BYTES + 200_000);
     std::fs::write(repo.join("README.md"), big).unwrap();
 
-    let out = vibeterm_git::diff(&repo, &vibeterm_git::DiffSource::Unstaged)
+    let (out, truncated) = vibeterm_git::diff(&repo, &vibeterm_git::DiffSource::Unstaged)
         .await
         .unwrap();
     assert!(!marker.exists(), "--no-ext-diff must prevent diff.external");
-    assert!(out.len() > vibeterm_git::MAX_DIFF_BYTES);
     assert!(
-        out.len() <= vibeterm_git::MAX_DIFF_BYTES + 4,
-        "diff output should be capped near MAX_DIFF_BYTES+1, got {}",
+        truncated,
+        "diff exceeding MAX_DIFF_BYTES must set truncated"
+    );
+    assert!(
+        out.len() <= vibeterm_git::MAX_DIFF_BYTES,
+        "diff output should be capped at MAX_DIFF_BYTES, got {}",
         out.len()
     );
+}
+
+#[tokio::test]
+async fn repo_common_root_returns_main_repo_from_linked_worktree() {
+    if !git_available() {
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    init_repo(&repo);
+
+    let wt = tmp.path().join("wt-linked");
+    add_worktree(
+        &repo,
+        &wt,
+        BranchSpec::NewFromHead {
+            branch: "linked-root-test".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let root = vibeterm_git::repo_common_root(&wt).await.unwrap();
+    assert_eq!(
+        root.canonicalize().unwrap(),
+        repo.canonicalize().unwrap(),
+        "repo_common_root on linked worktree must return main repo root"
+    );
+}
+
+#[tokio::test]
+async fn diff_invalid_utf8_near_limit_not_falsely_truncated() {
+    if !git_available() {
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    init_repo(&repo);
+
+    // 写入小体积非 UTF-8 字节(from_utf8_lossy 会把单字节扩展成 3 字节 U+FFFD),确认不误判截断。
+    let mut bad = Vec::with_capacity(4096);
+    bad.extend_from_slice(b"line1\n");
+    bad.resize(4096, 0xFF);
+    std::fs::write(repo.join("README.md"), &bad).unwrap();
+
+    let (_out, truncated) = vibeterm_git::diff(&repo, &vibeterm_git::DiffSource::Unstaged)
+        .await
+        .unwrap();
+    assert!(!truncated, "small invalid-UTF8 diff must not be truncated");
 }

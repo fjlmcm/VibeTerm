@@ -16,7 +16,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use vibeterm_pty::sinks::MpscSink;
-use vibeterm_pty::{SpawnOpts, Terminal};
+use vibeterm_pty::{ChunkSink, ExitInfo, SpawnOpts, Terminal};
 
 fn opts(script: &str) -> SpawnOpts {
     SpawnOpts {
@@ -143,4 +143,147 @@ fn remove_sink_stops_receiving_new_chunks() {
         !s2.contains("AFTER_DETACH"),
         "sink2 detach 后仍收到新 chunk — 多 sink 隔离失败"
     );
+}
+
+#[test]
+fn panicking_sink_does_not_abort_other_sinks_or_finish() {
+    struct PanickingSink;
+    impl ChunkSink for PanickingSink {
+        fn push(&self, _chunk: Vec<u8>) {
+            panic!("boom in push");
+        }
+        fn finish(&self, _info: ExitInfo) {
+            panic!("boom in finish");
+        }
+    }
+
+    struct HealthySink {
+        data_tx: mpsc::Sender<Vec<u8>>,
+        done_tx: mpsc::Sender<ExitInfo>,
+    }
+    impl ChunkSink for HealthySink {
+        fn push(&self, chunk: Vec<u8>) {
+            let _ = self.data_tx.send(chunk);
+        }
+        fn finish(&self, info: ExitInfo) {
+            let _ = self.done_tx.send(info);
+        }
+    }
+
+    let (data_tx, data_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+
+    // 初始 sink 就会在每次 push 与 finish panic, 读线程不得中断或跳过 child.wait()
+    let terminal =
+        Terminal::spawn(opts("sleep 0.1; echo SURVIVED; exit 0"), PanickingSink).expect("spawn");
+    terminal.add_sink(HealthySink { data_tx, done_tx });
+
+    let out = drain_until(&data_rx, "SURVIVED", Duration::from_secs(3));
+    assert!(out.contains("SURVIVED"), "健康 sink 必须继续收到输出");
+    let info = done_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("健康 sink 必须收到 finish");
+    assert_eq!(info.exit_code, Some(0));
+}
+
+#[test]
+fn add_sink_after_eof_delivers_history_and_finish_immediately() {
+    struct CaptureSink {
+        data_tx: mpsc::Sender<Vec<u8>>,
+        done_tx: mpsc::Sender<ExitInfo>,
+    }
+    impl ChunkSink for CaptureSink {
+        fn push(&self, chunk: Vec<u8>) {
+            let _ = self.data_tx.send(chunk);
+        }
+        fn finish(&self, info: ExitInfo) {
+            let _ = self.done_tx.send(info);
+        }
+    }
+
+    let (d1_tx, _d1_rx) = mpsc::channel();
+    let (f1_tx, f1_rx) = mpsc::channel();
+    let terminal = Terminal::spawn(
+        opts("echo POST_EOF_HISTORY; exit 7"),
+        CaptureSink {
+            data_tx: d1_tx,
+            done_tx: f1_tx,
+        },
+    )
+    .expect("spawn");
+
+    // 等子进程完全退出并通知完初始 sink
+    let first_info = f1_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("初始 sink 3s 内未收到 finish");
+    assert_eq!(first_info.exit_code, Some(7));
+
+    // EOF 后再 attach 新 sink: 必须立刻回放 scrollback 并送达 finish(ExitInfo)
+    let (d2_tx, d2_rx) = mpsc::channel();
+    let (f2_tx, f2_rx) = mpsc::channel();
+    terminal.add_sink(CaptureSink {
+        data_tx: d2_tx,
+        done_tx: f2_tx,
+    });
+
+    let history = drain_until(&d2_rx, "POST_EOF_HISTORY", Duration::from_millis(200));
+    assert!(
+        history.contains("POST_EOF_HISTORY"),
+        "post-EOF add_sink 应回放 scrollback, got {history:?}"
+    );
+    let late_info = f2_rx
+        .recv_timeout(Duration::from_millis(200))
+        .expect("post-EOF add_sink 必须立即触发 finish");
+    assert_eq!(late_info.exit_code, Some(7));
+}
+
+#[test]
+fn sink_callback_can_call_remove_sink_without_deadlock() {
+    use std::sync::{Arc, OnceLock};
+
+    struct SelfRemovingSink {
+        term: Arc<OnceLock<Arc<Terminal>>>,
+        self_id: Arc<OnceLock<u64>>,
+        seen_tx: mpsc::Sender<()>,
+    }
+    impl ChunkSink for SelfRemovingSink {
+        fn push(&self, _chunk: Vec<u8>) {
+            if let (Some(t), Some(&id)) = (self.term.get(), self.self_id.get()) {
+                t.remove_sink(id);
+                let _ = self.seen_tx.send(());
+            }
+        }
+    }
+
+    let (tx1, _rx1) = mpsc::channel();
+    let terminal = Arc::new(
+        Terminal::spawn(opts("sleep 0.1; echo TRIGGER; sleep 1"), MpscSink::new(tx1))
+            .expect("spawn"),
+    );
+
+    let term_slot = Arc::new(OnceLock::new());
+    let id_slot = Arc::new(OnceLock::new());
+    let (seen_tx, seen_rx) = mpsc::channel();
+
+    let _ = term_slot.set(terminal.clone());
+    let id = terminal.add_sink(SelfRemovingSink {
+        term: term_slot,
+        self_id: id_slot.clone(),
+        seen_tx,
+    });
+    let _ = id_slot.set(id);
+
+    seen_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("在 push 回调中调用 remove_sink 不应死锁");
+}
+
+#[test]
+fn resize_clamps_huge_dimensions() {
+    let (tx, _rx) = mpsc::channel();
+    let terminal = Terminal::spawn(opts("sleep 2"), MpscSink::new(tx)).expect("spawn");
+    terminal.resize(0, 0).expect("zero resize is noop");
+    assert_eq!(terminal.size(), (0, 0));
+    terminal.resize(5000, 60000).expect("clamped resize ok");
+    assert_eq!(terminal.size(), (1000, 1000));
 }

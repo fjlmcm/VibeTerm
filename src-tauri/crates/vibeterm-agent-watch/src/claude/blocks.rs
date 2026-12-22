@@ -43,8 +43,8 @@ pub struct ActiveBlock {
 }
 
 fn floor_to_hour_ms(ms: i64) -> i64 {
-    let hour_ms = 60 * 60 * 1000;
-    (ms / hour_ms) * hour_ms
+    const HOUR_MS: i64 = 60 * 60 * 1000;
+    ms.div_euclid(HOUR_MS) * HOUR_MS
 }
 
 fn now_ms() -> i64 {
@@ -61,21 +61,18 @@ struct Entry {
     total_tokens: u64,
 }
 
-/// 解析 jsonl 文件, 算当前活跃 5h block. 文件不存在、非普通文件、全空或已过期返回 None.
-/// BufReader 逐行流式读, 不整读进内存(调用方负责大小守门, 见 `active_block_for_cwd`).
+/// 解析 jsonl 文件, 算当前活跃 5h block. 文件不存在、非普通文件(含 symlink)、超限(`JSONL_MAX_BYTES`)、全空或已过期返回 None.
+/// BufReader 逐行流式读, 不整读进内存.
 pub fn active_block_for_file(path: &Path) -> Option<ActiveBlock> {
     active_block_for_file_at(path, now_ms())
 }
 
 fn active_block_for_file_at(path: &Path, now: i64) -> Option<ActiveBlock> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    if !meta.file_type().is_file() {
-        return None;
-    }
-    let mut reader = BufReader::new(std::fs::File::open(path).ok()?);
+    let (file, _) = crate::open_regular_readonly(path, JSONL_MAX_BYTES)?;
+    let mut reader = BufReader::new(file);
     let mut buf = Vec::with_capacity(8192);
     let mut entries: Vec<Entry> = Vec::new();
-    while let Ok(Some(oversized)) =
+    while let Ok(Some((_, oversized))) =
         crate::read_bounded_line(&mut reader, &mut buf, crate::MAX_LINE_BYTES)
     {
         if oversized {
@@ -83,13 +80,16 @@ fn active_block_for_file_at(path: &Path, now: i64) -> Option<ActiveBlock> {
         }
         let line = String::from_utf8_lossy(&buf);
         let trimmed = line.trim();
-        if !trimmed.starts_with('{') || !trimmed.contains("\"type\":\"assistant\"") {
+        if !trimmed.starts_with('{') || !trimmed.contains("\"assistant\"") {
             continue;
         }
         let v: serde_json::Value = match serde_json::from_str(trimmed) {
             Ok(v) => v,
             Err(_) => continue,
         };
+        if v.get("type").and_then(|t| t.as_str()) != Some("assistant") {
+            continue;
+        }
         let Some(ts) = v.get("timestamp").and_then(|t| t.as_str()).or_else(|| {
             v.get("message")
                 .and_then(|m| m.get("timestamp"))
@@ -124,7 +124,10 @@ fn active_block_for_file_at(path: &Path, now: i64) -> Option<ActiveBlock> {
             .unwrap_or(0);
         entries.push(Entry {
             ts_ms,
-            total_tokens: input + cache_creation + cache_read + output,
+            total_tokens: input
+                .saturating_add(cache_creation)
+                .saturating_add(cache_read)
+                .saturating_add(output),
         });
     }
     if entries.is_empty() {
@@ -153,7 +156,7 @@ fn active_block_for_file_at(path: &Path, now: i64) -> Option<ActiveBlock> {
             }
         }
         current_last = e.ts_ms;
-        current_tokens += e.total_tokens;
+        current_tokens = current_tokens.saturating_add(e.total_tokens);
         current_entries.push((e.ts_ms, e.total_tokens));
     }
 
@@ -170,14 +173,16 @@ fn active_block_for_file_at(path: &Path, now: i64) -> Option<ActiveBlock> {
     } else {
         0.0
     };
-    // 最近 N=10 条 entry — 时间跨度从第一条到最后一条
+    // 最近 N=10 条 entry — 时间跨度下限 1000ms, 防止相邻毫秒事件把 burn rate 放大 60000 倍
     let recent_n = current_entries.len().min(10);
     let recent_slice = &current_entries[current_entries.len() - recent_n..];
     let recent = if recent_n >= 2 {
         let first_ts = recent_slice.first().map(|(t, _)| *t).unwrap_or(0);
         let last_ts = recent_slice.last().map(|(t, _)| *t).unwrap_or(0);
-        let span_min = ((last_ts - first_ts).max(1) as f64) / 60_000.0;
-        let tokens_sum: u64 = recent_slice.iter().map(|(_, t)| t).sum();
+        let span_min = ((last_ts - first_ts).max(1_000) as f64) / 60_000.0;
+        let tokens_sum: u64 = recent_slice
+            .iter()
+            .fold(0u64, |acc, (_, t)| acc.saturating_add(*t));
         if span_min > 0.0 {
             tokens_sum as f64 / span_min
         } else {
@@ -232,7 +237,17 @@ pub(crate) fn chrono_parse_iso(s: &str) -> Option<i64> {
     {
         return None;
     }
-    if !bytes[0..4].iter().all(u8::is_ascii_digit) {
+    if ![
+        &bytes[0..4],
+        &bytes[5..7],
+        &bytes[8..10],
+        &bytes[11..13],
+        &bytes[14..16],
+        &bytes[17..19],
+    ]
+    .iter()
+    .all(|part| part.iter().all(u8::is_ascii_digit))
+    {
         return None;
     }
     let year: i64 = std::str::from_utf8(&bytes[0..4]).ok()?.parse().ok()?;
@@ -258,6 +273,9 @@ pub(crate) fn chrono_parse_iso(s: &str) -> Option<i64> {
         let start = idx;
         while idx < bytes.len() && bytes[idx].is_ascii_digit() {
             idx += 1;
+        }
+        if idx == start {
+            return None;
         }
         // 取前 3 位作 ms
         let frac_str = &s[start..idx];
@@ -414,5 +432,30 @@ mod tests {
             active_block_for_file_at(&tmp, now_expired).is_none(),
             "expired 5h block must return None"
         );
+    }
+
+    #[test]
+    fn iso_rejects_signed_digits_floor_handles_negative_and_burn_rate_clamps_span() {
+        // 拒绝带 `+` 前缀的数字字段与空小数点
+        assert!(chrono_parse_iso("2026-+1-01T00:00:00Z").is_none());
+        assert!(chrono_parse_iso("2026-01-+1T00:00:00Z").is_none());
+        assert!(chrono_parse_iso("2026-01-01T+1:00:00Z").is_none());
+        assert!(chrono_parse_iso("2026-01-01T00:00:00.Z").is_none());
+        // div_euclid 负数向下取整到整点
+        assert_eq!(floor_to_hour_ms(-1), -3_600_000);
+
+        // 带空格 JSON 仍可解析, 且同毫秒两条事件 burn rate 受 1000ms 下限约束不爆表
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl = r#"{ "type" : "assistant", "timestamp": "2026-05-27T15:00:00.000Z", "usage": {"input_tokens": 10, "output_tokens": 0} }
+{ "type" : "assistant", "timestamp": "2026-05-27T15:00:00.000Z", "usage": {"input_tokens": 10, "output_tokens": 0} }
+"#;
+        let tmp = dir.path().join("spaced.jsonl");
+        std::fs::write(&tmp, jsonl).unwrap();
+        let now = chrono_parse_iso("2026-05-27T15:10:00.000Z").unwrap();
+        let blk = active_block_for_file_at(&tmp, now).expect("spaced jsonl should parse");
+        assert_eq!(blk.tokens_used, 20);
+        // 20 tokens / (1000ms / 60000ms) = 1200 tokens/min (而非 1,200,000)
+        assert!((blk.tokens_per_min_recent - 1200.0).abs() < 1.0);
+        assert_eq!(blk.burn_rate_level, "normal");
     }
 }

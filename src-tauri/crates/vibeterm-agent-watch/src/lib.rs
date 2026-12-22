@@ -22,12 +22,50 @@ pub mod codex;
 /// 单行字节硬上限 (4MB): 跳过超长畸形行(防 OOM), 但继续扫后续行不中断。
 pub(crate) const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 
+/// 反序列化兜底: 字段缺失或显式为 `null` 时回退 `T::default()`,
+/// 防止上游 JSONL / usage_cache 某数值或布尔字段为 null 导致整行丢弃。
+pub(crate) fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// 安全只读打开常规文件并校验大小上限(防 symlink TOCTOU 与 FIFO 阻塞)。
+///
+/// 1. `symlink_metadata` 快速拒绝 symlink / 目录 / FIFO / 超限文件;
+/// 2. Unix 用 `O_NOFOLLOW | O_NONBLOCK` 打开, 堵住 open 前后的 symlink 替换与 FIFO 挂起窗口;
+/// 3. 打开后对 fd 再做 `file.metadata()` 验证 `is_file() && len <= max_bytes`。
+pub(crate) fn open_regular_readonly(
+    path: &std::path::Path,
+    max_bytes: u64,
+) -> Option<(std::fs::File, u64)> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(path).ok()?;
+    let fmeta = file.metadata().ok()?;
+    if !fmeta.file_type().is_file() || fmeta.len() > max_bytes {
+        return None;
+    }
+    Some((file, fmeta.len()))
+}
+
 /// 从 `BufRead` 读取单行原始字节存入 `buf`(复用缓冲区, 避免每行堆分配)。
 ///
 /// 返回:
 /// - `Ok(None)` = EOF
-/// - `Ok(Some(false))` = 正常完整行(长度 ≤ `max_bytes`), 内容在 `buf` 中
-/// - `Ok(Some(true))` = 单行超过 `max_bytes`, 已丢弃至下一个 `\n` 或 EOF(`buf` 已清空)
+/// - `Ok(Some((consumed, false)))` = 正常完整行(长度 ≤ `max_bytes`), `consumed` 为实际消费字节数, 内容在 `buf` 中
+/// - `Ok(Some((consumed, true)))` = 单行超过 `max_bytes`, 已消费并丢弃 `consumed` 字节至下一个 `\n` 或 EOF(`buf` 已清空)
 ///
 /// 与 `BufRead::lines()` 不同: 永不因单行含非法 UTF-8 字节而中止后续行迭代,
 /// 也永不为超长畸形行分配超过 `max_bytes` 的内存。
@@ -35,10 +73,10 @@ pub(crate) fn read_bounded_line<R: std::io::BufRead>(
     reader: &mut R,
     buf: &mut Vec<u8>,
     max_bytes: usize,
-) -> std::io::Result<Option<bool>> {
+) -> std::io::Result<Option<(u64, bool)>> {
     buf.clear();
     let mut oversized = false;
-    let mut read_any = false;
+    let mut consumed: u64 = 0;
     loop {
         let chunk = match reader.fill_buf() {
             Ok(c) => c,
@@ -46,9 +84,12 @@ pub(crate) fn read_bounded_line<R: std::io::BufRead>(
             Err(e) => return Err(e),
         };
         if chunk.is_empty() {
-            return Ok(if read_any { Some(oversized) } else { None });
+            return Ok(if consumed > 0 {
+                Some((consumed, oversized))
+            } else {
+                None
+            });
         }
-        read_any = true;
         if let Some(nl) = chunk.iter().position(|&b| b == b'\n') {
             let take = nl + 1;
             if !oversized && buf.len() + take <= max_bytes {
@@ -58,7 +99,8 @@ pub(crate) fn read_bounded_line<R: std::io::BufRead>(
                 buf.clear();
             }
             reader.consume(take);
-            return Ok(Some(oversized));
+            consumed = consumed.saturating_add(take as u64);
+            return Ok(Some((consumed, oversized)));
         }
         let len = chunk.len();
         if !oversized && buf.len() + len <= max_bytes {
@@ -68,6 +110,7 @@ pub(crate) fn read_bounded_line<R: std::io::BufRead>(
             buf.clear();
         }
         reader.consume(len);
+        consumed = consumed.saturating_add(len as u64);
     }
 }
 
@@ -98,6 +141,132 @@ pub(crate) fn wait_for_dir<T>(
     true
 }
 
+#[cfg(unix)]
+#[derive(PartialEq, Eq)]
+struct DirIdentity(u64, u64);
+
+#[cfg(not(unix))]
+#[derive(PartialEq, Eq)]
+struct DirIdentity;
+
+fn dir_identity(path: &std::path::Path) -> Option<DirIdentity> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_dir() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(DirIdentity(meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        Some(DirIdentity)
+    }
+}
+
+/// 启动目录监听线程(三处 watcher 共用):
+/// - 每 2s `recv_timeout` 轮询检查 `tx.is_closed()`, 避免接收端关闭后线程永久挂死;
+/// - 若 `watch_dir` 被删除或删除后重建(含 Unix inode 替换), 自动跳出并重新等待与挂接 watcher;
+/// - 收到相关事件后按 `debounce` 合并重读并通过 `tx` 推送。
+pub(crate) fn spawn_dir_watcher<T, FRel, FRead>(
+    label: &'static str,
+    watch_dir: std::path::PathBuf,
+    mode: notify::RecursiveMode,
+    debounce: std::time::Duration,
+    tx: tokio::sync::mpsc::UnboundedSender<T>,
+    is_relevant: FRel,
+    read: FRead,
+) where
+    T: Send + 'static,
+    FRel: Fn(&notify::Result<notify::Event>) -> bool + Send + 'static,
+    FRead: Fn() -> T + Send + 'static,
+{
+    use notify::Watcher;
+
+    std::thread::spawn(move || {
+        let mut first_attach = true;
+        let mut existed_initially = watch_dir.is_dir();
+        loop {
+            if !wait_for_dir(&watch_dir, &tx) {
+                return;
+            }
+            let attached_id = dir_identity(&watch_dir);
+            let (n_tx, n_rx) = std::sync::mpsc::channel::<notify::Result<notify::Event>>();
+            let mut watcher = match notify::recommended_watcher(n_tx) {
+                Ok(w) => w,
+                Err(e) => {
+                    tracing::warn!("{label}: watcher init failed: {e}");
+                    return;
+                }
+            };
+            if let Err(e) = watcher.watch(&watch_dir, mode) {
+                tracing::warn!("{label}: watch {} failed: {e}", watch_dir.display());
+                if tx.is_closed() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                continue;
+            }
+            tracing::info!("{label}: watching {}", watch_dir.display());
+            if (!first_attach || !existed_initially) && tx.send(read()).is_err() {
+                return;
+            }
+            first_attach = false;
+            existed_initially = true;
+
+            loop {
+                let first = match n_rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                    Ok(r) => r,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if tx.is_closed() {
+                            return;
+                        }
+                        if dir_identity(&watch_dir) != attached_id {
+                            tracing::info!(
+                                "{label}: watch dir {} replaced/removed, re-watching",
+                                watch_dir.display()
+                            );
+                            if tx.send(read()).is_err() {
+                                return;
+                            }
+                            break;
+                        }
+                        continue;
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                };
+                if tx.is_closed() {
+                    return;
+                }
+                if !is_relevant(&first) {
+                    if dir_identity(&watch_dir) != attached_id {
+                        if tx.send(read()).is_err() {
+                            return;
+                        }
+                        break;
+                    }
+                    continue;
+                }
+                let deadline = std::time::Instant::now() + debounce;
+                while let Some(remaining) =
+                    deadline.checked_duration_since(std::time::Instant::now())
+                {
+                    if n_rx.recv_timeout(remaining).is_err() {
+                        break;
+                    }
+                }
+                if tx.send(read()).is_err() {
+                    return;
+                }
+                if dir_identity(&watch_dir) != attached_id {
+                    break;
+                }
+            }
+        }
+    });
+}
+
 // ---- Claude ----
 
 /// `~/.claude/usage_cache.json` 完整反序列化结构
@@ -116,13 +285,16 @@ pub struct UsageCache {
 #[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
 pub struct QuotaWindow {
     /// 0..=100, 服务端给的已用百分比
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub utilization: f64,
     /// ISO8601 (UTC); 注意 Claude 文件里可能是 null
+    #[serde(default)]
     pub resets_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, specta::Type)]
 pub struct ExtraUsage {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub is_enabled: bool,
     pub monthly_limit: Option<f64>,
     pub used_credits: Option<f64>,
@@ -195,6 +367,7 @@ pub struct CodexSnapshot {
 
 #[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
 pub struct RateLimit {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub used_percent: f64,
     /// 窗口长度 (分钟) — 10080 = 7 天, 300 = 5 小时.
     /// 上游 Codex 协议是 Option (free 计划 / 新模型常为 null), 必须容错:
@@ -212,7 +385,7 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
-    fn read_bounded_line_skips_oversized_and_preserves_subsequent_lines() {
+    fn read_bounded_line_skips_oversized_and_reports_consumed_bytes() {
         let mut data = Vec::new();
         data.extend_from_slice(b"first\n");
         data.extend_from_slice(&[b'x'; 128]);
@@ -225,32 +398,59 @@ mod tests {
 
         assert_eq!(
             read_bounded_line(&mut reader, &mut buf, 32).unwrap(),
-            Some(false)
+            Some((6, false))
         );
         assert_eq!(buf, b"first\n");
 
-        // 129-byte line > 32-byte cap → skipped, buf empty
+        // 129-byte line > 32-byte cap → skipped, buf empty, consumed == 129
         assert_eq!(
             read_bounded_line(&mut reader, &mut buf, 32).unwrap(),
-            Some(true)
+            Some((129, true))
         );
         assert!(buf.is_empty());
 
         // Invalid UTF-8 line still returned cleanly without aborting iteration
         assert_eq!(
             read_bounded_line(&mut reader, &mut buf, 32).unwrap(),
-            Some(false)
+            Some((10, false))
         );
         assert_eq!(buf, b"bad\xFF\xFEutf8\n");
 
         // Final line without trailing newline
         assert_eq!(
             read_bounded_line(&mut reader, &mut buf, 32).unwrap(),
-            Some(false)
+            Some((4, false))
         );
         assert_eq!(buf, b"last");
 
         // EOF
         assert_eq!(read_bounded_line(&mut reader, &mut buf, 32).unwrap(), None);
+    }
+
+    #[test]
+    fn open_regular_readonly_enforces_size_and_rejects_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let ok = dir.path().join("ok.txt");
+        std::fs::write(&ok, b"hello").unwrap();
+        let (_, len) = open_regular_readonly(&ok, 10).expect("small regular file");
+        assert_eq!(len, 5);
+        assert!(
+            open_regular_readonly(&ok, 4).is_none(),
+            "oversized file must be rejected"
+        );
+        assert!(
+            open_regular_readonly(dir.path(), 100).is_none(),
+            "dir must be rejected"
+        );
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.txt");
+            std::os::unix::fs::symlink(&ok, &link).unwrap();
+            assert!(
+                open_regular_readonly(&link, 100).is_none(),
+                "symlink must be rejected"
+            );
+        }
     }
 }

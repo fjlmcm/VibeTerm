@@ -35,12 +35,22 @@ fn evicts_oldest_when_count_exceeds_cap() {
     let before = std::fs::read_dir(dir.path()).unwrap().count();
     assert_eq!(before, CLIPBOARD_IMAGES_MAX_COUNT);
 
-    // 再加一张 → 应淘汰最旧(0.png),保持总数 == MAX_COUNT
+    // 再加一张 → 应淘汰最旧(0.png),保持总数 == MAX_COUNT(不含标记文件)
     let new_path = save_clipboard_image_in(dir.path(), b"NEW", 9_999).expect("save");
-    let after_count = std::fs::read_dir(dir.path()).unwrap().count();
+    let after_count = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("png"))
+        .count();
     assert_eq!(after_count, CLIPBOARD_IMAGES_MAX_COUNT);
     assert!(new_path.exists());
     assert!(!dir.path().join("0.png").exists(), "最旧的应被淘汰");
+    assert!(
+        dir.path()
+            .join(vibeterm_config::CLIPBOARD_IMAGES_MARKER)
+            .is_file(),
+        "写盘后必须写入标记文件"
+    );
 }
 
 #[test]
@@ -108,13 +118,16 @@ max_count = 10
 #[test]
 fn save_with_custom_caps_respects_injected_limits() {
     let dir = tempfile::tempdir().expect("tmpdir");
-    // 注入超严苛 caps:max_count = 1,新文件必须淘汰所有旧的
+    // 注入超严苛 caps:max_count = 1,新文件必须淘汰所有旧 VibeTerm 图片,但不碰非 VibeTerm 用户图片
     for i in 0..3 {
-        let p = dir.path().join(format!("old_{i}.png"));
+        let p = dir.path().join(format!("{i}.png"));
         std::fs::write(&p, b"x").unwrap();
         let mt = filetime::FileTime::from_unix_time(i as i64 + 1, 0);
         filetime::set_file_mtime(&p, mt).unwrap();
     }
+    let user_photo = dir.path().join("user_photo.png");
+    std::fs::write(&user_photo, b"precious").unwrap();
+
     let new_path = save_clipboard_image_in_with_caps(
         dir.path(),
         b"NEW",
@@ -123,13 +136,18 @@ fn save_with_custom_caps_respects_injected_limits() {
         100 * 1024,
     )
     .expect("save");
-    let pngs: Vec<_> = std::fs::read_dir(dir.path())
+    let vt_pngs: Vec<_> = std::fs::read_dir(dir.path())
         .unwrap()
         .filter_map(|e| e.ok())
-        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("png"))
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(vibeterm_config::is_vibeterm_clipboard_image_name)
+        })
         .collect();
-    assert_eq!(pngs.len(), 1, "max_count=1 应只剩一个文件");
+    assert_eq!(vt_pngs.len(), 1, "max_count=1 应只剩一个 VibeTerm 图片");
     assert!(new_path.exists());
+    assert!(user_photo.exists(), "非 VibeTerm 命名文件不得被误删");
 }
 
 // 让旧 ClipboardImagesSection 直接构造 → save 端到端
@@ -155,8 +173,8 @@ fn enforce_caps_separately_evicts_to_limits() {
     let dir = tempfile::tempdir().expect("tmpdir");
     let bytes = vec![0u8; 1024];
     for i in 0..5 {
-        let p = dir.path().join(format!("file_{i}.png"));
-        std::fs::write(&p, &bytes).unwrap();
+        let p = dir.path().join(format!("{i:016x}.png"));
+        save_clipboard_image_at(&p, &bytes).unwrap();
         let mt = filetime::FileTime::from_unix_time(i as i64 + 1, 0);
         filetime::set_file_mtime(&p, mt).unwrap();
     }
@@ -168,8 +186,56 @@ fn enforce_caps_separately_evicts_to_limits() {
         .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("png"))
         .collect();
     assert_eq!(remaining.len(), 3);
-    assert!(!dir.path().join("file_0.png").exists(), "最旧的应被淘汰");
-    assert!(!dir.path().join("file_1.png").exists());
+    assert!(
+        !dir.path().join(format!("{:016x}.png", 0)).exists(),
+        "最旧的应被淘汰"
+    );
+    assert!(!dir.path().join(format!("{:016x}.png", 1)).exists());
+}
+
+#[test]
+fn unmarked_dir_refuses_evict_and_clear() {
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let p = dir.path().join("0123456789abcdef.png");
+    std::fs::write(&p, b"keep").unwrap();
+    assert_eq!(enforce_clipboard_images_caps(dir.path(), 0, 0).unwrap(), 0);
+    assert_eq!(
+        vibeterm_config::clear_clipboard_images_in(dir.path()).unwrap(),
+        0
+    );
+    assert!(p.exists(), "未标记目录绝不删除任何文件");
+}
+
+#[cfg(unix)]
+#[test]
+fn clear_and_save_never_follow_or_delete_symlinks() {
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let outside = tempfile::tempdir().expect("outside");
+    let secret = outside.path().join("secret.png");
+    std::fs::write(&secret, b"ORIGINAL").unwrap();
+
+    // 先写一张正常图片触发标记文件
+    let real_img = dir.path().join("0123456789abcdef.png");
+    save_clipboard_image_at(&real_img, b"IMG").unwrap();
+
+    // 在缓存目录里放一个符号链接指向外部文件
+    let sym = dir.path().join("fedcba9876543210.png");
+    std::os::unix::fs::symlink(&secret, &sym).unwrap();
+
+    // save_clipboard_image_at 走 atomic_write 替换链接本身,绝不改写外部目标
+    let sym2 = dir.path().join("1234567890abcdef.png");
+    std::os::unix::fs::symlink(&secret, &sym2).unwrap();
+    save_clipboard_image_at(&sym2, b"REPLACED").unwrap();
+    assert_eq!(std::fs::read(&secret).unwrap(), b"ORIGINAL");
+
+    // clear 只删普通 VibeTerm 图片,不删符号链接也不删用户文件
+    let user = dir.path().join("vacation.png");
+    std::fs::write(&user, b"USER").unwrap();
+    let removed = vibeterm_config::clear_clipboard_images_in(dir.path()).unwrap();
+    assert_eq!(removed, 2, "仅删除 real_img 与 sym2(已原子替换为普通文件)");
+    assert!(sym.symlink_metadata().is_ok(), "符号链接不得被删除");
+    assert!(user.exists(), "非 VibeTerm 命名文件不得被删除");
+    assert_eq!(std::fs::read(&secret).unwrap(), b"ORIGINAL");
 }
 
 static CFG_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

@@ -16,11 +16,11 @@ use std::io::{BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use notify::{Event, EventKind, RecursiveMode, Watcher};
+use notify::{Event, EventKind, RecursiveMode};
 use serde::Deserialize;
 use tokio::sync::mpsc;
 
-use crate::ClaudeSession;
+use crate::{deserialize_null_default, ClaudeSession};
 
 const PROJECTS_SUBDIR: &str = "projects";
 
@@ -39,11 +39,19 @@ pub fn projects_root() -> Option<PathBuf> {
 
 /// 把 cwd 编码为 project dir 名,须与 Claude Code 完全一致:**每个非 ASCII 字母数字字符
 /// (`/` `.` `_`、空格、CJK 等)都逐字符替换为 `-`**,大小写保留,连续分隔符不合并。
-/// 编码前剥离尾部路径分隔符(`/` 或 `\`, 保留根目录 `/` 及 Windows 盘符根如 `C:\`)。
+/// 编码前剥离 Windows `\\?\` / `\\?\UNC\` 扩展路径前缀及尾部路径分隔符(`/` 或 `\`, 保留根目录 `/` 及 Windows 盘符根如 `C:\`)。
 /// 例:`/Users/demo/dev/VibeTerm/` → `-Users-demo-dev-VibeTerm`;`/x/jj_upload` → `-x-jj-upload`;
 /// `/x/.claude` → `-x--claude`;`/Users/u/短剧多agent` → `-Users-u----agent`(`短剧多`→`---`)。
 pub fn cwd_to_project_dir(cwd: &str) -> String {
-    let mut s = cwd;
+    let owned: String;
+    let mut s = if let Some(unc) = cwd.strip_prefix(r"\\?\UNC\") {
+        owned = format!(r"\\{unc}");
+        owned.as_str()
+    } else if let Some(rest) = cwd.strip_prefix(r"\\?\") {
+        rest
+    } else {
+        cwd
+    };
     while s.len() > 1 && (s.ends_with('/') || s.ends_with('\\')) {
         if s.len() == 3 && s.as_bytes()[1] == b':' {
             break;
@@ -145,6 +153,8 @@ struct AssistantLine<'a> {
     usage: Option<UsageBlock>,
     #[serde(rename = "sessionId")]
     session_id: Option<String>,
+    // 顶层真实 cwd(无损路径, 优于从 project dir 名反推)
+    cwd: Option<String>,
     // 旧格式: 嵌套在 message.{model, usage}
     message: Option<Message>,
     // 顶层 timestamp (ISO8601) — prompt-cache TTL 算法用
@@ -165,11 +175,11 @@ struct Message {
 
 #[derive(Debug, Deserialize)]
 struct UsageBlock {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     input_tokens: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     cache_creation_input_tokens: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     cache_read_input_tokens: u64,
     /// Anthropic prompt cache 细分 — 5m / 1h 两种 TTL.
     /// 每条 assistant 行只填该 turn 新写入 cache 的 token 数 (cache_creation_input_tokens 总和).
@@ -180,9 +190,9 @@ struct UsageBlock {
 
 #[derive(Debug, Deserialize, Default)]
 struct CacheCreationDetail {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     ephemeral_5m_input_tokens: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     ephemeral_1h_input_tokens: u64,
 }
 
@@ -191,29 +201,22 @@ const ONE_HOUR_MS: i64 = 60 * 60 * 1000;
 
 /// 流式扫 jsonl 找最后一条 type=assistant, 解析 context_tokens + model + session_id +
 /// prompt-cache TTL 到期时刻.
-/// 大文件(> 2MB)从文件尾 seek 读尾部窗口, 避免 200ms/3s 高频重扫 64MB 全文件;
-/// 若尾部 2MB 未命中 assistant 行则扩大至 8MB(或小文件回退全扫)。
+/// 大文件(> 2MB)使用已打开 fd 的 len 做安全尾部 seek, 避免 200ms/3s 高频重扫 64MB 全文件;
+/// 若尾部 2MB 未命中 assistant 行则扩大至 8MB(或并发收缩时回退文件头重扫)。
 fn parse_last_assistant(path: &Path) -> Option<ParsedSession> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    if !meta.file_type().is_file() {
-        return None;
-    }
-    let len = meta.len();
-    let mut file = std::fs::File::open(path).ok()?;
+    let (mut file, len) = crate::open_regular_readonly(path, u64::MAX)?;
     if len <= TAIL_THRESHOLD_BYTES {
         return scan_last_assistant(&mut file, SeekFrom::Start(0), false);
     }
+    let first_offset = len.saturating_sub(TAIL_WINDOW_BYTES);
     if let Some(parsed) =
-        scan_last_assistant(&mut file, SeekFrom::End(-(TAIL_WINDOW_BYTES as i64)), true)
+        scan_last_assistant(&mut file, SeekFrom::Start(first_offset), first_offset > 0)
     {
         return Some(parsed);
     }
     // 末 2MB 全是 tool_result/attachment 等非 assistant 行 → 扩大窗口到 8MB 或整文件
-    if len <= TAIL_BYTES {
-        scan_last_assistant(&mut file, SeekFrom::Start(0), false)
-    } else {
-        scan_last_assistant(&mut file, SeekFrom::End(-(TAIL_BYTES as i64)), true)
-    }
+    let second_offset = len.saturating_sub(TAIL_BYTES);
+    scan_last_assistant(&mut file, SeekFrom::Start(second_offset), second_offset > 0)
 }
 
 fn scan_last_assistant(
@@ -221,17 +224,30 @@ fn scan_last_assistant(
     start: SeekFrom,
     skip_partial_first: bool,
 ) -> Option<ParsedSession> {
-    file.seek(start).ok()?;
+    let mut skip_partial = match file.seek(start) {
+        Ok(_) => skip_partial_first,
+        Err(_) => {
+            file.seek(SeekFrom::Start(0)).ok()?;
+            false
+        }
+    };
     let mut reader = BufReader::new(file);
     let mut buf = Vec::with_capacity(8192);
-    if skip_partial_first {
-        // seek 后首行多半是半行, 丢弃
+    if skip_partial {
+        // seek 后首行多半是半行, 丢弃; 若并发截断导致 seek 越过 EOF, 回退到文件头重扫
         match crate::read_bounded_line(&mut reader, &mut buf, crate::MAX_LINE_BYTES) {
             Ok(Some(_)) => {}
-            _ => return None,
+            Ok(None) => {
+                reader.get_mut().seek(SeekFrom::Start(0)).ok()?;
+                reader = BufReader::new(reader.into_inner());
+                skip_partial = false;
+            }
+            Err(_) => return None,
         }
     }
+    let _ = skip_partial;
     let mut last: Option<ParsedSession> = None;
+    let mut last_cwd: Option<String> = None;
     // 跟踪最后一条写入 5m/1h cache 的 timestamp — TTL 从该时刻起算.
     let mut last_5m_write_ms: Option<i64> = None;
     let mut last_1h_write_ms: Option<i64> = None;
@@ -240,7 +256,7 @@ fn scan_last_assistant(
     // 跟踪最近一次 /effort 命令选定的会话级 effort 模式(含 "ultracode"/"max"). 这是
     // 拿到 ultracode 的唯一途径: ultracode 底层 effort=xhigh, attachment 区分不出.
     let mut last_effort_command: Option<String> = None;
-    while let Ok(Some(oversized)) =
+    while let Ok(Some((_, oversized))) =
         crate::read_bounded_line(&mut reader, &mut buf, crate::MAX_LINE_BYTES)
     {
         if oversized {
@@ -253,7 +269,7 @@ fn scan_last_assistant(
         }
         // attachment(async_hook_response) 行带 Claude hook 回传的 effort 等级,
         // 不是 assistant 行, 单独抽取后跳过 (晚出现的覆盖早的 → 最终拿最新).
-        if trimmed.contains("\"type\":\"attachment\"") {
+        if trimmed.contains("\"attachment\"") && !trimmed.contains("\"assistant\"") {
             if let Some(level) = extract_effort_level(trimmed) {
                 last_effort = Some(level);
             }
@@ -261,14 +277,14 @@ fn scan_last_assistant(
         }
         // /effort 命令回显(user 事件) → 用户选定的会话级 effort 模式. "this session only"
         // 的选择持续整个会话, 故最近一次即当前模式. 唯一能拿到 ultracode 的途径.
-        if trimmed.contains("\"type\":\"user\"") && trimmed.contains("Set effort level to") {
+        if trimmed.contains("\"user\"") && trimmed.contains("Set effort level to") {
             if let Some(level) = extract_effort_command(trimmed) {
                 last_effort_command = Some(level);
             }
             continue;
         }
-        // 快速跳过非 assistant 行 (节省 serde 开销)
-        if !trimmed.contains("\"type\":\"assistant\"") {
+        // 空白无关的快速预检(后续由 serde_json 校验 parsed.line_type == Some("assistant"))
+        if !trimmed.contains("\"assistant\"") {
             continue;
         }
         let parsed: AssistantLine = match serde_json::from_str(trimmed) {
@@ -277,6 +293,9 @@ fn scan_last_assistant(
         };
         if parsed.line_type != Some("assistant") {
             continue;
+        }
+        if let Some(c) = parsed.cwd.filter(|s| !s.is_empty()) {
+            last_cwd = Some(c);
         }
         let model = parsed
             .model
@@ -303,12 +322,15 @@ fn scan_last_assistant(
                 last_1h_write_ms = Some(ts);
             }
         }
-        let ctx =
-            usage.input_tokens + usage.cache_creation_input_tokens + usage.cache_read_input_tokens;
+        let ctx = usage
+            .input_tokens
+            .saturating_add(usage.cache_creation_input_tokens)
+            .saturating_add(usage.cache_read_input_tokens);
         last = Some(ParsedSession {
             model,
             context_tokens: ctx,
-            session_id: parsed.session_id.map(|s| s.to_string()),
+            session_id: parsed.session_id,
+            cwd: last_cwd.clone(),
             cache_5m_until_ms: None,
             cache_1h_until_ms: None,
             effort: None,
@@ -322,6 +344,9 @@ fn scan_last_assistant(
         p.cache_1h_until_ms = last_1h_write_ms.map(|t| t + ONE_HOUR_MS);
         // /effort 命令选定的模式优先(含 ultracode), 回退 attachment 的 effort.level.
         p.effort = last_effort_command.or(last_effort);
+        if p.cwd.is_none() {
+            p.cwd = last_cwd;
+        }
     }
     last
 }
@@ -330,6 +355,7 @@ struct ParsedSession {
     model: Option<String>,
     context_tokens: u64,
     session_id: Option<String>,
+    cwd: Option<String>,
     cache_5m_until_ms: Option<i64>,
     cache_1h_until_ms: Option<i64>,
     effort: Option<String>,
@@ -337,20 +363,32 @@ struct ParsedSession {
     turn_id: Option<String>,
 }
 
-/// 从一行 transcript 里抠出 `"effort":{"level":"<x>"}` 的 level 值.
-/// Claude hook 回传 (attachment.response) 把当前 reasoning effort 等级写进 transcript;
-/// 这里用轻量子串提取, 避免对每条大 attachment 行做完整 serde 解析.
+/// 从一行 transcript 里抠出 `"effort": { "level": "<x>" }` 的 level 值(空白无关)。
 fn extract_effort_level(line: &str) -> Option<String> {
-    const KEY: &str = "\"effort\":{\"level\":\"";
-    let start = line.find(KEY)? + KEY.len();
-    let rest = &line[start..];
-    let end = rest.find('"')?;
-    let level = &rest[..end];
-    if level.is_empty() {
-        None
-    } else {
-        Some(level.to_string())
+    let mut from = 0;
+    while let Some(rel) = line[from..].find("\"effort\"") {
+        let mut rest = line[from + rel + "\"effort\"".len()..].trim_start();
+        if let Some(after_colon) = rest.strip_prefix(':') {
+            rest = after_colon.trim_start();
+            if let Some(after_brace) = rest.strip_prefix('{') {
+                if let Some(lvl_rel) = after_brace.find("\"level\"") {
+                    let after_lvl = after_brace[lvl_rel + "\"level\"".len()..].trim_start();
+                    if let Some(after_c2) = after_lvl.strip_prefix(':') {
+                        let after_c2 = after_c2.trim_start();
+                        if let Some(after_quote) = after_c2.strip_prefix('"') {
+                            let end = after_quote.find('"')?;
+                            let level = &after_quote[..end];
+                            if !level.is_empty() {
+                                return Some(level.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        from += rel + "\"effort\"".len();
     }
+    None
 }
 
 /// 从 `/effort` 命令的回显行抠出用户选定的 effort 模式(low/medium/high/xhigh/max/ultracode).
@@ -410,6 +448,7 @@ fn build_snapshot(path: &Path, project_dir: &str, cwd_hint: Option<&str>) -> Opt
     });
     let project_path = cwd_hint
         .map(|s| s.to_string())
+        .or(parsed.cwd)
         .unwrap_or_else(|| project_dir_to_cwd(project_dir));
     let context_window = parsed
         .model
@@ -506,13 +545,13 @@ pub fn total_tokens_last_24h() -> u64 {
 
 /// 流式扫单个 jsonl 文件, 累加 cutoff_ms 之后的 assistant 行 usage tokens.
 fn scan_file_tokens(fp: &Path, cutoff_ms: i64) -> u64 {
-    let Ok(file) = std::fs::File::open(fp) else {
+    let Some((file, _)) = crate::open_regular_readonly(fp, JSONL_MAX_BYTES) else {
         return 0;
     };
     let mut reader = BufReader::new(file);
     let mut buf = Vec::with_capacity(8192);
     let mut sub: u64 = 0;
-    while let Ok(Some(oversized)) =
+    while let Ok(Some((_, oversized))) =
         crate::read_bounded_line(&mut reader, &mut buf, crate::MAX_LINE_BYTES)
     {
         if oversized {
@@ -520,13 +559,16 @@ fn scan_file_tokens(fp: &Path, cutoff_ms: i64) -> u64 {
         }
         let line = String::from_utf8_lossy(&buf);
         let trimmed = line.trim();
-        if !trimmed.starts_with('{') || !trimmed.contains("\"type\":\"assistant\"") {
+        if !trimmed.starts_with('{') || !trimmed.contains("\"assistant\"") {
             continue;
         }
         let v: serde_json::Value = match serde_json::from_str(trimmed) {
             Ok(v) => v,
             Err(_) => continue,
         };
+        if v.get("type").and_then(|t| t.as_str()) != Some("assistant") {
+            continue;
+        }
         let ts = v.get("timestamp").and_then(|t| t.as_str()).or_else(|| {
             v.get("message")
                 .and_then(|m| m.get("timestamp"))
@@ -551,7 +593,12 @@ fn scan_file_tokens(fp: &Path, cutoff_ms: i64) -> u64 {
                 .and_then(|x| x.as_u64())
                 .unwrap_or(0);
             let output = u.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
-            sub = sub.saturating_add(input + cache_creation + cache_read + output);
+            sub = sub.saturating_add(
+                input
+                    .saturating_add(cache_creation)
+                    .saturating_add(cache_read)
+                    .saturating_add(output),
+            );
         }
     }
     sub
@@ -584,22 +631,34 @@ fn project_dir_for_cwd_in(root: &Path, cwd: &str) -> Option<(PathBuf, String)> {
     if cwd.is_empty() {
         return None;
     }
-    let project_dir_name = cwd_to_project_dir(cwd);
-    if project_dir_name.is_empty() {
-        return None;
-    }
-    let dir = root.join(&project_dir_name);
-    let canon_dir = std::fs::canonicalize(&dir).ok()?;
     let canon_root = std::fs::canonicalize(root).ok()?;
-    if !canon_dir.starts_with(&canon_root) || canon_dir == canon_root {
-        tracing::warn!(
-            "claude project: refusing symlink escape {} → {}",
-            dir.display(),
-            canon_dir.display()
-        );
+    let try_resolve = |candidate_cwd: &str| -> Option<(PathBuf, String)> {
+        let project_dir_name = cwd_to_project_dir(candidate_cwd);
+        if project_dir_name.is_empty() {
+            return None;
+        }
+        let dir = root.join(&project_dir_name);
+        let canon_dir = std::fs::canonicalize(&dir).ok()?;
+        if !canon_dir.starts_with(&canon_root) || canon_dir == canon_root {
+            tracing::warn!(
+                "claude project: refusing symlink escape {} → {}",
+                dir.display(),
+                canon_dir.display()
+            );
+            return None;
+        }
+        Some((canon_dir, project_dir_name))
+    };
+    if let Some(found) = try_resolve(cwd) {
+        return Some(found);
+    }
+    // 原始编码目录不存在时回退 canonicalize(cwd)(例如 macOS /tmp → /private/tmp)
+    let canon_cwd = std::fs::canonicalize(cwd).ok()?;
+    let canon_str = canon_cwd.to_str()?;
+    if canon_str == cwd {
         return None;
     }
-    Some((canon_dir, project_dir_name))
+    try_resolve(canon_str)
 }
 
 /// `<project dir>/<session_id>.jsonl` 的安全路径 —— session_id 必须是纯文件名(防 path 注入)。
@@ -657,55 +716,25 @@ pub fn spawn_watcher(tx: mpsc::UnboundedSender<Option<ClaudeSession>>) {
     let Some(root) = projects_root() else {
         return;
     };
-
-    std::thread::spawn(move || {
-        let existed = root.is_dir();
-        if !crate::wait_for_dir(&root, &tx) {
-            return;
-        }
-        let (n_tx, n_rx) = std::sync::mpsc::channel::<notify::Result<Event>>();
-        let mut watcher = match notify::recommended_watcher(n_tx) {
-            Ok(w) => w,
-            Err(e) => {
-                tracing::warn!("claude project: watcher init failed: {e}");
-                return;
-            }
-        };
-        if let Err(e) = watcher.watch(&root, RecursiveMode::Recursive) {
-            tracing::warn!("claude project: watch failed: {e}");
-            return;
-        }
-        tracing::info!("claude project: watching {}", root.display());
-        if !existed && tx.send(read_once()).is_err() {
-            return;
-        }
-
-        loop {
-            let first = match n_rx.recv() {
-                Ok(r) => r,
-                Err(_) => return,
-            };
-            if !is_relevant(&first) {
-                continue;
-            }
-            // debounce
-            let deadline = std::time::Instant::now() + Duration::from_millis(200);
-            while let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) {
-                if n_rx.recv_timeout(remaining).is_err() {
-                    break;
-                }
-            }
-            let snapshot = find_active_session_file()
-                .and_then(|(path, project_dir, _)| build_snapshot(&path, &project_dir, None));
-            if tx.send(snapshot).is_err() {
-                return;
-            }
-        }
-    });
+    crate::spawn_dir_watcher(
+        "claude project",
+        root,
+        RecursiveMode::Recursive,
+        Duration::from_millis(200),
+        tx,
+        is_relevant,
+        || {
+            find_active_session_file()
+                .and_then(|(path, project_dir, _)| build_snapshot(&path, &project_dir, None))
+        },
+    );
 }
 
 fn is_relevant(ev: &notify::Result<Event>) -> bool {
-    let Ok(ev) = ev else { return false };
+    let Ok(ev) = ev else { return true };
+    if ev.need_rescan() {
+        return true;
+    }
     // 任意 .jsonl 的 Create / Modify / Remove
     let has_jsonl = ev
         .paths
@@ -737,6 +766,46 @@ mod tests {
         assert_eq!(cwd_to_project_dir("/a/b c"), "-a-b-c"); // 空格 → -
         assert_eq!(cwd_to_project_dir("/a/.x/b"), "-a--x-b"); // 隐藏目录:`/.` → `--`
         assert_eq!(cwd_to_project_dir("/a/中文/b"), "-a----b"); // CJK 逐字符 → -
+                                                                // Windows 扩展路径前缀 \\?\ 与 \\?\UNC\ 剥离
+        assert_eq!(
+            cwd_to_project_dir(r"\\?\C:\Users\demo\proj"),
+            "C--Users-demo-proj"
+        );
+        assert_eq!(
+            cwd_to_project_dir(r"\\?\UNC\server\share\proj"),
+            "--server-share-proj"
+        );
+    }
+
+    #[test]
+    fn prefers_jsonl_cwd_and_handles_whitespace_and_canonical_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl = r#"{ "type" : "assistant", "sessionId": "s-cwd", "cwd": "/Users/demo/my-real-proj", "model": "claude-opus-4-7", "usage": {"input_tokens": 50, "cache_read_input_tokens": null, "output_tokens": 5} }
+"#;
+        let tmp = dir.path().join("cwd.jsonl");
+        std::fs::write(&tmp, jsonl).unwrap();
+        // 不传 cwd_hint 时优先用 JSONL 内的无损 cwd, 而非有损的 project_dir_to_cwd
+        let snap = build_snapshot(&tmp, "-Users-demo-my-real-proj", None).unwrap();
+        assert_eq!(snap.project_path, "/Users/demo/my-real-proj");
+        assert_eq!(snap.context_tokens, Some(50));
+
+        // canonicalize fallback: cwd 为 symlink 指向真实目录, 仅真实目录编码存在于 projects root
+        #[cfg(unix)]
+        {
+            let root = tempfile::tempdir().unwrap();
+            let real_cwd = tempfile::tempdir().unwrap();
+            let link_parent = tempfile::tempdir().unwrap();
+            let link_cwd = link_parent.path().join("alias");
+            std::os::unix::fs::symlink(real_cwd.path(), &link_cwd).unwrap();
+
+            let canon_real = std::fs::canonicalize(real_cwd.path()).unwrap();
+            let encoded = cwd_to_project_dir(canon_real.to_str().unwrap());
+            std::fs::create_dir_all(root.path().join(&encoded)).unwrap();
+
+            let (_, name) = project_dir_for_cwd_in(root.path(), link_cwd.to_str().unwrap())
+                .expect("should fall back to canonicalize(cwd)");
+            assert_eq!(name, encoded);
+        }
     }
 
     #[test]

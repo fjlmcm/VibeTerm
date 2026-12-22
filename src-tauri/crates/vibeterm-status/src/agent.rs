@@ -19,7 +19,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// 11 种 agent — 与 Prowl 对齐
+/// 12 种 agent — 与 Prowl 对齐
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentKind {
@@ -113,10 +113,10 @@ pub static AGENT_DEFS: [AgentDef; 12] = [
         &["claude", "claude-code"],
         &["claude"],
         &[
-            r"(?i)no, and tell claude",           // 授权菜单选项 3, 菜单独有, 最稳
-            r"(?i)don't ask again",               // 授权菜单选项 2
-            r"(?i)trust (the files|this folder)", // 首次进目录"信任此文件夹"(实测)
-            r"(?i)continue with this plan\?",     // plan 模式确认
+            r"(?i)\bno, and tell claude\b",      // 授权菜单选项 3, 菜单独有, 最稳
+            r"(?i)\byes, and don't ask again\b", // 授权菜单选项 2(避免正文 "don't ask again" 误报)
+            r"(?i)\btrust (the files|this folder)\b", // 首次进目录"信任此文件夹"(实测)
+            r"(?i)\bcontinue with this plan\?",  // plan 模式确认
         ]
     ),
     // codex 命令审批 UI 未能实测(本机 codex 配置为自动放行命令, 抓不到审批框)。
@@ -125,18 +125,17 @@ pub static AGENT_DEFS: [AgentDef; 12] = [
         AgentKind::Codex,
         &["codex"],
         &["codex"],
-        &[r"\(y/n\)", r"\[y/n\]"]
+        &[r"(?i)\(y/n\)", r"(?i)\[y/n\]"]
     ),
     agent_def!(
         AgentKind::Aider,
         &["aider"],
         &["aider"],
         &[
-            r"(?i)yes/no",
-            r"(?i)\(y\)",
-            r"(?i)\(y\)es",
-            r"(?i)add .* to the chat\?",
-            r"(?i)edit the files\?",
+            r"(?i)\byes/no\b",
+            r"(?i)\(y\)es/\(n\)o|\(y\)es",
+            r"(?i)\badd .* to the chat\?",
+            r"(?i)\bedit the files\?",
         ]
     ),
     // Gemini CLI — Google 官方, 多用 ? 结尾的英文确认 + y/n
@@ -145,10 +144,10 @@ pub static AGENT_DEFS: [AgentDef; 12] = [
         &["gemini"],
         &["gemini"],
         &[
-            r"\(y/n\)",
-            r"\[y/n\]",
-            r"(?i)proceed\?",
-            r"(?i)apply changes\?",
+            r"(?i)\(y/n\)",
+            r"(?i)\[y/n\]",
+            r"(?i)\bproceed\?",
+            r"(?i)\bapply changes\?",
         ]
     ),
     // Cursor CLI / cursor-agent — 关键字只认 cursor-agent(裸 "cursor" 误报高:编辑器路径)
@@ -157,10 +156,10 @@ pub static AGENT_DEFS: [AgentDef; 12] = [
         &["cursor", "cursor-agent"],
         &["cursor-agent"],
         &[
-            r"\(y/n\)",
-            r"\[y/n\]",
-            r"(?i)accept\?",
-            r"(?i)keep changes\?",
+            r"(?i)\(y/n\)",
+            r"(?i)\[y/n\]",
+            r"(?i)\baccept\?",
+            r"(?i)\bkeep changes\?",
         ]
     ),
     // Cline — VSCode 插件 + 独立 CLI 形态
@@ -169,10 +168,10 @@ pub static AGENT_DEFS: [AgentDef; 12] = [
         &["cline"],
         &["cline"],
         &[
-            r"\(y/n\)",
-            r"\[y/n\]",
-            r"(?i)approve\?",
-            r"(?i)proceed with [^.\n]{0,40}\?",
+            r"(?i)\(y/n\)",
+            r"(?i)\[y/n\]",
+            r"(?i)\bapprove\?",
+            r"(?i)\bproceed with [^.\n]{0,40}\?",
         ]
     ),
     // OpenCode — 开源 Claude Code-like
@@ -181,9 +180,9 @@ pub static AGENT_DEFS: [AgentDef; 12] = [
         &["opencode", "open-code"],
         &["opencode"],
         &[
-            r"\(y/n\)",
-            r"\[y/n\]",
-            r"(?i)yes/no",
+            r"(?i)\(y/n\)",
+            r"(?i)\[y/n\]",
+            r"(?i)\byes/no\b",
             r"(?i)\(y\)es",
             r"(?i)\bconfirm\b[^.\n]{0,40}\?",
         ]
@@ -194,10 +193,10 @@ pub static AGENT_DEFS: [AgentDef; 12] = [
         &["copilot", "github-copilot", "ghcs"],
         &["copilot", "ghcs"],
         &[
-            r"\(y/n\)",
-            r"\[y/n\]",
-            r"(?i)select an option",
-            r"(?i)allow this command",
+            r"(?i)\(y/n\)",
+            r"(?i)\[y/n\]",
+            r"(?i)\bselect an option\b",
+            r"(?i)\ballow this command\b",
         ]
     ),
     // Kimi / Moonshot CLI
@@ -205,7 +204,12 @@ pub static AGENT_DEFS: [AgentDef; 12] = [
         AgentKind::Kimi,
         &["kimi"],
         &["kimi"],
-        &[r"\(y/n\)", r"\[y/n\]", r"是否继续", r"是否同意"]
+        &[
+            r"(?i)\(y/n\)",
+            r"(?i)\[y/n\]",
+            r"是否继续[^。！\n]{0,20}[?？]",
+            r"是否同意[^。！\n]{0,20}[?？]",
+        ]
     ),
     // Droid (Factory.ai)
     agent_def!(
@@ -213,10 +217,10 @@ pub static AGENT_DEFS: [AgentDef; 12] = [
         &["droid"],
         &["droid"],
         &[
-            r"\(y/n\)",
-            r"\[y/n\]",
-            r"(?i)approve plan",
-            r"(?i)continue\?",
+            r"(?i)\(y/n\)",
+            r"(?i)\[y/n\]",
+            r"(?i)\bapprove plan\b",
+            r"(?i)\bcontinue\?",
         ]
     ),
     // Amp (Sourcegraph) — "amp" 太泛, 不参与 cmdline 关键字扫描
@@ -225,14 +229,19 @@ pub static AGENT_DEFS: [AgentDef; 12] = [
         &["amp", "amp-local"],
         &[],
         &[
-            r"\(y/n\)",
-            r"\[y/n\]",
+            r"(?i)\(y/n\)",
+            r"(?i)\[y/n\]",
             r"(?i)\(y\)es",
             r"(?i)\b(approve|proceed)\b[^.\n]{0,40}\?",
         ]
     ),
     // Pi — "pi" 太泛(pip/pipx…), 不参与 cmdline 关键字扫描
-    agent_def!(AgentKind::Pi, &["pi"], &[], &[r"\(y/n\)", r"\[y/n\]"]),
+    agent_def!(
+        AgentKind::Pi,
+        &["pi"],
+        &[],
+        &[r"(?i)\(y/n\)", r"(?i)\[y/n\]"]
+    ),
 ];
 
 /// 进程名 → AgentKind(小写比对;从 AGENT_DEFS 派生)
@@ -245,16 +254,17 @@ fn classify(name: &str) -> Option<AgentKind> {
 }
 
 /// Wrapped runtime — 这些 binary 本身不是 agent,但其参数往往包含真正的 agent 命令。
-/// 如 `node /usr/local/bin/claude` 应识别为 claude。
+/// 如 `node /usr/local/bin/claude`、`python3.12 /path/aider` 应识别为对应 agent。
 /// cmd / powershell / pwsh:Windows 上 npm shim(claude.cmd)经它们二跳启动。
 fn is_wrapper(name: &str) -> bool {
-    matches!(
-        name.to_lowercase().as_str(),
+    let lower = name.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
         "node"
             | "deno"
             | "bun"
             | "python"
-            | "python3"
+            | "pythonw"
             | "ruby"
             | "npx"
             | "pnpx"
@@ -262,13 +272,25 @@ fn is_wrapper(name: &str) -> bool {
             | "cmd"
             | "powershell"
             | "pwsh"
-    )
+    ) {
+        return true;
+    }
+    // 兼容带版本号的 Python: python3 / python3.11 / python3.12 / pythonw3.13 等
+    if let Some(ver) = lower
+        .strip_prefix("pythonw")
+        .or_else(|| lower.strip_prefix("python"))
+    {
+        return !ver.is_empty()
+            && ver.as_bytes()[0].is_ascii_digit()
+            && ver.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+    }
+    false
 }
 
 /// 从命令行 token 提取候选 agent 名(去引号、去 path、去扩展名、去 --flag)。
 /// Windows 形态一并处理:反斜杠路径、`"C:\…\claude.exe"` 引号、.exe/.cmd/.bat/.ps1。
 fn token_to_name(token: &str) -> Option<String> {
-    let trimmed = token.trim().trim_matches('"');
+    let trimmed = token.trim().trim_matches(|c| c == '"' || c == '\'');
     if trimmed.starts_with('-') || trimmed.is_empty() {
         return None;
     }
@@ -337,11 +359,55 @@ impl ProcessTable {
     }
 }
 
-/// `kw` 是否在 cmdline(已 lowercase)里作为**路径 basename 或独立 token**出现:
-/// 左边界须为 `/`、`\`(Windows 路径)、引号、空白或字符串开头;
-/// 右边界须为字符串结尾、空白、`/`、`\`、引号、`.`、`-`、`)`、`:`。
-/// 这样命中真正的二进制调用(`/opt/homebrew/bin/codex`、`node codex`、`node c:\…\claude-code\cli.js`),
-/// 排除 `~/.codex/...` 点目录路径(前缀是 `.`)以及 `codexify` 等前缀粘连词。
+/// 返回包含字节偏移 `idx` 的当前命令行 token 范围(去掉包裹引号)。
+fn token_bounds_at(hay: &str, idx: usize) -> (usize, usize) {
+    let bytes = hay.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end] != quote {
+                end += 1;
+            }
+            if idx >= i && idx <= end {
+                return (start, end);
+            }
+            i = if end < bytes.len() { end + 1 } else { end };
+        } else {
+            let start = i;
+            let mut end = start;
+            while end < bytes.len() && !bytes[end].is_ascii_whitespace() {
+                end += 1;
+            }
+            if idx >= start && idx < end {
+                return (start, end);
+            }
+            i = end;
+        }
+    }
+    (0, hay.len())
+}
+
+/// 路径前缀中是否包含 `node_modules` 或 `bin` 段(npm/bin 安装布局)。
+fn has_pkg_or_bin_segment(prefix: &str) -> bool {
+    prefix
+        .split(['/', '\\'])
+        .any(|seg| seg == "node_modules" || seg == "bin")
+}
+
+/// `kw` 是否在 cmdline(已 lowercase)里作为**可执行/脚本文件名、独立 token、或 `node_modules`/`bin` 下的包名**出现:
+/// - 左边界须为 `/`、`\`、引号、空白或字符串开头(排除 `~/.codex` 点目录与前缀粘连词 `xcodex`);
+/// - 右边界须为 token 末尾、`/`、`\`、`.`、`-`、`)`、`:`(排除 `codexify`/`claudebot`);
+/// - 若 `kw` 落在父目录段(同 token 内后方仍有 `/` 或 `\`), 仅当该 token 前缀含 `node_modules` 或 `bin` 段时放行,
+///   防止 `node ~/dev/claude-tools/server.js` 这类无关项目路径误报为 agent。
 fn mentions_binary(hay: &str, kw: &str) -> bool {
     let mut from = 0;
     while let Some(rel) = hay[from..].find(kw) {
@@ -352,13 +418,19 @@ fn mentions_binary(hay: &str, kw: &str) -> bool {
                 Some('/' | '\\' | '"' | '\'' | ' ' | '\t')
             );
         let end = idx + kw.len();
-        let after_ok = end == hay.len()
-            || matches!(
-                hay[end..].chars().next(),
-                Some(' ' | '\t' | '/' | '\\' | '"' | '\'' | '.' | '-' | ')' | ':')
-            );
+        let next_char = hay[end..].chars().next();
+        let after_ok = matches!(
+            next_char,
+            None | Some(' ' | '\t' | '/' | '\\' | '"' | '\'' | '.' | '-' | ')' | ':')
+        );
         if before_ok && after_ok {
-            return true;
+            let (tok_start, tok_end) = token_bounds_at(hay, idx);
+            let prefix = &hay[tok_start.min(idx)..idx];
+            let suffix = &hay[end..tok_end.max(end)];
+            let in_basename = !suffix.contains('/') && !suffix.contains('\\');
+            if in_basename || has_pkg_or_bin_segment(prefix) {
+                return true;
+            }
         }
         from = idx + kw.len();
     }
@@ -372,12 +444,27 @@ fn has_win_exec_ext(token: &str) -> bool {
         .any(|ext| lower.ends_with(ext))
 }
 
-/// 拆分 cmdline 为 `(argv0, rest)`，兼容引号路径与未加引号的 Windows 含空格可执行路径
-/// (如 `C:\Program Files\nodejs\node.exe ...`)。
+fn is_standard_unix_bin_path(tok: &str) -> bool {
+    [
+        "/bin/",
+        "/sbin/",
+        "/usr/bin/",
+        "/usr/sbin/",
+        "/usr/local/bin/",
+        "/opt/homebrew/bin/",
+    ]
+    .iter()
+    .any(|p| tok.starts_with(p))
+}
+
+/// 拆分 cmdline 为 `(argv0, rest)`，兼容:
+/// 1. 单/双引号包裹路径;
+/// 2. 未加引号的 Windows 含空格可执行路径(按 `[.exe, .cmd, .bat, .ps1]` 最早匹配位置, 而非固定后缀顺序);
+/// 3. 未加引号的 Unix 含空格可执行路径(如 `/Users/John Doe/.local/bin/claude --flag`)。
 fn split_argv0(cmd: &str) -> (&str, &str) {
     let trimmed = cmd.trim_start();
-    if let Some(after_open) = trimmed.strip_prefix('"') {
-        if let Some(close) = after_open.find('"') {
+    if let Some(quote) = trimmed.chars().next().filter(|&c| c == '"' || c == '\'') {
+        if let Some(close) = trimmed[1..].find(quote) {
             let end = 1 + close + 1;
             return (&trimmed[..end], trimmed[end..].trim_start());
         }
@@ -386,6 +473,7 @@ fn split_argv0(cmd: &str) -> (&str, &str) {
     let first_tok = &trimmed[..first_ws];
     if first_tok.contains('\\') && !has_win_exec_ext(first_tok) {
         let lower = trimmed.to_ascii_lowercase();
+        let mut earliest: Option<(usize, usize)> = None;
         for ext in [".exe", ".cmd", ".bat", ".ps1"] {
             let mut search_from = 0;
             while let Some(rel) = lower[search_from..].find(ext) {
@@ -393,10 +481,63 @@ fn split_argv0(cmd: &str) -> (&str, &str) {
                 let end = pos + ext.len();
                 let at_boundary = end == lower.len() || lower.as_bytes()[end].is_ascii_whitespace();
                 if at_boundary && end <= trimmed.len() && trimmed.is_char_boundary(end) {
-                    return (&trimmed[..end], trimmed[end..].trim_start());
+                    match earliest {
+                        Some((best_pos, _)) if best_pos <= pos => {}
+                        _ => earliest = Some((pos, end)),
+                    }
+                    break;
                 }
                 search_from = end;
             }
+        }
+        if let Some((_, end)) = earliest {
+            return (&trimmed[..end], trimmed[end..].trim_start());
+        }
+    }
+    if first_tok.starts_with('/')
+        && first_ws < trimmed.len()
+        && !is_standard_unix_bin_path(first_tok)
+        && !token_to_name(first_tok).is_some_and(|n| classify(&n).is_some() || is_wrapper(&n))
+        && !std::path::Path::new(first_tok).is_file()
+    {
+        // 扫描后续由空格切开的路径片段(不以 '-'/'/'/引号开头),
+        // 遇到实际文件或已知 agent/wrapper 立即收口, 否则落到最后一段含 '/' 的路径续接处。
+        let mut cursor = first_ws;
+        let mut last_slash_end: Option<usize> = None;
+        while cursor < trimmed.len() {
+            let ws_len = trimmed[cursor..]
+                .find(|c: char| !c.is_whitespace())
+                .unwrap_or(trimmed.len() - cursor);
+            let tok_start = cursor + ws_len;
+            if tok_start >= trimmed.len() {
+                break;
+            }
+            let tok_len = trimmed[tok_start..]
+                .find(char::is_whitespace)
+                .unwrap_or(trimmed.len() - tok_start);
+            let tok_end = tok_start + tok_len;
+            let tok = &trimmed[tok_start..tok_end];
+            if tok.starts_with('-')
+                || tok.starts_with('/')
+                || tok.starts_with('"')
+                || tok.starts_with('\'')
+            {
+                break;
+            }
+            if tok.contains('/') {
+                let candidate = &trimmed[..tok_end];
+                if std::path::Path::new(candidate).is_file()
+                    || token_to_name(candidate)
+                        .is_some_and(|n| classify(&n).is_some() || is_wrapper(&n))
+                {
+                    return (candidate, trimmed[tok_end..].trim_start());
+                }
+                last_slash_end = Some(tok_end);
+            }
+            cursor = tok_end;
+        }
+        if let Some(end) = last_slash_end {
+            return (&trimmed[..end], trimmed[end..].trim_start());
         }
     }
     (first_tok, trimmed[first_ws..].trim_start())
@@ -479,9 +620,13 @@ fn list_all_processes() -> Option<Vec<(u32, u32, String)>> {
 /// 无 wmic/PowerShell 子进程开销;ConPTY 下 shell 子进程的 ppid 链同样成立)
 #[cfg(windows)]
 fn list_all_processes() -> Option<Vec<(u32, u32, String)>> {
-    use sysinfo::{ProcessesToUpdate, System};
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
     let mut sys = System::new();
-    sys.refresh_processes(ProcessesToUpdate::All, true);
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().with_cmd(UpdateKind::OnlyIfNotSet),
+    );
     let mut all: Vec<(u32, u32, String)> = Vec::new();
     for (pid, proc_) in sys.processes() {
         let ppid = proc_.parent().map(|p| p.as_u32()).unwrap_or(0);
@@ -518,7 +663,7 @@ mod tests {
         assert!(mentions_binary("codex", "codex"));
         // ~/.codex 配置目录路径 → 不命中(否则任何读配置的进程都误判终端为 codex)
         assert!(!mentions_binary(
-            "cat /users/mt/.codex/sessions/x.jsonl",
+            "cat /users/example/.codex/sessions/x.jsonl",
             "codex"
         ));
         assert!(!mentions_binary("grep foo ~/.codex/config.toml", "codex"));
@@ -527,7 +672,20 @@ mod tests {
         assert!(!mentions_binary("codexify --help", "codex"));
         assert!(!mentions_binary("/usr/local/bin/claudebot", "claude"));
         assert!(mentions_binary("/usr/local/bin/codex-cli --json", "codex"));
-        assert!(mentions_binary("node '/opt/claude/index.js'", "claude"));
+        // 位于 node_modules 或 bin 下的包目录放行; 普通数据/项目父目录不误报
+        assert!(mentions_binary("node '/opt/bin/claude/index.js'", "claude"));
+        assert!(mentions_binary(
+            "node /usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js",
+            "claude"
+        ));
+        assert!(!mentions_binary(
+            "node /users/example/dev/claude-tools/server.js",
+            "claude"
+        ));
+        assert!(!mentions_binary(
+            "python3 ~/dev/claude-tools/server.py",
+            "claude"
+        ));
     }
 
     #[test]
@@ -608,10 +766,51 @@ mod tests {
     #[test]
     fn wrapper_detection() {
         assert!(is_wrapper("node"));
+        assert!(is_wrapper("python"));
         assert!(is_wrapper("python3"));
+        assert!(is_wrapper("python3.11"));
+        assert!(is_wrapper("python3.12"));
+        assert!(is_wrapper("python3.13"));
+        assert!(is_wrapper("pythonw"));
+        assert!(is_wrapper("pythonw3.12"));
         assert!(is_wrapper("pwsh"));
         assert!(is_wrapper("cmd"));
+        assert!(!is_wrapper("python-config"));
         assert!(!is_wrapper("claude"));
+    }
+
+    #[test]
+    fn split_argv0_handles_windows_earliest_ext_and_unix_spaces() {
+        // Windows: .cmd 在 .exe 之前, 必须按最早位置拆出 argv0 而非先扫 .exe
+        let (a0, rest) = split_argv0(r"C:\My Tools\claude.cmd C:\Program Files\helper.exe --flag");
+        assert_eq!(a0, r"C:\My Tools\claude.cmd");
+        assert_eq!(rest, r"C:\Program Files\helper.exe --flag");
+
+        // Unix 含空格路径
+        let (u0, urest) = split_argv0("/Users/John Doe/.local/bin/claude --model opus");
+        assert_eq!(u0, "/Users/John Doe/.local/bin/claude");
+        assert_eq!(urest, "--model opus");
+        assert_eq!(
+            detect_agent_in_cmdlines(&["/Users/John Doe/.local/bin/claude --model opus".into()]),
+            Some(AgentKind::Claude)
+        );
+        // 版本化 Python wrapper + aider
+        assert_eq!(
+            detect_agent_in_cmdlines(&[
+                "/Users/John Doe/.venv/bin/python3.12 /Users/John Doe/.venv/bin/aider".into()
+            ]),
+            Some(AgentKind::Aider)
+        );
+        // 无关项目路径下的脚本不误判
+        assert_eq!(
+            detect_agent_in_cmdlines(&["node /Users/example/dev/claude-tools/server.js".into()]),
+            None
+        );
+        // 普通系统命令带相对路径参数不被误拼进 argv0
+        assert_eq!(
+            detect_agent_in_cmdlines(&["/usr/bin/vim notes/claude".into()]),
+            None
+        );
     }
 
     #[test]

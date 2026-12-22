@@ -12,30 +12,40 @@ use std::io::{BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use notify::{Event, EventKind, RecursiveMode, Watcher};
+use notify::{Event, EventKind, RecursiveMode};
 use serde::Deserialize;
 use tokio::sync::mpsc;
 
-use crate::{CodexSnapshot, RateLimit};
+use crate::{deserialize_null_default, CodexSnapshot, RateLimit};
 
 /// 单个 rollout 全量读取上限 (16MB); 超限时改用「头部 64KB + 尾部 2MB」策略而非整单丢弃。
 const ROLLOUT_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const ROLLOUT_HEAD_BYTES: u64 = 64 * 1024;
 const ROLLOUT_TAIL_BYTES: u64 = 2 * 1024 * 1024;
+/// 扫最近 N 个日历日目录(按解析的 YYYY/MM/DD 倒序, 不依赖目录 mtime)。
+pub(crate) const RECENT_DAY_LIMIT: usize = 14;
 
 pub fn sessions_root() -> Option<PathBuf> {
     Some(dirs::home_dir()?.join(".codex").join("sessions"))
 }
 
-/// 扫近 3 天目录下所有常规 rollout-*.jsonl(跳过 symlink), 按 mtime 倒序返回 (path, mtime_ms).
-/// 不全盘扫 (深目录开销), 只看 mtime 最新的 3 个 DD 目录.
-fn recent_rollouts(root: &Path) -> Vec<(PathBuf, i64)> {
+fn parse_ascii_u32(s: &std::ffi::OsStr) -> Option<u32> {
+    let s = s.to_str()?;
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+/// 扫最新 `max_days` 个日历日目录(`YYYY/MM/DD`)下的常规 rollout-*.jsonl(跳过 symlink),
+/// 先按解析出的 `(year, month, day)` 倒序选日历日目录, 再按文件 mtime 倒序返回 `(path, mtime_ms)`。
+pub(crate) fn recent_rollouts_in(root: &Path, max_days: usize) -> Vec<(PathBuf, i64)> {
     fn mtime_ms(e: &std::fs::DirEntry) -> i64 {
         e.metadata()
             .ok()
             .and_then(|m| m.modified().ok())
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_millis() as i64)
+            .and_then(|d| i64::try_from(d.as_millis()).ok())
             .unwrap_or(0)
     }
     fn subdirs(p: &Path) -> Vec<std::fs::DirEntry> {
@@ -47,20 +57,31 @@ fn recent_rollouts(root: &Path) -> Vec<(PathBuf, i64)> {
             })
             .unwrap_or_default()
     }
-    // 进入 YYYY 目录 -> MM 目录 -> DD 目录 -> rollout.jsonl
-    let mut day_dirs: Vec<(PathBuf, i64)> = Vec::new();
+    // 进入 YYYY 目录 -> MM 目录 -> DD 目录, 按日历日期降序取最近 max_days 天
+    let mut day_dirs: Vec<((u32, u32, u32), PathBuf)> = Vec::new();
     for y in subdirs(root) {
+        let Some(year) = parse_ascii_u32(&y.file_name()) else {
+            continue;
+        };
         for m in subdirs(&y.path()) {
+            let Some(month) = parse_ascii_u32(&m.file_name()).filter(|v| (1..=12).contains(v))
+            else {
+                continue;
+            };
             for d in subdirs(&m.path()) {
-                day_dirs.push((d.path(), mtime_ms(&d)));
+                let Some(day) = parse_ascii_u32(&d.file_name()).filter(|v| (1..=31).contains(v))
+                else {
+                    continue;
+                };
+                day_dirs.push(((year, month, day), d.path()));
             }
         }
     }
-    day_dirs.sort_by_key(|e| std::cmp::Reverse(e.1));
-    day_dirs.truncate(3);
+    day_dirs.sort_by_key(|(ymd, _)| std::cmp::Reverse(*ymd));
+    day_dirs.truncate(max_days);
 
     let mut candidates: Vec<(PathBuf, i64)> = Vec::new();
-    for (dir, _) in day_dirs {
+    for (_, dir) in day_dirs {
         if let Ok(files) = std::fs::read_dir(&dir) {
             for f in files.flatten() {
                 if !f.file_type().map(|t| t.is_file()).unwrap_or(false) {
@@ -76,6 +97,11 @@ fn recent_rollouts(root: &Path) -> Vec<(PathBuf, i64)> {
     }
     candidates.sort_by_key(|e| std::cmp::Reverse(e.1));
     candidates
+}
+
+/// 扫近 RECENT_DAY_LIMIT 个日历日目录下所有常规 rollout-*.jsonl, 按文件 mtime 倒序返回。
+fn recent_rollouts(root: &Path) -> Vec<(PathBuf, i64)> {
+    recent_rollouts_in(root, RECENT_DAY_LIMIT)
 }
 
 /// 全局 mtime 最新的 rollout (any cwd).
@@ -120,33 +146,30 @@ struct TurnContext {
 struct TokenCountPayload {
     #[serde(rename = "type")]
     sub_type: String,
-    info: TokenCountInfo,
+    #[serde(default)]
+    info: Option<TokenCountInfo>,
+    #[serde(default)]
     rate_limits: Option<RateLimits>,
 }
 
 #[derive(Debug, Deserialize)]
 struct TokenCountInfo {
-    /// 累积值 — 整个 session 所有 turn 加起来的 token (大、随时间单调增长).
-    /// 不是 context 占用, 长 session 里能涨到几百 M tokens.
-    #[allow(dead_code)]
-    total_token_usage: TurnTokens,
-    /// 上一个 turn 的 token 用量 — `input_tokens` 是发给模型的上下文大小,
-    /// 这才是真正的 "当前 context 窗口占用". output_tokens 是模型回复, 进入下次 context.
-    last_token_usage: TurnTokens,
+    /// 上一个 turn 的 token 用量 — `total_tokens` 为当前上下文占用。
+    #[serde(default)]
+    last_token_usage: Option<TurnTokens>,
+    #[serde(default)]
     model_context_window: Option<u64>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Default)]
 struct TurnTokens {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     input_tokens: u64,
-    #[serde(default)]
-    #[allow(dead_code)]
-    cached_input_tokens: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     output_tokens: u64,
     /// 整个 turn 的 token 总量 (input + output + reasoning). Codex CLI 把它作为
     /// "tokens_in_context_window", 所以 ctx 占用应该用这个值, 不是 input_tokens.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     total_tokens: u64,
 }
 
@@ -232,17 +255,28 @@ impl RolloutAccum {
                     if tc.sub_type != "token_count" {
                         return;
                     }
-                    self.context_tokens = Some(tc.info.last_token_usage.total_tokens);
-                    self.context_window = tc.info.model_context_window;
-                    if let Some(ts) = ts_ms {
-                        let turn = tc.info.last_token_usage.input_tokens
-                            + tc.info.last_token_usage.output_tokens;
-                        self.token_events.push((ts, turn));
+                    if let Some(info) = tc.info {
+                        if let Some(last) = info.last_token_usage {
+                            self.context_tokens = Some(last.total_tokens);
+                            if let Some(ts) = ts_ms {
+                                let turn = last.input_tokens.saturating_add(last.output_tokens);
+                                self.token_events.push((ts, turn));
+                            }
+                        }
+                        if info.model_context_window.is_some() {
+                            self.context_window = info.model_context_window;
+                        }
                     }
                     if let Some(rl) = tc.rate_limits {
-                        self.primary = rl.primary;
-                        self.secondary = rl.secondary;
-                        self.plan_type = rl.plan_type;
+                        if rl.primary.is_some() {
+                            self.primary = rl.primary;
+                        }
+                        if rl.secondary.is_some() {
+                            self.secondary = rl.secondary;
+                        }
+                        if rl.plan_type.is_some() {
+                            self.plan_type = rl.plan_type;
+                        }
                     }
                 }
             }
@@ -266,14 +300,16 @@ impl RolloutAccum {
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
 
-        // burn rate: 最近 N=10 条 token_count 事件的 turn_tokens / 跨度分钟
+        // burn rate: 最近 N=10 条 token_count 事件的 turn_tokens / 跨度分钟(下限 1000ms)
         let n = self.token_events.len().min(10);
         let slice = &self.token_events[self.token_events.len() - n..];
         let (tokens_per_min_recent, burn_level) = if n >= 2 {
             let first_ts = slice.first().map(|(t, _)| *t).unwrap_or(0);
             let last_ts = slice.last().map(|(t, _)| *t).unwrap_or(0);
-            let span_min = ((last_ts - first_ts).max(1) as f64) / 60_000.0;
-            let sum: u64 = slice.iter().map(|(_, t)| t).sum();
+            let span_min = ((last_ts - first_ts).max(1_000) as f64) / 60_000.0;
+            let sum: u64 = slice
+                .iter()
+                .fold(0u64, |acc, (_, t)| acc.saturating_add(*t));
             let rate = if span_min > 0.0 {
                 sum as f64 / span_min
             } else {
@@ -331,6 +367,7 @@ fn build_snapshot(path: &Path) -> Option<CodexSnapshot> {
         ROLLOUT_MAX_BYTES,
         ROLLOUT_HEAD_BYTES,
         ROLLOUT_TAIL_BYTES,
+        crate::MAX_LINE_BYTES,
     )
 }
 
@@ -339,20 +376,16 @@ fn build_snapshot_with_limits(
     max_full_bytes: u64,
     head_bytes: u64,
     tail_bytes: u64,
+    max_line_bytes: usize,
 ) -> Option<CodexSnapshot> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    if !meta.file_type().is_file() {
-        return None;
-    }
-    let len = meta.len();
-    let mut file = std::fs::File::open(path).ok()?;
+    let (mut file, len) = crate::open_regular_readonly(path, u64::MAX)?;
     let mut acc = RolloutAccum::default();
     let mut buf = Vec::with_capacity(8192);
 
     if len <= max_full_bytes {
         let mut reader = BufReader::new(file);
-        while let Ok(Some(oversized)) =
-            crate::read_bounded_line(&mut reader, &mut buf, crate::MAX_LINE_BYTES)
+        while let Ok(Some((_, oversized))) =
+            crate::read_bounded_line(&mut reader, &mut buf, max_line_bytes)
         {
             if oversized {
                 continue;
@@ -361,14 +394,15 @@ fn build_snapshot_with_limits(
             acc.feed_line(line.trim());
         }
     } else {
-        // 1) Head: 前 head_bytes 取 session_meta(及早期 turn_context)
+        // 1) Head: 前 head_bytes 取 session_meta(及早期 turn_context);
+        //    按实际消费字节数推进 head_end, 即使跳过超长行也不空转扫完整文件。
+        let mut head_end: u64 = 0;
         {
             let mut reader = BufReader::new(&mut file);
-            let mut bytes_read: u64 = 0;
-            while bytes_read < head_bytes {
-                match crate::read_bounded_line(&mut reader, &mut buf, crate::MAX_LINE_BYTES) {
-                    Ok(Some(oversized)) => {
-                        bytes_read = bytes_read.saturating_add(buf.len() as u64);
+            while head_end < head_bytes {
+                match crate::read_bounded_line(&mut reader, &mut buf, max_line_bytes) {
+                    Ok(Some((consumed, oversized))) => {
+                        head_end = head_end.saturating_add(consumed);
                         if !oversized {
                             let line = String::from_utf8_lossy(&buf);
                             acc.feed_line(line.trim());
@@ -378,17 +412,22 @@ fn build_snapshot_with_limits(
                 }
             }
         }
-        // 2) Tail: 末尾 tail_bytes 取最新 turn_context / token_count / task_complete
-        let seek_back = tail_bytes.min(len) as i64;
-        if file.seek(SeekFrom::End(-seek_back)).is_ok() {
+        // 2) Tail: 从 max(len - tail_bytes, head_end) 起读最新 turn_context / token_count / task_complete;
+        //    仅当 tail_start > head_end (可能落在半行中间) 时跳过首行残片, 避免与 head 重叠或误丢首行。
+        let tail_start = len.saturating_sub(tail_bytes).max(head_end);
+        if tail_start < len && file.seek(SeekFrom::Start(tail_start)).is_ok() {
             let mut reader = BufReader::new(file);
-            // 丢弃 seek 后的首行残片
-            if matches!(
-                crate::read_bounded_line(&mut reader, &mut buf, crate::MAX_LINE_BYTES),
-                Ok(Some(_))
-            ) {
-                while let Ok(Some(oversized)) =
-                    crate::read_bounded_line(&mut reader, &mut buf, crate::MAX_LINE_BYTES)
+            let skip_ok = if tail_start > head_end {
+                matches!(
+                    crate::read_bounded_line(&mut reader, &mut buf, max_line_bytes),
+                    Ok(Some(_))
+                )
+            } else {
+                true
+            };
+            if skip_ok {
+                while let Ok(Some((_, oversized))) =
+                    crate::read_bounded_line(&mut reader, &mut buf, max_line_bytes)
                 {
                     if oversized {
                         continue;
@@ -434,15 +473,12 @@ pub fn read_once() -> Option<CodexSnapshot> {
 /// 供 `read_for_cwd` 先做 cwd 匹配, 命中再 `build_snapshot` 全文解析 —— 否则每个候选
 /// (最多 3 天内所有 rollout, 单个可到 16MB) 都被整读一遍.
 fn rollout_cwd(path: &Path) -> Option<String> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    if !meta.file_type().is_file() {
-        return None;
-    }
-    let mut reader = BufReader::new(std::fs::File::open(path).ok()?);
+    let (file, _) = crate::open_regular_readonly(path, u64::MAX)?;
+    let mut reader = BufReader::new(file);
     let mut buf = Vec::with_capacity(4096);
     for _ in 0..3 {
         match crate::read_bounded_line(&mut reader, &mut buf, crate::MAX_LINE_BYTES) {
-            Ok(Some(false)) => {
+            Ok(Some((_, false))) => {
                 let line = String::from_utf8_lossy(&buf);
                 let Ok(parsed) = serde_json::from_str::<CodexLine>(line.trim()) else {
                     continue;
@@ -453,7 +489,7 @@ fn rollout_cwd(path: &Path) -> Option<String> {
                         .map(|m| m.cwd);
                 }
             }
-            Ok(Some(true)) => continue,
+            Ok(Some((_, true))) => continue,
             _ => break,
         }
     }
@@ -520,52 +556,22 @@ pub fn spawn_watcher(tx: mpsc::UnboundedSender<Option<CodexSnapshot>>) {
     let _ = tx.send(read_once());
 
     let Some(root) = sessions_root() else { return };
-    std::thread::spawn(move || {
-        let existed = root.is_dir();
-        if !crate::wait_for_dir(&root, &tx) {
-            return;
-        }
-        let (n_tx, n_rx) = std::sync::mpsc::channel::<notify::Result<Event>>();
-        let mut watcher = match notify::recommended_watcher(n_tx) {
-            Ok(w) => w,
-            Err(e) => {
-                tracing::warn!("codex session: watcher init failed: {e}");
-                return;
-            }
-        };
-        if let Err(e) = watcher.watch(&root, RecursiveMode::Recursive) {
-            tracing::warn!("codex session: watch failed: {e}");
-            return;
-        }
-        tracing::info!("codex session: watching {}", root.display());
-        if !existed && tx.send(read_once()).is_err() {
-            return;
-        }
-
-        loop {
-            let first = match n_rx.recv() {
-                Ok(r) => r,
-                Err(_) => return,
-            };
-            if !is_relevant(&first) {
-                continue;
-            }
-            let deadline = std::time::Instant::now() + Duration::from_millis(200);
-            while let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) {
-                if n_rx.recv_timeout(remaining).is_err() {
-                    break;
-                }
-            }
-            let snapshot = read_once();
-            if tx.send(snapshot).is_err() {
-                return;
-            }
-        }
-    });
+    crate::spawn_dir_watcher(
+        "codex session",
+        root,
+        RecursiveMode::Recursive,
+        Duration::from_millis(200),
+        tx,
+        is_relevant,
+        read_once,
+    );
 }
 
 fn is_relevant(ev: &notify::Result<Event>) -> bool {
-    let Ok(ev) = ev else { return false };
+    let Ok(ev) = ev else { return true };
+    if ev.need_rescan() {
+        return true;
+    }
     let has_jsonl = ev
         .paths
         .iter()
@@ -780,12 +786,95 @@ not json
         std::fs::write(&path, &content).unwrap();
 
         // 用较小阈值触发头(1KB)+尾(1KB) 路径
-        let snap = build_snapshot_with_limits(&path, 2048, 1024, 1024)
+        let snap = build_snapshot_with_limits(&path, 2048, 1024, 1024, crate::MAX_LINE_BYTES)
             .expect("head+tail should preserve oversized rollout");
         assert_eq!(snap.session_id, "big-1");
         assert_eq!(snap.cwd, "/proj");
         assert_eq!(snap.model.as_deref(), Some("gpt-5.5"));
         assert_eq!(snap.effort.as_deref(), Some("high"));
         assert!(snap.task_completed);
+    }
+
+    /// P1-20a: recent_rollouts 按 YYYY/MM/DD 日历日降序选目录(最多 14 天), 不受旧目录 mtime 干扰
+    #[test]
+    fn recent_rollouts_sorts_by_calendar_day_not_dir_mtime() {
+        let root_dir = tempfile::tempdir().unwrap();
+        let root = root_dir.path();
+        // 先建最新日历日目录, 再建 4 个更老日历日目录(因此旧目录 mtime 更新)
+        let newest_day = root.join("2026").join("06").join("15");
+        std::fs::create_dir_all(&newest_day).unwrap();
+        let newest_file = newest_day.join("rollout-latest.jsonl");
+        std::fs::write(&newest_file, b"{}\n").unwrap();
+
+        for d in ["01", "02", "03", "04"] {
+            let old_day = root.join("2025").join("01").join(d);
+            std::fs::create_dir_all(&old_day).unwrap();
+            let f = old_day.join("rollout-old.jsonl");
+            std::fs::write(&f, b"{}\n").unwrap();
+            let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&f)
+                .unwrap()
+                .set_modified(old_time)
+                .unwrap();
+        }
+
+        let found = recent_rollouts_in(root, 3);
+        assert_eq!(
+            found.first().map(|(p, _)| p.as_path()),
+            Some(newest_file.as_path()),
+            "latest calendar day rollout must be included regardless of directory mtime"
+        );
+    }
+
+    /// P1-20b: head 含超长行时按实际消费字节推进 head_end, tail 从 max(len-tail, head_end) 起读且不丢首行
+    #[test]
+    fn oversized_head_line_advances_head_end_without_skipping_tail_first_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("huge-line.jsonl");
+        let mut content = Vec::new();
+        content.extend_from_slice(
+            br#"{"timestamp":"2026-05-31T14:00:00.000Z","type":"session_meta","payload":{"id":"hl-1","cwd":"/proj"}}"#,
+        );
+        content.push(b'\n');
+        // 超长行 (500 字节 > 测试 max_line_bytes=256), 消费后 head_end > head_bytes(200) 且落入 tail_bytes(1024) 内
+        content.extend_from_slice(&vec![b'x'; 500]);
+        content.push(b'\n');
+        // 紧跟在超长行后的首行正是 turn_context(若 tail_start == head_end 错误跳首行, model 会丢失!)
+        content.extend_from_slice(
+            br#"{"timestamp":"2026-05-31T14:05:00.000Z","type":"turn_context","payload":{"model":"gpt-5.5","effort":"max"}}"#,
+        );
+        content.push(b'\n');
+        std::fs::write(&path, &content).unwrap();
+
+        let snap = build_snapshot_with_limits(&path, 400, 200, 1024, 256)
+            .expect("should recover session_meta and exact post-oversized turn_context");
+        assert_eq!(snap.session_id, "hl-1");
+        assert_eq!(snap.model.as_deref(), Some("gpt-5.5"));
+        assert_eq!(snap.effort.as_deref(), Some("max"));
+    }
+
+    /// P2-14: token_count 中 info=null / 缺 total_token_usage / 部分字段为 null 不丢弃或覆盖已有数据
+    #[test]
+    fn token_count_resilient_to_null_info_and_partial_rate_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl = concat!(
+            r#"{"timestamp":"2026-05-27T20:00:00.000Z","type":"session_meta","payload":{"id":"res-1","cwd":"/x"}}"#,
+            "\n",
+            r#"{"timestamp":"2026-05-27T20:01:00.000Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":15000,"output_tokens":null,"total_tokens":15000},"model_context_window":200000},"rate_limits":{"primary":{"used_percent":20.0,"window_minutes":300,"resets_at":1780000000},"secondary":{"used_percent":10.0,"window_minutes":10080,"resets_at":1780500000},"plan_type":"pro"}}}"#,
+            "\n",
+            // 后续事件 info=null 且只带 primary (secondary/plan_type 为 null): 不得清空 context_window / secondary / plan_type
+            r#"{"timestamp":"2026-05-27T20:02:00.000Z","type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":{"primary":{"used_percent":35.0,"window_minutes":300,"resets_at":1780000000},"secondary":null,"plan_type":null}}}"#,
+            "\n",
+        );
+        let tmp = dir.path().join("resilient.jsonl");
+        std::fs::write(&tmp, jsonl).unwrap();
+        let snap = build_snapshot(&tmp).unwrap();
+        assert_eq!(snap.context_tokens, Some(15000));
+        assert_eq!(snap.context_window, Some(200000));
+        assert_eq!(snap.primary_limit.as_ref().unwrap().used_percent, 35.0);
+        assert_eq!(snap.secondary_limit.as_ref().unwrap().used_percent, 10.0);
+        assert_eq!(snap.plan_type.as_deref(), Some("pro"));
     }
 }

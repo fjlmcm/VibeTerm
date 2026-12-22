@@ -64,7 +64,6 @@ vibeterm-core   = { workspace = true }
 vibeterm-pty    = { workspace = true }
 vibeterm-config = { workspace = true }
 vibeterm-status = { workspace = true }
-vibeterm-tasks  = { workspace = true }
 vibeterm-ipc    = { workspace = true }
 vibeterm-git    = { workspace = true }
 vibeterm-agent-watch = { workspace = true }
@@ -75,7 +74,6 @@ tracing-subscriber = { workspace = true }
 serde              = { workspace = true }
 serde_json         = { workspace = true }
 specta             = { workspace = true }
-specta-typescript  = { workspace = true }
 
 [dependencies.which]
 version = "6"
@@ -174,9 +172,13 @@ version = "0.3"
 default-features = false
 features = ["std", "NSArray", "NSError", "NSString", "NSURL", "NSValue"]
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 # ts_export 生成器的可选字段后处理
 regex = "1"
+specta-typescript = { workspace = true }
 
 [profile.release]
 panic = "abort"

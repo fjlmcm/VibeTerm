@@ -133,6 +133,23 @@ impl TerminalRegistry {
         }
     }
 
+    /// 关闭所有存活终端(app 退出时统一回收 PTY 子进程)。
+    /// 先 drain 全部 Arc 并释放 registry 锁,再 drop Terminal,避免持锁触发 drop 信号逻辑。
+    pub fn close_all(&self) {
+        let drained: Vec<Arc<Terminal>> = match self.terminals.lock() {
+            Ok(mut map) => map.drain().map(|(_, t)| t).collect(),
+            Err(p) => p.into_inner().drain().map(|(_, t)| t).collect(),
+        };
+        if let Ok(mut tails) = self.tail_handles.lock() {
+            tails.clear();
+        }
+        let count = drained.len();
+        drop(drained);
+        if count > 0 {
+            tracing::info!(count, "pty close_all complete");
+        }
+    }
+
     /// 取 terminal 当前末行(优先进行中的当前行;否则最近完成的非空行)。
     /// 没数据 / terminal 不存在 → None。
     pub fn tail_of(&self, id: TerminalId) -> Option<String> {

@@ -4,7 +4,9 @@
   "description": "Minimal capability for floating terminal windows",
   "windows": ["floating*"],
   "permissions": [
-    "core:default",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "core:resources:default",
     "core:window:default",
     "core:window:allow-close",
     "core:window:allow-show",

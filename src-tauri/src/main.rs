@@ -11,11 +11,8 @@
 )]
 
 use std::sync::Arc;
-use std::time::Duration;
 
-#[cfg(target_os = "macos")]
-use tauri::RunEvent;
-use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
 use tracing_subscriber::EnvFilter;
 
 use vibeterm_core::{TaskRegistry, TerminalRegistry};
@@ -158,6 +155,7 @@ fn main() {
         last_notify: std::sync::Mutex::new(None),
         last_agent_completed: std::sync::Mutex::new(std::collections::HashMap::new()),
         last_persistent_remind: std::sync::Mutex::new(None),
+        focused_window: std::sync::Mutex::new(Some("main".into())),
     };
 
     // 首启动:若无任务则创建一个 Default
@@ -239,6 +237,7 @@ fn main() {
             get_env_file,
             save_env_file,
             get_keybindings,
+            get_default_keybindings,
             save_keybindings,
             reset_keybindings,
             detect_agent_for_terminal,
@@ -355,8 +354,7 @@ fn main() {
                         }
                         "open_config_dir" => {
                             if let Ok(dir) = vibeterm_config::config_dir() {
-                                #[cfg(target_os = "macos")]
-                                let _ = std::process::Command::new("open").arg(dir).spawn();
+                                let _ = tauri_plugin_opener::open_path(&dir, None::<&str>);
                             }
                         }
                         "open_github" => open_url_safe(app_handle, GH_REPO_URL),
@@ -401,17 +399,25 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // 主窗口焦点变化:① 同步 window_focused —— 失焦时当前选中 task 完成会显 Done(未看)
-            // 并计入 Dock 角标(用户在别的 app 也能从 Dock 看到),聚焦时标当前 task 已读;
-            // ② 聚焦 + NOTIFY_FOCUS_GRACE 内有 last_notify → 通知前端切 task(桌面通知无 click callback 的近似)。
+            // 窗口焦点变化(主窗与浮窗统一追踪):
+            //   - 主窗聚焦/失焦 → 同步 window_focused;聚焦 + NOTIFY_FOCUS_GRACE 内有 last_notify 切 task
+            //   - 浮窗 `floating-{id}` 聚焦/失焦 → 同步 focused_floating_task(聚焦时标该 task 已读、压制后台通知与角标)
             if let tauri::WindowEvent::Focused(focused) = event {
-                if window.label() == "main" {
-                    tracing::info!(
-                        focused = *focused,
-                        "WindowEvent::Focused(主窗口焦点事件触发)"
-                    );
-                    let app = window.app_handle().clone();
-                    if let Some(state) = app.try_state::<AppState>() {
+                let label = window.label().to_string();
+                let app = window.app_handle().clone();
+                if let Some(state) = app.try_state::<AppState>() {
+                    if let Ok(mut g) = state.focused_window.lock() {
+                        if *focused {
+                            *g = Some(label.clone());
+                        } else if g.as_deref() == Some(label.as_str()) {
+                            *g = None;
+                        }
+                    }
+                    if label == "main" {
+                        tracing::info!(
+                            focused = *focused,
+                            "WindowEvent::Focused(主窗口焦点事件触发)"
+                        );
                         if state.tasks.set_window_focused(*focused).unwrap_or(false) {
                             emit_tasks_changed(&app, &state.tasks);
                             refresh_dock_badge(&app, &state.tasks);
@@ -427,6 +433,22 @@ fn main() {
                                 );
                             }
                         }
+                    } else if let Some(task_id) = parse_floating_task_id(&label) {
+                        let changed = if *focused {
+                            state
+                                .tasks
+                                .set_focused_floating_task(Some(task_id))
+                                .unwrap_or(false)
+                        } else {
+                            state
+                                .tasks
+                                .clear_focused_floating_task(task_id)
+                                .unwrap_or(false)
+                        };
+                        if changed {
+                            emit_tasks_changed(&app, &state.tasks);
+                            refresh_dock_badge(&app, &state.tasks);
+                        }
                     }
                 }
             }
@@ -439,33 +461,46 @@ fn main() {
                     let _ = window.hide();
                     return;
                 }
-                // 浮窗系统关 = 与右键"回到主窗口"同款流程 —
-                // 把 task.location 改回 Nowhere + emit tasks_changed,
-                // 让主窗 onTasksChanged 自动 setActive 召回到右侧。
-                if label.starts_with("floating-") {
-                    let app = window.app_handle().clone();
-                    let label_for_async = label.clone();
-                    tauri::async_runtime::spawn(async move {
-                        if let Some(state) = app.try_state::<AppState>() {
-                            if let Ok(tasks) = state.tasks.list() {
-                                for t in tasks {
-                                    if let TaskLocation::Floating(ref l) = t.location {
-                                        if l == &label_for_async {
-                                            let _ = state
-                                                .tasks
-                                                .set_location(t.id, TaskLocation::Nowhere);
-                                        }
-                                    }
-                                }
-                            }
-                            emit_tasks_changed(&app, &state.tasks);
-                            let _ = app.emit("floating_closed", &label_for_async);
-                            #[cfg(target_os = "macos")]
-                            if let Ok(menu) = build_menu(&app, current_menu_lang(&state)) {
-                                let _ = app.set_menu(menu);
+                if !cfg!(target_os = "macos") && label == "main" {
+                    // Windows/Linux:关主窗同时关闭全部浮窗,避免孤儿浮窗滞留阻止进程退出。
+                    for (w_label, w) in window.app_handle().webview_windows() {
+                        if w_label.starts_with("floating-") {
+                            let _ = w.close();
+                        }
+                    }
+                }
+            }
+            // 浮窗销毁统一收口(系统关闭 / close_floating / close_task 均汇入此单一路径):
+            // 清理焦点态、将对应 task 还原为 MainWorkspace、发 floating_closed、重建 macOS 菜单。
+            if let tauri::WindowEvent::Destroyed = event {
+                let label = window.label().to_string();
+                let app = window.app_handle().clone();
+                if let Some(state) = app.try_state::<AppState>() {
+                    if let Ok(mut g) = state.focused_window.lock() {
+                        if g.as_deref() == Some(label.as_str()) {
+                            *g = None;
+                        }
+                    }
+                    if let Some(task_id) = parse_floating_task_id(&label) {
+                        let _ = state.tasks.clear_focused_floating_task(task_id);
+                        if let Ok(Some(dto)) = state.tasks.task_dto(task_id) {
+                            if matches!(dto.location, TaskLocation::Floating(ref l) if l == &label)
+                            {
+                                let _ = state
+                                    .tasks
+                                    .set_location(task_id, TaskLocation::MainWorkspace);
                             }
                         }
-                    });
+                        emit_tasks_changed(&app, &state.tasks);
+                        refresh_dock_badge(&app, &state.tasks);
+                        let _ = app.emit("floating_closed", &label);
+                        #[cfg(target_os = "macos")]
+                        if let Ok(menu) =
+                            build_menu_excluding(&app, current_menu_lang(&state), Some(&label))
+                        {
+                            let _ = app.set_menu(menu);
+                        }
+                    }
                 }
             }
         })
@@ -485,9 +520,16 @@ fn main() {
                     let _ = w.set_focus();
                 }
             }
-            _ => {
-                let _ = (app, Duration::from_secs(0));
+            RunEvent::Exit => {
+                // 全平台退出兜底:关闭所有存活 PTY 子进程,避免孤儿 shell 滞留。
+                if let Some(state) = app.try_state::<AppState>() {
+                    if let Ok(mut map) = state.status_detectors.lock() {
+                        map.clear();
+                    }
+                    state.terminals.close_all();
+                }
             }
+            _ => {}
         });
 }
 

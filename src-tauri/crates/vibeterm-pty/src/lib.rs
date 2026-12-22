@@ -64,10 +64,29 @@ pub enum PtyError {
 /// Sink subscription id —— `add_sink` 返回,`remove_sink` 用
 pub type SinkId = u64;
 
-type SinkList = Arc<Mutex<Vec<(SinkId, Box<dyn ChunkSink>)>>>;
+struct SinkEntry {
+    id: SinkId,
+    sink: Arc<dyn ChunkSink>,
+    /// 单 sink 串行门锁: 保证 add_sink 历史回放先于实时 chunk / finish 到达该 sink,
+    /// 且回调在全局 sinks 锁外执行, 慢 sink 不阻塞其它 sink 或 remove_sink。
+    gate: Mutex<()>,
+}
+
+struct SinkState {
+    entries: Vec<Arc<SinkEntry>>,
+    /// 读线程收口后记录的退出信息: EOF 后再 add_sink 仍能立即收到 finish(info)。
+    finished: Option<ExitInfo>,
+}
+
+type SharedSinks = Arc<Mutex<SinkState>>;
 type SharedWriter = Arc<Mutex<Box<dyn Write + Send>>>;
 type SharedMaster = Arc<Mutex<Box<dyn portable_pty::MasterPty + Send>>>;
 type SharedKiller = Arc<Mutex<Box<dyn portable_pty::ChildKiller + Send + Sync>>>;
+
+const DEFAULT_ROWS: u16 = 24;
+const DEFAULT_COLS: u16 = 80;
+/// 上限远低于 i16::MAX, 防止超大终端尺寸在 ConPTY / ioctl 层溢出。
+const MAX_PTY_DIM: u16 = 1000;
 
 /// scrollback ring buffer。
 /// 上限按字节(256KB 默认 ≈ 1000 行 80 列)。read 线程 fanout 后 push,
@@ -75,14 +94,21 @@ type SharedKiller = Arc<Mutex<Box<dyn portable_pty::ChildKiller + Send + Sync>>>
 const SCROLLBACK_CAP: usize = 256 * 1024;
 type Scrollback = Arc<Mutex<std::collections::VecDeque<u8>>>;
 
-/// 把 scrollback 裁剪到 <= cap 字节,并对齐到合法 UTF-8 / 行边界,
-/// 避免回放开头出现截断的多字节 UTF-8 或半截 ANSI 转义序列。
-fn trim_scrollback(sb: &mut std::collections::VecDeque<u8>, cap: usize) {
-    if sb.len() <= cap {
-        return;
+fn invoke_sink_push(sink: &Arc<dyn ChunkSink>, chunk: Vec<u8>) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sink.push(chunk))).is_err() {
+        tracing::warn!("chunk sink panicked in push");
     }
-    let excess = sb.len() - cap;
-    sb.drain(..excess);
+}
+
+fn invoke_sink_finish(sink: &Arc<dyn ChunkSink>, info: ExitInfo) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sink.finish(info))).is_err() {
+        tracing::warn!("chunk sink panicked in finish");
+    }
+}
+
+/// 跳过 scrollback 开头可能残留的半截 UTF-8 / 行 / ANSI 转义前缀,
+/// 保证回放永远从干净边界开始。
+fn align_scrollback_start(sb: &mut std::collections::VecDeque<u8>) {
     // 1) 跳过截断产生的 UTF-8 续字节 (10xxxxxx)
     while let Some(&b) = sb.front() {
         if (b & 0xC0) == 0x80 {
@@ -96,7 +122,233 @@ fn trim_scrollback(sb: &mut std::collections::VecDeque<u8>, cap: usize) {
     let scan_limit = sb.len().min(MAX_LINE_SCAN);
     if let Some(nl_pos) = sb.iter().take(scan_limit).position(|&b| b == b'\n') {
         sb.drain(..=nl_pos);
+        return;
     }
+    // 3) 无换行符时: 若前 4KB 内有 ESC(0x1B), 推进至首个 ESC 边界, 避免从半截转义参数起头
+    if let Some(esc_pos) = sb.iter().take(scan_limit).position(|&b| b == 0x1B) {
+        if esc_pos > 0 {
+            sb.drain(..esc_pos);
+        }
+        return;
+    }
+    // 4) 无换行也无后续 ESC 时: 检查开头是否明显是被截断的 CSI 序列残片(如 `[38;5;196m` 或 `;5;196m`)
+    if let Some(end_idx) = leading_torn_csi_end(sb) {
+        sb.drain(..=end_idx);
+    }
+}
+
+/// 检测 scrollback 头部是否为被切断的 CSI 残片(缺少前导 0x1B):
+/// 形如 `[` + 参数字节(0x30..=0x3F) + 终结字节(0x40..=0x7E),
+/// 或含 `;` 的参数字节(0x30..=0x3F) + 终结字节(0x40..=0x7E), 上限 64 字节。
+fn leading_torn_csi_end(sb: &std::collections::VecDeque<u8>) -> Option<usize> {
+    let limit = sb.len().min(64);
+    if limit < 2 {
+        return None;
+    }
+    let mut i = 0;
+    let has_bracket = sb[0] == b'[';
+    if has_bracket {
+        i = 1;
+    }
+    let mut has_semi = false;
+    while i < limit && (0x30..=0x3F).contains(&sb[i]) {
+        if sb[i] == b';' {
+            has_semi = true;
+        }
+        i += 1;
+    }
+    while i < limit && (0x20..=0x2F).contains(&sb[i]) {
+        i += 1;
+    }
+    if i < limit && (0x40..=0x7E).contains(&sb[i]) && (has_bracket || has_semi) {
+        Some(i)
+    } else {
+        None
+    }
+}
+
+/// 先裁剪多余旧字节再追加新 chunk, 防止 `VecDeque` 因临时越界而把容量翻倍到 2*cap。
+fn push_scrollback(sb: &mut std::collections::VecDeque<u8>, chunk: &[u8], cap: usize) {
+    if cap == 0 || chunk.is_empty() {
+        return;
+    }
+    if chunk.len() >= cap {
+        sb.clear();
+        sb.extend(&chunk[chunk.len() - cap..]);
+        align_scrollback_start(sb);
+        return;
+    }
+    let total = sb.len() + chunk.len();
+    if total > cap {
+        sb.drain(..(total - cap));
+        sb.extend(chunk.iter().copied());
+        align_scrollback_start(sb);
+    } else {
+        sb.extend(chunk.iter().copied());
+    }
+}
+
+/// 把 scrollback 裁剪到 <= cap 字节,并对齐到合法 UTF-8 / 行 / 转义序列边界,
+/// 避免回放开头出现截断的多字节 UTF-8 或半截 ANSI 转义序列。
+#[cfg(test)]
+fn trim_scrollback(sb: &mut std::collections::VecDeque<u8>, cap: usize) {
+    if sb.len() <= cap {
+        return;
+    }
+    let excess = sb.len() - cap;
+    sb.drain(..excess);
+    align_scrollback_start(sb);
+}
+
+#[cfg(unix)]
+fn valid_pgid(pid: u32) -> Option<libc::pid_t> {
+    libc::pid_t::try_from(pid).ok().filter(|&p| p > 1)
+}
+
+#[cfg(unix)]
+fn reap_child_blocking(pid: libc::pid_t) {
+    loop {
+        // SAFETY: pid > 1, 属本进程尚未 wait 的子进程; EINTR 时重试保证收尸完成。
+        let ret = unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+        if ret < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        break;
+    }
+}
+
+/// `Terminal::spawn` 中途失败守卫: `spawn_command` 成功之后若后续任意 `?` / 线程创建失败,
+/// 自动强杀并回收子进程, 防止僵尸或孤儿进程泄漏。
+struct SpawnChildGuard {
+    child_pid: Option<u32>,
+    killer: Option<Box<dyn portable_pty::ChildKiller + Send + Sync>>,
+}
+
+impl SpawnChildGuard {
+    fn disarm(&mut self) {
+        self.child_pid = None;
+        self.killer = None;
+    }
+}
+
+impl Drop for SpawnChildGuard {
+    fn drop(&mut self) {
+        if self.child_pid.is_none() && self.killer.is_none() {
+            return;
+        }
+        #[cfg(unix)]
+        if let Some(pgid) = self.child_pid.and_then(valid_pgid) {
+            // SAFETY: child 尚未移交且未被 wait, pgid > 1 为本进程子进程组。
+            unsafe { libc::killpg(pgid, libc::SIGKILL) };
+            reap_child_blocking(pgid);
+            return;
+        }
+        if let Some(mut k) = self.killer.take() {
+            let _ = k.kill();
+        }
+    }
+}
+
+/// Windows ConPTY 进程树清理句柄: 启用 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`,
+/// Terminal Drop 关闭该 HANDLE 时由内核一次性终结整个子进程树。
+#[cfg(windows)]
+struct WinJobObject(windows_sys::Win32::Foundation::HANDLE);
+
+// SAFETY: Win32 Job Object HANDLE 是内核对象句柄, 可跨线程安全转移/共享,
+// 仅在唯一所有者 Drop 时调用一次 CloseHandle。
+#[cfg(windows)]
+unsafe impl Send for WinJobObject {}
+#[cfg(windows)]
+unsafe impl Sync for WinJobObject {}
+
+#[cfg(windows)]
+impl Drop for WinJobObject {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: self.0 由 CreateJobObjectW 返回且尚未关闭。
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn attach_win_job_object(pid: u32) -> Option<WinJobObject> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    };
+
+    // SAFETY: 传入 null 安全属性与 null 名称创建匿名 Job Object。
+    let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    if job.is_null() {
+        tracing::warn!(pid, "CreateJobObjectW failed");
+        return None;
+    }
+    // SAFETY: JOBOBJECT_EXTENDED_LIMIT_INFORMATION 为纯数值 C 结构体, 全零初始化合法。
+    let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    let set_ok = unsafe {
+        SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    };
+    if set_ok == 0 {
+        tracing::warn!(pid, "SetInformationJobObject failed");
+        // SAFETY: job 为有效非空句柄。
+        unsafe { CloseHandle(job) };
+        return None;
+    }
+    // SAFETY: 仅申请 AssignProcessToJobObject 所需的最小权限。
+    let proc_handle = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid) };
+    if proc_handle.is_null() {
+        tracing::warn!(pid, "OpenProcess failed for Job Object assignment");
+        // SAFETY: job 为有效非空句柄。
+        unsafe { CloseHandle(job) };
+        return None;
+    }
+    // SAFETY: job 与 proc_handle 均为有效句柄。
+    let assign_ok = unsafe { AssignProcessToJobObject(job, proc_handle) };
+    // SAFETY: 立即释放临时进程句柄, Job Object 内部仍引用目标进程。
+    unsafe { CloseHandle(proc_handle) };
+    if assign_ok == 0 {
+        // 受限嵌套 Job 宿主上允许优雅降级, 回退到 portable-pty killer
+        tracing::warn!(
+            pid,
+            "AssignProcessToJobObject failed, falling back to killer"
+        );
+        // SAFETY: job 为有效非空句柄。
+        unsafe { CloseHandle(job) };
+        return None;
+    }
+    Some(WinJobObject(job))
+}
+
+fn clamp_spawn_dims(rows: u16, cols: u16) -> (u16, u16) {
+    let rows = if rows == 0 {
+        DEFAULT_ROWS
+    } else {
+        rows.clamp(1, MAX_PTY_DIM)
+    };
+    let cols = if cols == 0 {
+        DEFAULT_COLS
+    } else {
+        cols.clamp(1, MAX_PTY_DIM)
+    };
+    (rows, cols)
+}
+
+fn is_valid_env_entry(key: &str, value: &str) -> bool {
+    !key.is_empty() && !key.contains('=') && !key.contains('\0') && !value.contains('\0')
 }
 
 /// 一个活的 PTY + 子进程句柄。Drop 时强 kill。
@@ -106,7 +358,7 @@ pub struct Terminal {
     /// 持有 child killer 以便强 kill;实际 wait 在 read 线程内
     killer: SharedKiller,
     /// 多 sink 订阅(per-Web-window 一个)
-    sinks: SinkList,
+    sinks: SharedSinks,
     next_sink_id: Arc<Mutex<SinkId>>,
     /// 回滚缓冲(用于 add_sink 时回放给新订阅者)
     scrollback: Scrollback,
@@ -125,16 +377,19 @@ pub struct Terminal {
     /// 避免普通切任务/返回可见时多余的 SIGWINCH 让 TUI agent 白白重绘。
     /// 初始 (0,0) 保证 spawn 后首次 resize 必定生效。
     last_size: Arc<Mutex<(u16, u16)>>,
+    #[cfg(windows)]
+    _win_job: Option<WinJobObject>,
 }
 
 impl Terminal {
     /// 启动 PTY + 子进程 + read 线程;initial_sink 自动注册为第一个订阅者
     pub fn spawn<S: ChunkSink>(opts: SpawnOpts, initial_sink: S) -> Result<Self, PtyError> {
+        let (rows, cols) = clamp_spawn_dims(opts.rows, opts.cols);
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(PtySize {
-                rows: opts.rows,
-                cols: opts.cols,
+                rows,
+                cols,
                 pixel_width: 0,
                 pixel_height: 0,
             })
@@ -146,6 +401,10 @@ impl Terminal {
         }
         cmd.cwd(&opts.cwd);
         for (k, v) in &opts.env {
+            if !is_valid_env_entry(k, v) {
+                tracing::warn!(key = %k, "ignoring invalid PTY env entry");
+                continue;
+            }
             cmd.env(k, v);
         }
 
@@ -154,8 +413,17 @@ impl Terminal {
             .spawn_command(cmd)
             .map_err(|e| PtyError::Spawn(e.to_string()))?;
 
+        let child_pid = child.process_id();
+        let mut child_guard = SpawnChildGuard {
+            child_pid,
+            killer: Some(child.clone_killer()),
+        };
+
         // slave 在 spawn 后立即 drop(防 fd 泄漏)
         drop(pair.slave);
+
+        #[cfg(windows)]
+        let win_job = child_pid.and_then(attach_win_job_object);
 
         // unix:自己 dup 一个 master fd 当读端,拿得到 raw fd 才能 poll + closing 检查。
         // Windows:沿用 portable-pty reader(ConPTY 无 poll,Drop 后靠 ConPTY 关闭收口)。
@@ -179,14 +447,21 @@ impl Terminal {
             .take_writer()
             .map_err(|e| PtyError::Spawn(format!("take_writer: {e}")))?;
         let killer = child.clone_killer();
-        let child_pid = child.process_id();
         let reaped_lock = Arc::new(Mutex::new(false));
         let reaped_lock_for_read = reaped_lock.clone();
         let closing = Arc::new(AtomicBool::new(false));
         let closing_for_read = closing.clone();
 
         // 多 sink:初始 sink 进 vec
-        let sinks: SinkList = Arc::new(Mutex::new(vec![(0, Box::new(initial_sink))]));
+        let initial_entry = Arc::new(SinkEntry {
+            id: 0,
+            sink: Arc::new(initial_sink),
+            gate: Mutex::new(()),
+        });
+        let sinks: SharedSinks = Arc::new(Mutex::new(SinkState {
+            entries: vec![initial_entry],
+            finished: None,
+        }));
         let sinks_for_read = sinks.clone();
         // scrollback
         let scrollback: Scrollback = Arc::new(Mutex::new(
@@ -239,31 +514,29 @@ impl Terminal {
                         Ok(_) if closing => {} // 收口中:只读空不分发
                         Ok(n) => {
                             let chunk = buf[..n].to_vec();
-                            // 修复竞态:fan-out 与 scrollback 追加在同一把
-                            // sinks 锁内串行化。add_sink 也持 sinks 锁读 scrollback 快照
-                            // + 注册,确保新 sink 不会在「快照之后、注册之前」漏掉 chunk。
-                            let Ok(lock) = sinks_for_read.lock() else {
-                                tracing::warn!("sinks mutex poisoned, pty-read 退出");
-                                break;
-                            };
-                            // 先追加 ring buffer、再 fan-out:scrollback_snapshot 只拿
-                            // scrollback 锁,若先 fan-out,收到 chunk 的一方立刻快照会读到
-                            // 追加前的 ring(CI 上偶发)。
-                            match scrollback_for_read.lock() {
-                                Ok(mut sb) => {
-                                    sb.extend(chunk.iter().copied());
-                                    trim_scrollback(&mut sb, SCROLLBACK_CAP);
-                                }
-                                Err(_) => {
-                                    drop(lock);
-                                    tracing::warn!("scrollback mutex poisoned, pty-read 退出");
+                            // 仅在 sinks 锁内追加 scrollback + 快照 sink 列表,
+                            // 释放全局锁后再逐 sink 回调(单 sink 锁 gate 保证回放先于实时 chunk)。
+                            let snapshot = {
+                                let Ok(state) = sinks_for_read.lock() else {
+                                    tracing::warn!("sinks mutex poisoned, pty-read 退出");
                                     break;
+                                };
+                                match scrollback_for_read.lock() {
+                                    Ok(mut sb) => {
+                                        push_scrollback(&mut sb, &chunk, SCROLLBACK_CAP);
+                                    }
+                                    Err(_) => {
+                                        drop(state);
+                                        tracing::warn!("scrollback mutex poisoned, pty-read 退出");
+                                        break;
+                                    }
                                 }
+                                state.entries.clone()
+                            };
+                            for entry in snapshot {
+                                let _gate = entry.gate.lock().unwrap_or_else(|p| p.into_inner());
+                                invoke_sink_push(&entry.sink, chunk.clone());
                             }
-                            for (_, s) in lock.iter() {
-                                s.push(chunk.clone());
-                            }
-                            drop(lock);
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                         #[cfg(unix)]
@@ -344,35 +617,21 @@ impl Terminal {
                         }
                     }
                 };
-                match sinks_for_read.lock() {
-                    Ok(lock) => {
-                        for (_, s) in lock.iter() {
-                            s.finish(info.clone());
-                        }
-                    }
-                    Err(_) => {
-                        tracing::warn!("sinks mutex poisoned, 无法通知 sink finish");
-                    }
+                let snapshot = {
+                    let mut state = sinks_for_read.lock().unwrap_or_else(|p| p.into_inner());
+                    state.finished = Some(info.clone());
+                    state.entries.clone()
+                };
+                for entry in snapshot {
+                    let _gate = entry.gate.lock().unwrap_or_else(|p| p.into_inner());
+                    invoke_sink_finish(&entry.sink, info.clone());
                 }
             });
         if let Err(e) = read_thread {
-            // 线程起不来但子进程已在跑:必须收口,否则 openpty + 子进程泄漏;
-            // 不能 panic(release panic=abort 会拖死整个 app)。
-            #[cfg(unix)]
-            if let Some(pid) = child_pid {
-                let pgid = pid as libc::pid_t;
-                // SAFETY: 纯 FFI;child 尚未 wait,pid/pgid 仍属本进程子进程。
-                unsafe {
-                    libc::killpg(pgid, libc::SIGKILL);
-                    libc::waitpid(pgid, std::ptr::null_mut(), 0);
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = killer.clone_killer().kill();
-            }
+            // child_guard Drop 自动负责 killpg + EINTR 重试 waitpid / killer.kill()
             return Err(PtyError::Spawn(format!("pty-read thread: {e}")));
         }
+        child_guard.disarm();
 
         Ok(Self {
             writer: Arc::new(Mutex::new(writer)),
@@ -385,6 +644,8 @@ impl Terminal {
             reaped_lock,
             closing,
             last_size: Arc::new(Mutex::new((0, 0))),
+            #[cfg(windows)]
+            _win_job: win_job,
         })
     }
 
@@ -394,42 +655,54 @@ impl Terminal {
     }
 
     /// 增加一个 sink 订阅(浮窗 attach 现有 PTY 用)
-    /// 订阅前先回放 scrollback,保证新 sink 看到完整历史
+    /// 订阅前先回放 scrollback,保证新 sink 看到完整历史;若 PTY 已 EOF 则立即送达 finish。
     ///
-    /// 竞态修复:全程持 sinks 锁完成「读 scrollback 快照 → 注册 → 回放」。
-    /// 读线程 fan-out + 追加 scrollback 也在 sinks 锁内串行化,因此:
-    ///   - 快照与注册之间不会有 chunk 漏给新 sink(读线程被 sinks 锁阻塞);
-    ///   - 回放在注册后、释放锁前完成,保证历史先于后续实时 chunk 到达,顺序不乱。
+    /// 锁序 `entry.gate -> sinks -> scrollback`:
+    ///   - 在 sinks 锁内原子读 scrollback 快照 + finished 状态 + 注册 entry, 不遗漏也不重复 chunk;
+    ///   - 释放 sinks 锁后仅持该新 sink 自己的 gate 完成历史回放(与 post-EOF finish),
+    ///     慢回调/重入 remove_sink/panic 均不阻塞或拖垮其它 sink。
     pub fn add_sink<S: ChunkSink>(&self, sink: S) -> SinkId {
-        // 锁中毒恢复而非 panic:计数器/Vec 在持锁者 panic 后结构仍完整,
-        // attach 是生产路径(浮窗),不应因别处线程 panic 而连环崩溃。
         let id = {
             let mut n = self.next_sink_id.lock().unwrap_or_else(|p| p.into_inner());
             let id = *n;
-            *n += 1;
+            *n = n.wrapping_add(1);
             id
         };
 
-        let mut sinks = self.sinks.lock().unwrap_or_else(|p| p.into_inner());
-        // 读历史快照(此时读线程被 sinks 锁挡在外,无法插入新 chunk)
-        let history: Vec<u8> = match self.scrollback.lock() {
-            Ok(sb) => sb.iter().copied().collect(),
-            Err(_) => {
-                tracing::warn!("scrollback poisoned, 新 sink 跳过历史回放");
-                Vec::new()
+        let entry = Arc::new(SinkEntry {
+            id,
+            sink: Arc::new(sink),
+            gate: Mutex::new(()),
+        });
+        let _gate = entry.gate.lock().unwrap_or_else(|p| p.into_inner());
+        let (history, finished) = {
+            let mut state = self.sinks.lock().unwrap_or_else(|p| p.into_inner());
+            let history: Vec<u8> = match self.scrollback.lock() {
+                Ok(sb) => sb.iter().copied().collect(),
+                Err(_) => {
+                    tracing::warn!("scrollback poisoned, 新 sink 跳过历史回放");
+                    Vec::new()
+                }
+            };
+            let finished = state.finished.clone();
+            if finished.is_none() {
+                state.entries.push(entry.clone());
             }
+            (history, finished)
         };
         if !history.is_empty() {
-            sink.push(history);
+            invoke_sink_push(&entry.sink, history);
         }
-        sinks.push((id, Box::new(sink)));
+        if let Some(info) = finished {
+            invoke_sink_finish(&entry.sink, info);
+        }
         id
     }
 
     /// 取消订阅(Web 端 Terminal 组件 onCleanup)
     pub fn remove_sink(&self, sink_id: SinkId) {
         match self.sinks.lock() {
-            Ok(mut sinks) => sinks.retain(|(id, _)| *id != sink_id),
+            Ok(mut state) => state.entries.retain(|e| e.id != sink_id),
             Err(_) => tracing::warn!("sinks poisoned, remove_sink 跳过"),
         }
     }
@@ -467,6 +740,8 @@ impl Terminal {
         if rows == 0 || cols == 0 {
             return Ok(()); // 无效尺寸(0×0 容器),忽略
         }
+        let rows = rows.clamp(1, MAX_PTY_DIM);
+        let cols = cols.clamp(1, MAX_PTY_DIM);
         // 持 last_size 锁跨越整个下发(锁序 last_size → master,无他处反序,不死锁):
         // - TIOCSWINSZ 成功后才记录新值——失败不留脏值,否则同尺寸重试被幂等挡掉,
         //   且 size() 会报告一个 PTY 从未生效的尺寸,误导前端的污染检测;
@@ -526,16 +801,26 @@ impl Drop for Terminal {
         // 先让读线程进入收口模式:逃出进程组、仍持 slave 的后代不会给 EOF,靠这个退出。
         self.closing.store(true, Ordering::SeqCst);
         #[cfg(unix)]
-        if let Some(pid) = self.child_pid {
-            let pgid = pid as libc::pid_t;
+        if let Some(pgid) = self.child_pid.and_then(valid_pgid) {
+            let fg_pgid = self
+                .master
+                .lock()
+                .ok()
+                .and_then(|m| m.process_group_leader())
+                .filter(|&fg| fg > 1 && fg != pgid);
             {
                 let reaped = self.reaped_lock.lock().unwrap_or_else(|p| p.into_inner());
                 if *reaped {
                     return;
                 }
                 // SAFETY: 纯 FFI;持 reaped_lock 且 *reaped == false,子进程尚未被收尸,
-                // pgid 仍属本进程子进程的进程组,不可能被复用。
-                unsafe { libc::killpg(pgid, libc::SIGHUP) };
+                // pgid (> 1) 属本进程子进程组; fg_pgid (> 1) 为当前控制终端前台进程组。
+                unsafe {
+                    libc::killpg(pgid, libc::SIGHUP);
+                    if let Some(fg) = fg_pgid {
+                        libc::killpg(fg, libc::SIGHUP);
+                    }
+                }
             }
             // SIGHUP 免疫进程(nohup/自定义 handler)500ms 后仍未退出 → SIGKILL。
             // 分离线程执行,不阻塞 Drop 调用方;用 Builder 避免线程创建失败时 panic。
@@ -547,7 +832,12 @@ impl Drop for Terminal {
                     let reaped = reaped_lock.lock().unwrap_or_else(|p| p.into_inner());
                     if !*reaped {
                         // SAFETY: 同上,持 reaped_lock 且尚未收尸。
-                        unsafe { libc::killpg(pgid, libc::SIGKILL) };
+                        unsafe {
+                            libc::killpg(pgid, libc::SIGKILL);
+                            if let Some(fg) = fg_pgid {
+                                libc::killpg(fg, libc::SIGKILL);
+                            }
+                        }
                     }
                 });
             if let Err(e) = spawned {
@@ -559,12 +849,17 @@ impl Drop for Terminal {
                 let reaped = self.reaped_lock.lock().unwrap_or_else(|p| p.into_inner());
                 if !*reaped {
                     // SAFETY: 同上。
-                    unsafe { libc::killpg(pgid, libc::SIGKILL) };
+                    unsafe {
+                        libc::killpg(pgid, libc::SIGKILL);
+                        if let Some(fg) = fg_pgid {
+                            libc::killpg(fg, libc::SIGKILL);
+                        }
+                    }
                 }
             }
             return;
         }
-        // Windows(TerminateProcess)/ unix 无 pid 兜底
+        // Windows(TerminateProcess + _win_job CloseHandle)/ unix 无有效 pid 兜底
         {
             let reaped = self.reaped_lock.lock().unwrap_or_else(|p| p.into_inner());
             if *reaped {
@@ -723,6 +1018,65 @@ mod scrollback_tests {
         assert!(!s.is_empty());
         assert!(text.ends_with(s));
     }
+
+    #[test]
+    fn trim_scrollback_without_newline_aligns_to_escape_boundary() {
+        // 无换行但有后续 ESC: 推进到首个 0x1B, 不从半截 CSI 参数起头
+        let mut sb = VecDeque::new();
+        sb.extend(b"prefix\x1B[38;5;196mRED\x1B[0m world");
+        trim_scrollback(&mut sb, 22); // 落在 "38;5;196mRED\x1B[0m world" 中间
+        let bytes: Vec<u8> = sb.into_iter().collect();
+        assert!(
+            bytes.starts_with(b"\x1B[0m"),
+            "should advance to first ESC boundary, got {:?}",
+            String::from_utf8_lossy(&bytes)
+        );
+
+        // 无换行也无后续 ESC, 头部为被截断 CSI 残片: 丢弃半截 CSI
+        let mut sb2 = VecDeque::new();
+        sb2.extend(b"aaaa\x1B[38;5;196mvisible");
+        trim_scrollback(&mut sb2, 16); // "[38;5;196mvisible"
+        let bytes2: Vec<u8> = sb2.into_iter().collect();
+        assert_eq!(bytes2, b"visible");
+    }
+
+    #[test]
+    fn push_scrollback_drains_before_extend_to_bound_capacity() {
+        let cap = 64;
+        let mut sb = VecDeque::with_capacity(cap);
+        let initial_cap = sb.capacity();
+        for _ in 0..20 {
+            push_scrollback(&mut sb, b"0123456789abcdef\n", cap);
+        }
+        assert!(sb.len() <= cap);
+        assert_eq!(
+            sb.capacity(),
+            initial_cap,
+            "VecDeque capacity should not grow when draining before extend"
+        );
+    }
+
+    #[test]
+    fn spawn_dims_and_env_validation() {
+        assert_eq!(clamp_spawn_dims(0, 0), (DEFAULT_ROWS, DEFAULT_COLS));
+        assert_eq!(clamp_spawn_dims(5000, 60000), (MAX_PTY_DIM, MAX_PTY_DIM));
+        assert_eq!(clamp_spawn_dims(30, 120), (30, 120));
+
+        assert!(is_valid_env_entry("TERM", "xterm-256color"));
+        assert!(!is_valid_env_entry("", "val"));
+        assert!(!is_valid_env_entry("A=B", "val"));
+        assert!(!is_valid_env_entry("A\0B", "val"));
+        assert!(!is_valid_env_entry("KEY", "val\0ue"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn valid_pgid_rejects_zero_one_and_overflow() {
+        assert_eq!(valid_pgid(0), None);
+        assert_eq!(valid_pgid(1), None);
+        assert_eq!(valid_pgid(u32::MAX), None);
+        assert_eq!(valid_pgid(42), Some(42));
+    }
 }
 
 // 公开标准 sink 实现:把 chunk 推进 std mpsc channel,供测试 / 简单消费者用。
@@ -774,6 +1128,9 @@ pub mod sinks {
         OscEsc,
     }
 
+    /// 未终结 OSC/DCS/APC/PM/SOS 最大消费长度: 超过后强制回 Ground, 防止畸形控制串永久卡死 TailSink。
+    const TAIL_MAX_OSC_BYTES: usize = 4096;
+
     struct TailInner {
         current_line: String,
         current_line_chars: usize,
@@ -783,6 +1140,7 @@ pub mod sinks {
         /// 分屏场景下 emit_tasks_changed 用这个挑该 task 下"最近活跃"的终端.
         last_update_ms: u64,
         ansi_state: AnsiState,
+        osc_bytes: usize,
         /// 跨 chunk 截断的不完整 UTF-8 多字节前缀(最多 3 字节)。
         utf8_tail: [u8; 3],
         utf8_len: usize,
@@ -790,6 +1148,9 @@ pub mod sinks {
 
     impl TailInner {
         fn push_char(&mut self, c: char, touched: &mut bool) {
+            if self.max_chars == 0 {
+                return;
+            }
             match self.ansi_state {
                 AnsiState::Ground => {
                     if c == '\x1B' {
@@ -802,8 +1163,8 @@ pub mod sinks {
                         }
                         self.current_line.clear();
                         self.current_line_chars = 0;
-                    } else if (c as u32) >= 0x20 && c != '\x7F' {
-                        // 排除 DEL(0x7F):它满足 >= 0x20 但不是可见字形
+                    } else if !c.is_control() {
+                        // 过滤全部 C0(0x00-0x1F)、DEL(0x7F) 与 C1(0x80-0x9F) 控制字符
                         self.current_line.push(c);
                         self.current_line_chars += 1;
                         *touched = true;
@@ -823,7 +1184,10 @@ pub mod sinks {
                 AnsiState::Esc => {
                     self.ansi_state = match c {
                         '[' => AnsiState::Csi,
-                        ']' | 'P' | '^' | '_' => AnsiState::Osc,
+                        ']' | 'P' | '^' | '_' | 'X' => {
+                            self.osc_bytes = 0;
+                            AnsiState::Osc
+                        }
                         '\x20'..='\x2F' | 'O' | 'N' => AnsiState::EscIntermediate,
                         '\x1B' => AnsiState::Esc,
                         _ => AnsiState::Ground,
@@ -846,16 +1210,37 @@ pub mod sinks {
                 AnsiState::Osc => {
                     if matches!(c, '\x07' | '\x18' | '\x1A') {
                         self.ansi_state = AnsiState::Ground;
+                        self.osc_bytes = 0;
                     } else if c == '\x1B' {
                         self.ansi_state = AnsiState::OscEsc;
+                    } else {
+                        self.osc_bytes = self.osc_bytes.saturating_add(c.len_utf8());
+                        if self.osc_bytes >= TAIL_MAX_OSC_BYTES {
+                            self.ansi_state = AnsiState::Ground;
+                            self.osc_bytes = 0;
+                        }
                     }
                 }
                 AnsiState::OscEsc => {
                     self.ansi_state = match c {
-                        '\\' | '\x07' => AnsiState::Ground,
+                        '\\' | '\x07' | '\x18' | '\x1A' => {
+                            self.osc_bytes = 0;
+                            AnsiState::Ground
+                        }
                         '\x1B' => AnsiState::OscEsc,
-                        '[' => AnsiState::Csi,
-                        _ => AnsiState::Osc,
+                        '[' => {
+                            self.osc_bytes = 0;
+                            AnsiState::Csi
+                        }
+                        _ => {
+                            self.osc_bytes = self.osc_bytes.saturating_add(1 + c.len_utf8());
+                            if self.osc_bytes >= TAIL_MAX_OSC_BYTES {
+                                self.osc_bytes = 0;
+                                AnsiState::Ground
+                            } else {
+                                AnsiState::Osc
+                            }
+                        }
                     };
                 }
             }
@@ -963,6 +1348,7 @@ pub mod sinks {
                 max_chars,
                 last_update_ms: 0,
                 ansi_state: AnsiState::Ground,
+                osc_bytes: 0,
                 utf8_tail: [0; 3],
                 utf8_len: 0,
             }));
@@ -1159,6 +1545,32 @@ pub mod sinks {
             std::thread::sleep(std::time::Duration::from_millis(3));
             sink.push(b"\x1B[2K\x1B[1G".to_vec());
             assert_eq!(h.last_update_ms(), before, "纯 ANSI 不应推进 ts");
+        }
+
+        #[test]
+        fn tail_zero_max_chars_is_safe_noop() {
+            let (sink, h) = TailSink::new(0);
+            sink.push(vec![b'a'; 10_000]);
+            assert_eq!(h.snapshot(), None);
+            assert_eq!(h.last_update_ms(), 0);
+        }
+
+        #[test]
+        fn tail_unterminated_osc_aborts_after_4kb() {
+            let (sink, h) = TailSink::new(80);
+            let mut payload = b"\x1B]0;".to_vec();
+            payload.extend(std::iter::repeat_n(b'x', TAIL_MAX_OSC_BYTES));
+            payload.extend_from_slice(b"\nrecovered line\n");
+            sink.push(payload);
+            assert_eq!(h.snapshot().as_deref(), Some("recovered line"));
+        }
+
+        #[test]
+        fn tail_filters_c1_controls() {
+            let (sink, h) = TailSink::new(80);
+            // U+0085 (NEL) / U+009B (C1 CSI) 属于 Unicode C1 控制字符, 不应混入末行文本
+            sink.push("hello\u{0085}\u{009B}world".as_bytes().to_vec());
+            assert_eq!(h.snapshot().as_deref(), Some("helloworld"));
         }
     }
 }

@@ -100,7 +100,7 @@ impl EnvFile {
                 }
             }
         }
-        // [env] 显式优先(覆盖 proxy 注入的同名 key)
+        // [env] 显式优先(覆盖 proxy 注入的同名 key;Windows 下环境变量名大小写不敏感)
         for (k, v) in &self.env {
             // std::process::Command::env 对含 '=' 或 NUL 的 key、含 NUL 的 value 会 panic;
             // env.toml 用户可控,跳过非法对并记 warn,避免 PTY spawn 时崩溃。
@@ -108,6 +108,8 @@ impl EnvFile {
                 tracing::warn!(key = %k, "skipping invalid env var (contains '=' or NUL)");
                 continue;
             }
+            #[cfg(target_os = "windows")]
+            out.retain(|existing_k, _| !existing_k.eq_ignore_ascii_case(k));
             out.insert(k.clone(), v.clone());
         }
         out.into_iter().collect()

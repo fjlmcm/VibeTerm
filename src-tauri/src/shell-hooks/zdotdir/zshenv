@@ -30,3 +30,14 @@ if [[ -n "$VIBETERM_USER_ZDOTDIR" && -f "$VIBETERM_USER_ZDOTDIR/.zshenv" ]]; the
 	fi
 	ZDOTDIR="$VIBETERM_ZDOTDIR"
 fi
+
+# 非交互且非 login 的子 shell(如 `zsh -c ...`)不会跑 .zprofile/.zshrc/.zlogin,
+# 在此还原用户 ZDOTDIR 并清理 VIBETERM_* 临时变量,避免把注入目录泄漏给子进程。
+if [[ ! -o interactive && ! -o login ]]; then
+	if [[ -n "$VIBETERM_HAD_ZDOTDIR" ]]; then
+		ZDOTDIR="$VIBETERM_USER_ZDOTDIR"
+	else
+		builtin unset ZDOTDIR
+	fi
+	builtin unset VIBETERM_INJECTION VIBETERM_ZDOTDIR VIBETERM_USER_ZDOTDIR VIBETERM_HAD_ZDOTDIR
+fi

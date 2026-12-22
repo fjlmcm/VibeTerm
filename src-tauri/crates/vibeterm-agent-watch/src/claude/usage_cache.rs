@@ -12,10 +12,10 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use notify::{Event, EventKind, RecursiveMode, Watcher};
+use notify::{Event, EventKind, RecursiveMode};
 use tokio::sync::mpsc;
 
-use crate::UsageCache;
+use crate::{QuotaWindow, UsageCache};
 
 /// 解析的事件 — None 表示文件不存在或读取失败 (前端应显示 "—").
 #[derive(Debug, Clone, serde::Serialize, specta::Type)]
@@ -33,6 +33,37 @@ pub fn cache_path() -> Option<PathBuf> {
 /// usage_cache.json 通常 < 50KB. 4MB 是宽松上限, 防异常文件 OOM.
 const USAGE_CACHE_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+fn clear_if_expired(win: Option<QuotaWindow>, now_ms: i64) -> Option<QuotaWindow> {
+    let mut w = win?;
+    if let Some(ref ts) = w.resets_at {
+        if let Some(reset_ms) = super::blocks::chrono_parse_iso(ts) {
+            if reset_ms <= now_ms {
+                w.utilization = 0.0;
+                w.resets_at = None;
+            }
+        }
+    }
+    Some(w)
+}
+
+/// 将 `resets_at` 已过期的配额窗口归零并清空重置时间, 防止陈旧缓存一直显示高占用。
+fn sanitize_expired_windows(mut cache: UsageCache, now_ms: i64) -> UsageCache {
+    cache.five_hour = clear_if_expired(cache.five_hour, now_ms);
+    cache.seven_day = clear_if_expired(cache.seven_day, now_ms);
+    cache.seven_day_sonnet = clear_if_expired(cache.seven_day_sonnet, now_ms);
+    cache.seven_day_opus = clear_if_expired(cache.seven_day_opus, now_ms);
+    cache.seven_day_oauth_apps = clear_if_expired(cache.seven_day_oauth_apps, now_ms);
+    cache
+}
+
 /// 同步读一次 cache 文件; 文件不存在、非普通文件(含 symlink)、超限或解析失败都返回 None.
 /// 调用方应只在 Claude 可能已用过的场景下调用 (UI 显示降级).
 pub fn read_once() -> Option<UsageCache> {
@@ -41,24 +72,15 @@ pub fn read_once() -> Option<UsageCache> {
 }
 
 fn read_bounded_cache_bytes(path: &Path) -> Option<(Vec<u8>, i64)> {
-    // symlink_metadata 不跟随符号链接: FileType::is_file() 对 symlink/目录/FIFO 均为 false
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    if !meta.file_type().is_file() {
-        tracing::warn!("usage_cache: refusing non-regular file {}", path.display());
-        return None;
-    }
-    if meta.len() > USAGE_CACHE_MAX_BYTES {
-        tracing::warn!("usage_cache: refusing oversized {} bytes", meta.len());
-        return None;
-    }
-    let mtime_ms = meta
-        .modified()
+    let (file, len) = crate::open_regular_readonly(path, USAGE_CACHE_MAX_BYTES)?;
+    let mtime_ms = file
+        .metadata()
         .ok()
+        .and_then(|m| m.modified().ok())
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as i64)
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
         .unwrap_or(0);
-    let file = std::fs::File::open(path).ok()?;
-    let mut bytes = Vec::with_capacity(meta.len().min(USAGE_CACHE_MAX_BYTES) as usize);
+    let mut bytes = Vec::with_capacity(len.min(USAGE_CACHE_MAX_BYTES) as usize);
     file.take(USAGE_CACHE_MAX_BYTES + 1)
         .read_to_end(&mut bytes)
         .ok()?;
@@ -75,6 +97,7 @@ fn read_bounded_cache_bytes(path: &Path) -> Option<(Vec<u8>, i64)> {
 fn read_once_at(path: &Path) -> Option<UsageCache> {
     let (bytes, _) = read_bounded_cache_bytes(path)?;
     serde_json::from_slice::<UsageCache>(&bytes)
+        .map(|c| sanitize_expired_windows(c, now_ms()))
         .map_err(|e| {
             tracing::warn!("usage_cache parse failed: {e}");
             e
@@ -100,6 +123,7 @@ fn read_with_mtime_at(path: &Path) -> UsageCacheUpdate {
         };
     };
     let cache = serde_json::from_slice::<UsageCache>(&bytes)
+        .map(|c| sanitize_expired_windows(c, now_ms()))
         .map_err(|e| {
             tracing::warn!("usage_cache parse failed: {e}");
             e
@@ -108,7 +132,7 @@ fn read_with_mtime_at(path: &Path) -> UsageCacheUpdate {
     UsageCacheUpdate { cache, mtime_ms }
 }
 
-/// 启动 watcher; 通过 `tx` 推送 update. 后台 tokio task 持有 watcher 直到 sender 关闭.
+/// 启动 watcher; 通过 `tx` 推送 update. 后台线程持有 watcher 直到 sender 关闭.
 /// 启动时立刻推一次当前值 (即使是 None) 让前端拿到初始状态.
 pub fn spawn_watcher(tx: mpsc::UnboundedSender<UsageCacheUpdate>) {
     // 立刻推一次初值
@@ -124,63 +148,23 @@ pub fn spawn_watcher(tx: mpsc::UnboundedSender<UsageCacheUpdate>) {
         Some(p) => p.to_path_buf(),
         None => return,
     };
-
-    // 用 std::thread 而非 tokio spawn_blocking: setup 阶段可能还没进 tokio runtime,
-    // 且 watcher 是纯阻塞 loop, 不需要 tokio 调度.
-    std::thread::spawn(move || {
-        // 目录可能尚未存在(用户从未跑过 Claude): 轮询等待出现后再挂 watcher, 通道关闭则退出
-        let existed = watch_dir.is_dir();
-        if !crate::wait_for_dir(&watch_dir, &tx) {
-            return;
-        }
-        let (notify_tx, notify_rx) = std::sync::mpsc::channel::<notify::Result<Event>>();
-        let mut watcher = match notify::recommended_watcher(notify_tx) {
-            Ok(w) => w,
-            Err(e) => {
-                tracing::warn!("usage_cache: watcher init failed: {e}");
-                return;
-            }
-        };
-        if let Err(e) = watcher.watch(&watch_dir, RecursiveMode::NonRecursive) {
-            tracing::warn!("usage_cache: watch {} failed: {e}", watch_dir.display());
-            return;
-        }
-        tracing::info!("usage_cache: watching {}", watch_dir.display());
-        if !existed && tx.send(read_with_mtime()).is_err() {
-            return;
-        }
-
-        // 简单 debounce: 收到事件后等 100ms, 期间继续吸收事件
-        let target_name = path.file_name().map(|n| n.to_os_string());
-        loop {
-            // 阻塞等第一个事件
-            let first = match notify_rx.recv() {
-                Ok(r) => r,
-                Err(_) => return, // channel 关闭
-            };
-            if !is_relevant(&first, &target_name) {
-                continue;
-            }
-            // debounce 窗口
-            let deadline = std::time::Instant::now() + Duration::from_millis(100);
-            while let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) {
-                if let Ok(ev) = notify_rx.recv_timeout(remaining) {
-                    let _ = ev; // 吸收掉, 不关心内容
-                } else {
-                    break;
-                }
-            }
-            let update = read_with_mtime();
-            if tx.send(update).is_err() {
-                tracing::info!("usage_cache: receiver dropped, stopping watcher");
-                return;
-            }
-        }
-    });
+    let target_name = path.file_name().map(|n| n.to_os_string());
+    crate::spawn_dir_watcher(
+        "usage_cache",
+        watch_dir,
+        RecursiveMode::NonRecursive,
+        Duration::from_millis(100),
+        tx,
+        move |ev| is_relevant(ev, &target_name),
+        read_with_mtime,
+    );
 }
 
 fn is_relevant(ev: &notify::Result<Event>, target_name: &Option<std::ffi::OsString>) -> bool {
-    let Ok(ev) = ev else { return false };
+    let Ok(ev) = ev else { return true };
+    if ev.need_rescan() {
+        return true;
+    }
     // 我们关心: usage_cache.json 的 Create / Modify / Remove
     // 但 atomic write 会触发 .lock 文件事件 — 这些不相关
     let Some(name) = target_name.as_ref() else {
@@ -223,6 +207,34 @@ mod tests {
             .resets_at
             .is_none());
         assert!(!parsed.extra_usage.as_ref().unwrap().is_enabled);
+    }
+
+    #[test]
+    fn null_fields_default_and_expired_windows_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("usage_cache.json");
+        std::fs::write(
+            &file,
+            r#"{
+                "five_hour": {"utilization": 85.0, "resets_at": "2020-01-01T00:00:00Z"},
+                "seven_day": {"utilization": 42.0, "resets_at": "2099-01-01T00:00:00Z"},
+                "seven_day_sonnet": {"utilization": null, "resets_at": null},
+                "extra_usage": {"is_enabled": null}
+            }"#,
+        )
+        .unwrap();
+        let parsed = read_once_at(&file).expect("should parse with null fields");
+        // 已过期的 5h 窗口应归零并清空 resets_at
+        let fh = parsed.five_hour.unwrap();
+        assert_eq!(fh.utilization, 0.0);
+        assert_eq!(fh.resets_at, None);
+        // 未过期的 7d 窗口保留
+        let sd = parsed.seven_day.unwrap();
+        assert_eq!(sd.utilization, 42.0);
+        assert_eq!(sd.resets_at.as_deref(), Some("2099-01-01T00:00:00Z"));
+        // null 数值/布尔回退默认值
+        assert_eq!(parsed.seven_day_sonnet.unwrap().utilization, 0.0);
+        assert!(!parsed.extra_usage.unwrap().is_enabled);
     }
 
     #[test]

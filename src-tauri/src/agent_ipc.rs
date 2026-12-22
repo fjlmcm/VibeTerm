@@ -3,6 +3,8 @@
 
 use vibeterm_ipc::IpcResult;
 
+use crate::require_main_window;
+
 // ============================
 // IPC commands — AI CLI 检测
 // ============================
@@ -13,6 +15,36 @@ pub(crate) struct CliStatus {
     path: Option<String>,
 }
 
+const POSIX_PATH_SCRIPT: &str = "printf '__VT_PATH_START__%s__VT_PATH_END__' \"$PATH\"";
+const FISH_PATH_SCRIPT: &str =
+    "printf '__VT_PATH_START__%s__VT_PATH_END__' (string join : -- $PATH)";
+
+/// 按 `$SHELL` basename 选择安全的 login shell 与 PATH 打印脚本:
+///   - `fish` 用 `string join : -- $PATH`(直接 `"$PATH"` 会空格分隔破坏 PATH)
+///   - 常见 POSIX shell(`zsh`/`bash`/`sh`/`dash`/`ksh`/`mksh`/`ash`)直接跑 POSIX 脚本
+///   - 其它非 POSIX/未知 shell(`csh`/`tcsh`/`nu` 等)回退 `/bin/zsh`(或 `/bin/sh`)。
+#[cfg(any(unix, test))]
+pub(crate) fn resolve_login_shell_cmd(raw_shell: &str) -> (String, &'static str) {
+    let base = std::path::Path::new(raw_shell)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    match base {
+        "fish" => (raw_shell.to_string(), FISH_PATH_SCRIPT),
+        "zsh" | "bash" | "sh" | "dash" | "ksh" | "mksh" | "ash" => {
+            (raw_shell.to_string(), POSIX_PATH_SCRIPT)
+        }
+        _ => {
+            let fallback = if std::path::Path::new("/bin/zsh").exists() {
+                "/bin/zsh"
+            } else {
+                "/bin/sh"
+            };
+            (fallback.to_string(), POSIX_PATH_SCRIPT)
+        }
+    }
+}
+
 /// 从 login shell 读完整 PATH —— macOS GUI app(Dock/Launchpad 启动)的进程 PATH
 /// 不含 ~/.zshrc/.zprofile 里加的目录(homebrew / npm global / nvm 等), 直接 which 会
 /// 漏报 "未安装"。读 login shell 的 PATH 修正, 用唯一标记提取避免 rc 其它输出干扰。
@@ -20,20 +52,23 @@ pub(crate) struct CliStatus {
 /// 不存在 macOS 的 PATH 丢失问题,npm 全局目录默认就在用户 PATH 里。
 ///
 /// `-ilc` 会 source rc 文件,rc 里卡住(等输入 / 网络)会挂死调用方:stdin 接 null,
-/// 并加 3s 超时 —— 超时 kill 子进程返回 None,调用方退回当前进程 PATH。
+/// 独立进程组(`process_group(0)`)+ 3s 超时 —— 超时 `killpg` 整组杀掉并回收子进程,
+/// 且超时分支不 `reader.join()`,绝不挂死调用方。
+#[cfg(unix)]
 pub(crate) fn login_shell_path() -> Option<String> {
+    use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
     const START: &str = "__VT_PATH_START__";
     const END: &str = "__VT_PATH_END__";
-    let shell = std::env::var("SHELL").ok()?;
-    let mut child = Command::new(&shell)
-        .args([
-            "-ilc",
-            "printf '__VT_PATH_START__%s__VT_PATH_END__' \"$PATH\"",
-        ])
+    let raw_shell = std::env::var("SHELL").ok()?;
+    let (shell, script) = resolve_login_shell_cmd(&raw_shell);
+    let mut cmd = Command::new(&shell);
+    cmd.args(["-ilc", script])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .process_group(0);
+    let mut child = cmd
         .spawn()
         .map_err(|e| tracing::warn!("login_shell_path: spawn {shell} failed: {e}"))
         .ok()?;
@@ -48,10 +83,19 @@ pub(crate) fn login_shell_path() -> Option<String> {
     let out = match rx.recv_timeout(std::time::Duration::from_secs(3)) {
         Ok(buf) => buf,
         Err(_) => {
-            tracing::warn!("login_shell_path: {shell} -ilc timed out after 3s, killing");
+            tracing::warn!(
+                "login_shell_path: {shell} -ilc timed out after 3s, killing process group"
+            );
+            let pid = child.id() as libc::pid_t;
+            if pid > 1 {
+                // SAFETY: child 经 process_group(0) 自成进程组,pid > 1 防止误杀 PID 0/1。
+                unsafe {
+                    libc::killpg(pid, libc::SIGKILL);
+                }
+            }
             let _ = child.kill();
             let _ = child.wait();
-            let _ = reader.join();
+            // 超时分支不调用 reader.join():若孙进程继承了 stdout fd 未立刻退出,join 会挂死。
             return None;
         }
     };
@@ -61,7 +105,13 @@ pub(crate) fn login_shell_path() -> Option<String> {
     let a = s.find(START)? + START.len();
     let b = s[a..].find(END)? + a;
     let p = &s[a..b];
-    (!p.is_empty()).then(|| p.to_string())
+    // 校验 PATH 至少包含冒号分隔符,防止异常 shell 输出把 PATH 污染成单个无意义串。
+    (!p.is_empty() && p.contains(':')).then(|| p.to_string())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn login_shell_path() -> Option<String> {
+    None
 }
 
 /// 等 `spawn_blocking` 任务完成;panic / 取消时记日志并降级为 `fallback`。
@@ -78,7 +128,8 @@ pub(crate) async fn join_blocking_or<T>(
 }
 
 #[tauri::command]
-pub(crate) async fn detect_ai_clis() -> IpcResult<Vec<CliStatus>> {
+pub(crate) async fn detect_ai_clis(window: tauri::WebviewWindow) -> IpcResult<Vec<CliStatus>> {
+    require_main_window(&window)?;
     // 暂时只检测 claude / codex(其它 agent 的状态嗅探不依赖此检测, 需要时再加回)
     let targets = ["claude", "codex"];
     // login shell 的完整 PATH(GUI 启动时进程 PATH 不全);失败回退进程 PATH.
@@ -109,16 +160,26 @@ pub(crate) async fn detect_ai_clis() -> IpcResult<Vec<CliStatus>> {
 /// Claude usage_cache.json 当前快照 — 前端启动时拉一次, 之后靠
 /// `claude_usage_changed` 事件增量更新.
 #[tauri::command]
-pub(crate) async fn get_claude_usage_cache() -> IpcResult<Option<vibeterm_agent_watch::UsageCache>>
-{
-    Ok(vibeterm_agent_watch::claude::usage_cache::read_once())
+pub(crate) async fn get_claude_usage_cache(
+    window: tauri::WebviewWindow,
+) -> IpcResult<Option<vibeterm_agent_watch::UsageCache>> {
+    require_main_window(&window)?;
+    Ok(join_blocking_or(
+        tokio::task::spawn_blocking(vibeterm_agent_watch::claude::usage_cache::read_once),
+        None,
+        "get_claude_usage_cache",
+    )
+    .await)
 }
 
 /// Claude 当前活跃 session (mtime 最新的 jsonl). 前端启动拉一次, 之后靠
 /// `claude_session_changed` 事件增量更新.
 /// 注意 v2 实现是全局取最新 — v4 会改成按 cwd 过滤.
 #[tauri::command]
-pub(crate) async fn get_claude_session() -> IpcResult<Option<vibeterm_agent_watch::ClaudeSession>> {
+pub(crate) async fn get_claude_session(
+    window: tauri::WebviewWindow,
+) -> IpcResult<Option<vibeterm_agent_watch::ClaudeSession>> {
+    require_main_window(&window)?;
     // 文件 I/O 重 (扫多个 project dir + 最大 64MB jsonl), 走 spawn_blocking 不阻塞 tokio runtime.
     Ok(join_blocking_or(
         tokio::task::spawn_blocking(vibeterm_agent_watch::claude::project::read_once),
@@ -129,7 +190,10 @@ pub(crate) async fn get_claude_session() -> IpcResult<Option<vibeterm_agent_watc
 }
 
 #[tauri::command]
-pub(crate) async fn get_codex_session() -> IpcResult<Option<vibeterm_agent_watch::CodexSnapshot>> {
+pub(crate) async fn get_codex_session(
+    window: tauri::WebviewWindow,
+) -> IpcResult<Option<vibeterm_agent_watch::CodexSnapshot>> {
+    require_main_window(&window)?;
     // 文件 I/O 重 (扫近 3 天 rollout), 走 spawn_blocking 不阻塞 tokio runtime.
     Ok(join_blocking_or(
         tokio::task::spawn_blocking(vibeterm_agent_watch::codex::session::read_once),
@@ -143,7 +207,9 @@ pub(crate) async fn get_codex_session() -> IpcResult<Option<vibeterm_agent_watch
 #[tauri::command]
 pub(crate) async fn get_claude_session_by_cwd(
     cwd: String,
+    window: tauri::WebviewWindow,
 ) -> IpcResult<Option<vibeterm_agent_watch::ClaudeSession>> {
+    require_main_window(&window)?;
     // 文件 I/O 重, 走 spawn_blocking 不阻塞 tokio runtime.
     Ok(join_blocking_or(
         tokio::task::spawn_blocking(move || {
@@ -159,7 +225,9 @@ pub(crate) async fn get_claude_session_by_cwd(
 #[tauri::command]
 pub(crate) async fn get_codex_session_by_cwd(
     cwd: String,
+    window: tauri::WebviewWindow,
 ) -> IpcResult<Option<vibeterm_agent_watch::CodexSnapshot>> {
+    require_main_window(&window)?;
     // 文件 I/O 重 (扫近 3 天 rollout), 走 spawn_blocking 不阻塞 tokio runtime.
     Ok(join_blocking_or(
         tokio::task::spawn_blocking(move || {
@@ -183,15 +251,12 @@ pub(crate) struct ResumeInfo {
     command: String,
 }
 
-/// 单引号包裹 + 转义,安全拼进发往 shell 的命令(session_id 为 UUID,防御性处理)。
-pub(crate) fn shell_single_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
-
-/// session_id 格式断言:仅允许 ASCII 字母数字 + `-` `_`(claude/codex 均为 UUID 形态)。
-/// 拒绝换行 / 控制字符 / shell 元字符 —— 命令注入纵深防御:不合格直接不构造 resume 命令。
+/// session_id 格式断言:仅允许 1..=128 字符的 `[A-Za-z0-9_][A-Za-z0-9_-]*`(拒绝 `-` 开头防选项注入)。
+/// 满足该字符集的字符串无需引号,在 POSIX sh/zsh/bash、PowerShell 与 cmd.exe 下均语义一致且零注入风险。
 pub(crate) fn valid_session_id(s: &str) -> bool {
     !s.is_empty()
+        && s.len() <= 128
+        && !s.starts_with('-')
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
@@ -200,7 +265,9 @@ pub(crate) fn valid_session_id(s: &str) -> bool {
 pub(crate) async fn agent_resume_command(
     cwd: String,
     agent_kind: Option<String>,
+    window: tauri::WebviewWindow,
 ) -> IpcResult<Option<ResumeInfo>> {
+    require_main_window(&window)?;
     let kind = agent_kind.unwrap_or_default();
     Ok(tokio::task::spawn_blocking(move || -> Option<ResumeInfo> {
         match kind.as_str() {
@@ -210,7 +277,7 @@ pub(crate) async fn agent_resume_command(
                     return None;
                 }
                 Some(ResumeInfo {
-                    command: format!("claude --resume {}", shell_single_quote(&sid)),
+                    command: format!("claude --resume {sid}"),
                     agent: "claude".into(),
                     session_id: sid,
                 })
@@ -221,7 +288,7 @@ pub(crate) async fn agent_resume_command(
                     return None;
                 }
                 Some(ResumeInfo {
-                    command: format!("codex resume {}", shell_single_quote(&sid)),
+                    command: format!("codex resume {sid}"),
                     agent: "codex".into(),
                     session_id: sid,
                 })
@@ -240,7 +307,9 @@ pub(crate) async fn agent_resume_command(
 #[tauri::command]
 pub(crate) async fn get_claude_block_by_cwd(
     cwd: String,
+    window: tauri::WebviewWindow,
 ) -> IpcResult<Option<vibeterm_agent_watch::claude::blocks::ActiveBlock>> {
+    require_main_window(&window)?;
     // 文件 I/O 重 (read_to_string jsonl), 走 spawn_blocking 不阻塞 tokio runtime.
     Ok(join_blocking_or(
         tokio::task::spawn_blocking(move || {
@@ -258,7 +327,9 @@ pub(crate) async fn get_claude_block_by_cwd(
 #[tauri::command]
 pub(crate) async fn get_codex_block_by_cwd(
     cwd: String,
+    window: tauri::WebviewWindow,
 ) -> IpcResult<Option<vibeterm_agent_watch::claude::blocks::ActiveBlock>> {
+    require_main_window(&window)?;
     Ok(join_blocking_or(
         tokio::task::spawn_blocking(move || {
             vibeterm_agent_watch::codex::blocks::active_block_for_cwd(&cwd)
@@ -272,7 +343,8 @@ pub(crate) async fn get_codex_block_by_cwd(
 /// 跨所有 Claude project 累加过去 24h 的 token 用量.
 /// 文件 I/O + 行扫描重, 走 `spawn_blocking` 不阻塞 tokio runtime.
 #[tauri::command]
-pub(crate) async fn get_claude_tokens_today() -> IpcResult<u64> {
+pub(crate) async fn get_claude_tokens_today(window: tauri::WebviewWindow) -> IpcResult<u64> {
+    require_main_window(&window)?;
     Ok(join_blocking_or(
         tokio::task::spawn_blocking(vibeterm_agent_watch::claude::project::total_tokens_last_24h),
         0,
@@ -284,11 +356,49 @@ pub(crate) async fn get_claude_tokens_today() -> IpcResult<u64> {
 /// Claude 当前订阅 plan (`Max 20x` / `Pro` / `Free` ...). 未登录返回 None.
 /// 读 ~/.claude.json + 解析, 走 `spawn_blocking`.
 #[tauri::command]
-pub(crate) async fn get_claude_plan() -> IpcResult<Option<String>> {
+pub(crate) async fn get_claude_plan(window: tauri::WebviewWindow) -> IpcResult<Option<String>> {
+    require_main_window(&window)?;
     Ok(join_blocking_or(
         tokio::task::spawn_blocking(vibeterm_agent_watch::claude::claude_config::plan_label),
         None,
         "get_claude_plan",
     )
     .await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valid_session_id_rejects_flags_too_long_and_shell_chars() {
+        assert!(valid_session_id("a1b2c3d4-e5f6-7890-abcd-ef0123456789"));
+        assert!(valid_session_id("sess_01"));
+        assert!(!valid_session_id(""));
+        assert!(!valid_session_id("-flag"));
+        assert!(!valid_session_id("--exec"));
+        assert!(!valid_session_id("id;rm -rf /"));
+        assert!(!valid_session_id("id with space"));
+        assert!(!valid_session_id(&"a".repeat(129)));
+        assert!(valid_session_id(&"a".repeat(128)));
+    }
+
+    #[test]
+    fn resolve_login_shell_cmd_handles_fish_posix_and_non_posix() {
+        let (sh, script) = resolve_login_shell_cmd("/opt/homebrew/bin/fish");
+        assert_eq!(sh, "/opt/homebrew/bin/fish");
+        assert!(script.contains("string join : -- $PATH"));
+
+        let (sh, script) = resolve_login_shell_cmd("/bin/zsh");
+        assert_eq!(sh, "/bin/zsh");
+        assert_eq!(script, POSIX_PATH_SCRIPT);
+
+        let (sh, script) = resolve_login_shell_cmd("/usr/local/bin/nu");
+        assert!(sh == "/bin/zsh" || sh == "/bin/sh");
+        assert_eq!(script, POSIX_PATH_SCRIPT);
+
+        let (sh, script) = resolve_login_shell_cmd("/bin/tcsh");
+        assert!(sh == "/bin/zsh" || sh == "/bin/sh");
+        assert_eq!(script, POSIX_PATH_SCRIPT);
+    }
 }

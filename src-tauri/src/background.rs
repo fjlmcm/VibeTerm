@@ -15,11 +15,12 @@ use crate::{
 
 pub(crate) fn start_background_tasks(app: &tauri::AppHandle) {
     // 启动 config watcher(50ms debounce)
-    // 目前唯一消费者是 statusline_config_changed — 用户改 statusline.toml 即时生效
+    // statusline.toml / actions.toml 等编辑即时生效:同时发 statusline_config_changed 与 actions_changed。
     let app_h = app.clone();
     if let Ok(w) = vibeterm_config::ConfigWatcher::start(move || {
-        tracing::info!("config dir changed → emit statusline_config_changed");
+        tracing::info!("config dir changed → emit statusline_config_changed + actions_changed");
         let _ = app_h.emit("statusline_config_changed", ());
+        let _ = app_h.emit("actions_changed", ());
     }) {
         // watcher 被 leak 让其活到 app 退出(简化)
         Box::leak(Box::new(w));
@@ -147,20 +148,32 @@ pub(crate) fn start_background_tasks(app: &tauri::AppHandle) {
                 };
                 for (term_id, kind, d) in detectors {
                     let flipped = if let Ok(mut det) = d.lock() {
+                        let before_epoch = det.epoch();
                         det.set_agent_rules(kind.as_deref());
-                        if kind.is_some() {
+                        let stall_flip = if kind.is_some() {
                             det.enable_stall_detection(0);
                             None
                         } else {
                             // agent 退出回 shell:Stalled→Idle 的返回值要回写
                             // registry,否则红橙描边环挂到下一个 PTY chunk 才消。
                             det.disable_stall_detection()
+                        };
+                        let after_epoch = det.epoch();
+                        if let Some(s) = stall_flip {
+                            Some((s, after_epoch))
+                        } else if after_epoch != before_epoch {
+                            Some((det.current(), after_epoch))
+                        } else {
+                            None
                         }
                     } else {
                         None
                     };
-                    if let Some(s) = flipped {
-                        if let Ok(Some(_)) = state.tasks.update_terminal_status(term_id, s, false) {
+                    if let Some((s, epoch)) = flipped {
+                        if let Ok(Some(_)) = state
+                            .tasks
+                            .update_terminal_status_with_epoch(term_id, s, false, epoch)
+                        {
                             any_changed = true;
                         }
                     }
@@ -238,10 +251,16 @@ pub(crate) fn start_background_tasks(app: &tauri::AppHandle) {
             }
             let mut any_changed = false;
             for (task_id, wt) in pairs {
-                let wt_path = match validated_worktree_path(&wt.worktree_path) {
-                    Some(p) => p,
-                    None => continue,
-                };
+                let raw_wt = wt.worktree_path.clone();
+                let wt_path =
+                    match tokio::task::spawn_blocking(move || validated_worktree_path(&raw_wt))
+                        .await
+                        .ok()
+                        .flatten()
+                    {
+                        Some(p) => p,
+                        None => continue,
+                    };
                 let st = match vibeterm_git::worktree_status(&wt_path).await {
                     Ok(s) => s,
                     Err(e) => {
@@ -292,40 +311,56 @@ pub(crate) fn start_background_tasks(app: &tauri::AppHandle) {
                     Err(_) => continue,
                 };
             for (tid, det) in detectors {
-                let (new_state, idle_by_osc) = {
+                let (new_state, idle_by_osc, epoch) = {
                     let mut d = det.lock().unwrap_or_else(|p| p.into_inner());
-                    (d.tick(), d.idle_by_osc())
+                    (d.tick(), d.idle_by_osc(), d.epoch())
                 };
                 let Some(s) = new_state else { continue };
-                // TOCTOU 复核:释放 detector 锁到回写 registry 之间,PTY 读线程的 feed
-                // 可能已把状态推进(如 Idle 判定后 chunk 到达 → Running)。乱序回写会把
-                // 活跃终端钉在 Idle 直到下一个 ≥800ms 输出间歇。不一致则放弃本次回写。
-                let still_current = det.lock().map(|d| d.current() == s).unwrap_or(false);
-                if !still_current {
-                    continue;
-                }
-                if let Ok(Some((task_id, prev_agg, new_agg))) =
-                    state.tasks.update_terminal_status(tid, s, idle_by_osc)
+                // 单调 epoch 门控:若 PTY 读线程在释放锁后已推进到更大 epoch,
+                // update_terminal_status_with_epoch 直接丢弃陈旧回写。
+                if let Ok(Some((task_id, prev_agg, new_agg))) = state
+                    .tasks
+                    .update_terminal_status_with_epoch(tid, s, idle_by_osc, epoch)
                 {
                     let _ = app_for_status_tick.emit(
                         "task_status_changed",
                         serde_json::json!({"task_id": task_id, "status": s}),
                     );
                     emit_tasks_changed(&app_for_status_tick, &state.tasks);
-                    notify_status_transition(
-                        &app_for_status_tick,
-                        &state.tasks,
-                        task_id,
-                        tid,
-                        prev_agg,
-                        new_agg,
-                        idle_by_osc,
-                    );
-                    refresh_dock_badge(&app_for_status_tick, &state.tasks);
+                    let app_n = app_for_status_tick.clone();
+                    let tasks_n = state.tasks.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        notify_status_transition(
+                            &app_n,
+                            &tasks_n,
+                            task_id,
+                            tid,
+                            prev_agg,
+                            new_agg,
+                            idle_by_osc,
+                        );
+                        refresh_dock_badge(&app_n, &tasks_n);
+                    })
+                    .await;
                 }
             }
-            // 每轮 tick 末尾:间歇持续提醒(单路全局声音)检查
-            maybe_persistent_remind(&app_for_status_tick, &state);
+            // 每轮 tick 末尾:仅在存在未看完成或活跃计时器时才进 blocking 池检查持续提醒,
+            // 避免每 200ms 阻塞 tokio worker 线程。
+            let need_remind_check = state.tasks.unseen_done_count() > 0
+                || state
+                    .last_persistent_remind
+                    .lock()
+                    .map(|g| g.is_some())
+                    .unwrap_or(false);
+            if need_remind_check {
+                let app_r = app_for_status_tick.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Some(st) = app_r.try_state::<AppState>() {
+                        maybe_persistent_remind(&app_r, &st);
+                    }
+                })
+                .await;
+            }
         }
     });
 }

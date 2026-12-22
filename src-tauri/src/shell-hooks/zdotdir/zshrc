@@ -28,7 +28,7 @@ VIBETERM_ZDOTDIR="${VIBETERM_ZDOTDIR:-$ZDOTDIR}"
 # ZDOTDIR 覆盖会把默认 $HISTFILE 挪到注入目录;source 用户 .zshrc 前先还原默认,
 # 否则本终端历史与其它终端不互通。
 if [[ "$VIBETERM_INJECTION" == "1" ]]; then
-	if [[ -n "$VIBETERM_USER_ZDOTDIR" ]]; then
+	if [[ -n "$VIBETERM_USER_ZDOTDIR" && ( -z "${HISTFILE:-}" || "$HISTFILE" == "$VIBETERM_ZDOTDIR/"* ) ]]; then
 		HISTFILE="$VIBETERM_USER_ZDOTDIR/.zsh_history"
 	fi
 	# 立即清理 VIBETERM_INJECTION,避免用户 .zshrc 或其启动的子进程继承

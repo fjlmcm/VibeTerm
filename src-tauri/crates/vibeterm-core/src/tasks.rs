@@ -17,6 +17,8 @@ use vibeterm_tasks::{TaskId, TaskSnapshot, TasksFile};
 pub enum TaskError {
     #[error("task not found: {0}")]
     NotFound(TaskId),
+    #[error("terminal {1} not attached to task {0}")]
+    TerminalNotAttached(TaskId, TerminalId),
     #[error("tasks io: {0}")]
     TasksIo(#[from] vibeterm_tasks::TasksError),
     #[error("registry poisoned")]
@@ -29,6 +31,8 @@ struct TaskRuntime {
     cwd: Option<String>,
     terminal_ids: Vec<TerminalId>,
     terminal_statuses: HashMap<TerminalId, TaskStatus>,
+    /// 单调状态 epoch(per-terminal):拒绝旧 epoch 乱序回写覆盖新状态。
+    terminal_status_epochs: HashMap<TerminalId, u64>,
     location: TaskLocation,
     split_tree: SplitNode,
     /// 挂载的 git worktree(可选)
@@ -146,6 +150,22 @@ struct Inner {
     /// 该 task 完成会显 Done(未看)并计入 Dock 角标。重新聚焦时标 active_main 为已读。
     /// 不持久化(每次启动默认聚焦);属 UI 概念,故放 Inner 而非领域快照。
     window_focused: bool,
+    /// 当前获得焦点的浮窗所属 task id(如窗口 `floating-{id}` 聚焦)。
+    /// 该浮窗聚焦时,对应 task 视为正在被用户查看(标已读、不升 Done、不计角标)。
+    focused_floating_task: Option<TaskId>,
+}
+
+fn collect_split_slot_ids(node: &SplitNode, out: &mut HashSet<u32>) {
+    match node {
+        SplitNode::Leaf { slot_id } => {
+            out.insert(*slot_id);
+        }
+        SplitNode::Split { children, .. } => {
+            for c in children {
+                collect_split_slot_ids(c, out);
+            }
+        }
+    }
 }
 
 impl Default for TaskRegistry {
@@ -196,8 +216,14 @@ impl TaskRegistry {
     }
 
     /// 返回 (task, slot) 的 mutex。同一 (task, slot) 多次调用返回同一个 Arc。
-    /// 用于 spawn_terminal_in_task 的临界区。
+    /// 先校验 task 存在,避免不存在的 task_id 在 slot_locks 中泄漏条目。
     pub fn slot_lock(&self, task_id: TaskId, slot_id: u32) -> Result<Arc<Mutex<()>>, TaskError> {
+        {
+            let inner = self.lock()?;
+            if !inner.tasks.contains_key(&task_id) {
+                return Err(TaskError::NotFound(task_id));
+            }
+        }
         let mut map = self.slot_locks.lock().map_err(|_| TaskError::Poisoned)?;
         Ok(map
             .entry((task_id, slot_id))
@@ -221,8 +247,11 @@ impl TaskRegistry {
         worktree: Option<WorktreeRef>,
     ) -> Result<TaskId, TaskError> {
         let mut inner = self.lock()?;
-        let id = inner.next_id;
-        inner.next_id = inner.next_id.wrapping_add(1);
+        let mut id = inner.next_id;
+        while inner.tasks.contains_key(&id) {
+            id = id.wrapping_add(1);
+        }
+        inner.next_id = id.wrapping_add(1);
         // 挂了 worktree:cwd 强制等于 worktree_path,避免两处不一致
         let effective_cwd = worktree.as_ref().map(|w| w.worktree_path.clone()).or(cwd);
         inner.tasks.insert(
@@ -232,6 +261,7 @@ impl TaskRegistry {
                 cwd: effective_cwd,
                 terminal_ids: vec![],
                 terminal_statuses: HashMap::new(),
+                terminal_status_epochs: HashMap::new(),
                 location: TaskLocation::MainWorkspace,
                 split_tree: default_split_tree(),
                 worktree,
@@ -260,6 +290,9 @@ impl TaskRegistry {
         inner.order.retain(|x| *x != id);
         if inner.active_main == Some(id) {
             inner.active_main = inner.order.first().copied();
+        }
+        if inner.focused_floating_task == Some(id) {
+            inner.focused_floating_task = None;
         }
         let term_ids = runtime.terminal_ids.clone();
         drop(inner);
@@ -382,15 +415,56 @@ impl TaskRegistry {
             active_main = ?inner.active_main,
             "set_window_focused(主窗口焦点翻转)"
         );
-        // 重新聚焦 → 当前 task 标已读(与 set_active_main 同语义),其 Done 消化为 Idle。
+        // 重新聚焦 → 当前在主窗显示的 active_main 标已读(与 set_active_main 同语义)。
         if focused {
             if let Some(active) = inner.active_main {
-                if let Some(t) = inner.tasks.get_mut(&active) {
-                    t.seen = true;
+                if inner.is_task_actively_viewed(active) {
+                    if let Some(t) = inner.tasks.get_mut(&active) {
+                        t.seen = true;
+                    }
                 }
             }
         }
         Ok(true)
+    }
+
+    /// 浮窗焦点变化:传 `Some(task_id)` 表示 `floating-{task_id}` 获得焦点,标该 task 已读;
+    /// 传 `None` 表示无浮窗聚焦。返回 Ok(true) 表示焦点态有变化。
+    pub fn set_focused_floating_task(&self, id: Option<TaskId>) -> Result<bool, TaskError> {
+        let mut inner = self.lock()?;
+        if inner.focused_floating_task == id {
+            return Ok(false);
+        }
+        inner.focused_floating_task = id;
+        if let Some(task_id) = id {
+            if let Some(t) = inner.tasks.get_mut(&task_id) {
+                t.seen = true;
+            }
+        }
+        Ok(true)
+    }
+
+    /// 某浮窗失焦或销毁时清理浮窗焦点(仅当当前聚焦的正是该 task 时才清,避免竞态误清另一个新聚焦的浮窗)。
+    pub fn clear_focused_floating_task(&self, id: TaskId) -> Result<bool, TaskError> {
+        let mut inner = self.lock()?;
+        if inner.focused_floating_task != Some(id) {
+            return Ok(false);
+        }
+        inner.focused_floating_task = None;
+        Ok(true)
+    }
+
+    /// 判断 `term_id` 是否属于指定 `task_id`(供浮窗 IPC 权限边界校验)。
+    pub fn task_owns_terminal(
+        &self,
+        task_id: TaskId,
+        term_id: TerminalId,
+    ) -> Result<bool, TaskError> {
+        let inner = self.lock()?;
+        Ok(inner
+            .tasks
+            .get(&task_id)
+            .is_some_and(|t| t.terminal_ids.contains(&term_id)))
     }
 
     pub fn active_main(&self) -> Option<TaskId> {
@@ -437,6 +511,10 @@ impl TaskRegistry {
             .tasks
             .get_mut(&task_id)
             .ok_or(TaskError::NotFound(task_id))?;
+        // 拒绝绑定未挂在本 task(或已极速退出被 reap)的 terminal_id,防 slot 指向死 PTY。
+        if !t.terminal_ids.contains(&term_id) {
+            return Err(TaskError::TerminalNotAttached(task_id, term_id));
+        }
         t.slot_terminals.insert(slot_id, term_id);
         Ok(())
     }
@@ -457,6 +535,7 @@ impl TaskRegistry {
             if t.terminal_ids.contains(&term_id) {
                 t.terminal_ids.retain(|x| *x != term_id);
                 t.terminal_statuses.remove(&term_id);
+                t.terminal_status_epochs.remove(&term_id);
                 // per-terminal agent 状态随终端一起清理,防关闭后残留误判聚合。
                 t.agent_turn_done.remove(&term_id);
                 t.agent_kinds.remove(&term_id);
@@ -469,75 +548,96 @@ impl TaskRegistry {
         Ok(owner)
     }
 
-    /// 更新终端状态。
-    /// `by_osc`:Idle 是否由 OSC 133/633 D 真触发(true)还是 idle_timeout 升上来(false)。
-    /// 后者会被 ping/tail -f 这种长 streaming 命令的输出间歇期误触发, 不应升为 Done。
-    /// 返回 `Some((task_id, prev_aggregated, new_aggregated))` — 聚合状态发生跃迁时;
-    /// 返回 `None` — 终端不存在或聚合状态未变(不需要触发上层通知)。
+    /// 更新终端状态(不带 epoch 门控,保留给现有调用方与单测)。
     pub fn update_terminal_status(
         &self,
         term_id: TerminalId,
         status: TaskStatus,
         by_osc: bool,
     ) -> Result<Option<(TaskId, TaskStatus, TaskStatus)>, TaskError> {
+        self.update_terminal_status_inner(term_id, status, by_osc, None)
+    }
+
+    /// 带单调 epoch 校验的终端状态更新:若已有 `last_epoch >= epoch` 则直接丢弃旧事件,
+    /// 从根本上消除 PTY 读线程与 200ms tick 线程之间的乱序回写竞态。
+    pub fn update_terminal_status_with_epoch(
+        &self,
+        term_id: TerminalId,
+        status: TaskStatus,
+        by_osc: bool,
+        epoch: u64,
+    ) -> Result<Option<(TaskId, TaskStatus, TaskStatus)>, TaskError> {
+        self.update_terminal_status_inner(term_id, status, by_osc, Some(epoch))
+    }
+
+    fn update_terminal_status_inner(
+        &self,
+        term_id: TerminalId,
+        status: TaskStatus,
+        by_osc: bool,
+        epoch: Option<u64>,
+    ) -> Result<Option<(TaskId, TaskStatus, TaskStatus)>, TaskError> {
         let mut inner = self.lock()?;
-        let active_main = inner.active_main;
-        let window_focused = inner.window_focused;
-        for (tid, t) in inner.tasks.iter_mut() {
-            if t.terminal_ids.contains(&term_id) {
-                let prev_agg = t.aggregated_status(active_main == Some(*tid) && window_focused);
-                let prev = t.terminal_statuses.insert(term_id, status);
-                // seen 维护:
-                //   - 任何终端转为 Running/WaitingInput → seen=true
-                //   - 任何终端从 Running 转 Idle 且 (1) 不是当前 active_main, (2) by_osc=true → seen=false
-                //   普通 shell 命令的 idle_timeout 升上来的 Idle 不算"真完成", 不打 Done 红点.
-                match status {
-                    TaskStatus::Running | TaskStatus::WaitingInput => {
-                        // 轮已结束(transcript Some(true))时,终端后续的 Running/WaitingInput 是
-                        // agent 后台噪音(claude 收尾输出 / caffeinate keep-alive / MCP / codex 状态栏
-                        // 刷新),不是新一轮 —— 不能标已读,否则刚答完的未读 Done 会被冲成 Idle
-                        // (用户切回前圆点就变灰的 bug)。新一轮真开始时 transcript 会先把
-                        // agent_turn_done 置 Some(false)/None,那时这里才正常 seen=true。
-                        if t.agent_turn_done.get(&term_id) != Some(&true) {
-                            t.seen = true;
-                        }
-                    }
-                    TaskStatus::Idle => {
-                        // "用户正在看"= 是 active_main **且**窗口聚焦——与 aggregated_status 的
-                        // is_active 定义一致。原条件漏了 window_focused:窗口失焦时当前 task 的
-                        // 真完成不翻 seen → 聚合停 Idle 不升 Done,角标/未看态系统性丢失。
-                        if by_osc
-                            && prev == Some(TaskStatus::Running)
-                            && !(active_main == Some(*tid) && window_focused)
-                        {
-                            t.seen = false;
-                        }
-                    }
-                    TaskStatus::Stalled => {
-                        // Stalled 不影响 seen — 用户应该被通知,但不应该让 task 升 Done.
-                    }
-                    TaskStatus::Done => {
-                        // 终端层不主动报 Done;ignore
-                    }
+        let owner_id = inner
+            .tasks
+            .iter()
+            .find_map(|(tid, t)| t.terminal_ids.contains(&term_id).then_some(*tid));
+        let Some(tid) = owner_id else {
+            return Ok(None);
+        };
+        let is_viewing = inner.is_task_actively_viewed(tid);
+        let t = inner.tasks.get_mut(&tid).expect("owner_id exists");
+        if let Some(ep) = epoch {
+            if let Some(&last) = t.terminal_status_epochs.get(&term_id) {
+                if ep <= last {
+                    return Ok(None);
                 }
-                let new_agg = t.aggregated_status(active_main == Some(*tid) && window_focused);
-                return Ok(if prev_agg != new_agg {
-                    Some((*tid, prev_agg, new_agg))
-                } else {
-                    None
-                });
+            }
+            t.terminal_status_epochs.insert(term_id, ep);
+        }
+        let prev_agg = t.aggregated_status(is_viewing);
+        let prev = t.terminal_statuses.insert(term_id, status);
+        // seen 维护:
+        //   - 任何终端转为 Running/WaitingInput → seen=true
+        //   - 任何终端从 Running 转 Idle 且 (1) 未被用户正在查看, (2) by_osc=true → seen=false
+        //   普通 shell 命令的 idle_timeout 升上来的 Idle 不算"真完成", 不打 Done 红点.
+        match status {
+            TaskStatus::Running | TaskStatus::WaitingInput => {
+                // 轮已结束(transcript Some(true))时,终端后续的 Running/WaitingInput 是
+                // agent 后台噪音(claude 收尾输出 / caffeinate keep-alive / MCP / codex 状态栏
+                // 刷新),不是新一轮 —— 不能标已读,否则刚答完的未读 Done 会被冲成 Idle。
+                if t.agent_turn_done.get(&term_id) != Some(&true) {
+                    t.seen = true;
+                }
+            }
+            TaskStatus::Idle => {
+                if by_osc && prev == Some(TaskStatus::Running) && !is_viewing {
+                    t.seen = false;
+                }
+            }
+            TaskStatus::Stalled => {
+                // Stalled 不影响 seen — 用户应该被通知,但不应该让 task 升 Done.
+            }
+            TaskStatus::Done => {
+                // 终端层不主动报 Done;ignore
             }
         }
-        Ok(None)
+        let new_agg = t.aggregated_status(is_viewing);
+        Ok(if prev_agg != new_agg {
+            Some((tid, prev_agg, new_agg))
+        } else {
+            None
+        })
     }
 
     /// 获取 task 的当前聚合状态(供通知 throttle 判断)
     pub fn aggregated_status_of(&self, id: TaskId) -> Result<Option<TaskStatus>, TaskError> {
         let inner = self.lock()?;
+        let is_viewing = inner.is_task_actively_viewed(id);
         Ok(inner
             .tasks
             .get(&id)
-            .map(|t| t.aggregated_status(inner.active_main == Some(id) && inner.window_focused)))
+            .map(|t| t.aggregated_status(is_viewing)))
     }
 
     /// 未看完成数 —— 聚合状态为 Done(完成但用户未看)的任务个数。
@@ -550,9 +650,7 @@ impl TaskRegistry {
                 .iter()
                 .filter(|(id, t)| {
                     matches!(
-                        t.aggregated_status(
-                            inner.active_main == Some(**id) && inner.window_focused
-                        ),
+                        t.aggregated_status(inner.is_task_actively_viewed(**id)),
                         TaskStatus::Done
                     )
                 })
@@ -567,7 +665,7 @@ impl TaskRegistry {
     /// 不主动改 terminal_statuses, 让 status detector 按字节流自然推进.
     pub fn mark_agent_completed(&self, id: TaskId) -> Result<bool, TaskError> {
         let mut inner = self.lock()?;
-        let is_viewing = inner.active_main == Some(id) && inner.window_focused;
+        let is_viewing = inner.is_task_actively_viewed(id);
         let t = inner.tasks.get_mut(&id).ok_or(TaskError::NotFound(id))?;
         if is_viewing || !t.seen {
             return Ok(false); // 用户正盯着当前聚焦任务,或已经是 unseen 状态,不翻 seen
@@ -593,7 +691,7 @@ impl TaskRegistry {
         turn_id: Option<&str>,
     ) -> Result<(bool, bool), TaskError> {
         let mut inner = self.lock()?;
-        let is_viewing = inner.active_main == Some(id) && inner.window_focused;
+        let is_viewing = inner.is_task_actively_viewed(id);
         let t = inner.tasks.get_mut(&id).ok_or(TaskError::NotFound(id))?;
         // 终端已 detach/关闭时不回插,防止幽灵 term_id 永久把任务锁死在 Running。
         if !t.terminal_ids.contains(&term_id) {
@@ -724,17 +822,26 @@ impl TaskRegistry {
 
     pub fn set_location(&self, id: TaskId, loc: TaskLocation) -> Result<(), TaskError> {
         let mut inner = self.lock()?;
+        if !matches!(loc, TaskLocation::Floating(_)) && inner.focused_floating_task == Some(id) {
+            inner.focused_floating_task = None;
+        }
         let t = inner.tasks.get_mut(&id).ok_or(TaskError::NotFound(id))?;
         t.location = loc;
         Ok(())
     }
 
-    /// 写回任务的分屏布局,持久化 tasks.json
+    /// 写回任务的分屏布局,持久化 tasks.json,并清理已删除 slot 的残留 slot_locks。
     pub fn set_split_tree(&self, id: TaskId, tree: SplitNode) -> Result<(), TaskError> {
+        let mut live_slots = HashSet::new();
+        collect_split_slot_ids(&tree, &mut live_slots);
         let mut inner = self.lock()?;
         let t = inner.tasks.get_mut(&id).ok_or(TaskError::NotFound(id))?;
         t.split_tree = tree;
         drop(inner);
+        match self.slot_locks.lock() {
+            Ok(mut map) => map.retain(|(tid, sid), _| *tid != id || live_slots.contains(sid)),
+            Err(_) => tracing::warn!("slot_locks poisoned, skipping cleanup on set_split_tree"),
+        }
         self.save_latest();
         Ok(())
     }
@@ -792,6 +899,18 @@ impl TaskRegistry {
 }
 
 impl Inner {
+    fn is_task_actively_viewed(&self, id: TaskId) -> bool {
+        if self.focused_floating_task == Some(id) {
+            return true;
+        }
+        self.active_main == Some(id)
+            && self.window_focused
+            && !matches!(
+                self.tasks.get(&id).map(|t| &t.location),
+                Some(TaskLocation::Floating(_))
+            )
+    }
+
     fn empty() -> Self {
         Self {
             next_id: 0,
@@ -799,6 +918,7 @@ impl Inner {
             order: vec![],
             active_main: None,
             window_focused: true,
+            focused_floating_task: None,
         }
     }
     fn from_file(f: TasksFile) -> Self {
@@ -811,6 +931,7 @@ impl Inner {
                     cwd: snap.cwd.clone(),
                     terminal_ids: vec![], // 终端不自动 rerun
                     terminal_statuses: HashMap::new(),
+                    terminal_status_epochs: HashMap::new(),
                     location: TaskLocation::MainWorkspace,
                     split_tree: snap.split_tree.clone(),
                     worktree: snap.worktree.clone(),
@@ -854,6 +975,7 @@ impl Inner {
             order,
             active_main,
             window_focused: true,
+            focused_floating_task: None,
         }
     }
     fn snapshot(&self) -> TasksFile {
@@ -887,7 +1009,7 @@ impl Inner {
             .collect()
     }
     fn runtime_to_dto(&self, id: TaskId, t: &TaskRuntime) -> TaskDto {
-        let is_active = self.active_main == Some(id) && self.window_focused;
+        let is_active = self.is_task_actively_viewed(id);
         let status = t.aggregated_status(is_active);
         // 诊断:圆点状态的完整判定依据 —— RUST_LOG=vibeterm=debug 可见。
         // turn_done(transcript 轮)/seen(已看)/is_active(当前选中 且 窗口聚焦)/window_focused 共同决定。
@@ -898,6 +1020,7 @@ impl Inner {
             seen = t.seen,
             is_active,
             window_focused = self.window_focused,
+            focused_floating_task = ?self.focused_floating_task,
             active_main = ?self.active_main,
             "圆点状态判定"
         );

@@ -2,7 +2,7 @@
 name = "vibeterm-git"
 version.workspace = true
 edition.workspace = true
-publish = false
+publish.workspace = true
 
 [dependencies]
 specta = { workspace = true }

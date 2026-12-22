@@ -9,7 +9,6 @@ publish.workspace = true
 [dependencies]
 vibeterm-pty    = { workspace = true }
 vibeterm-config = { workspace = true }
-vibeterm-status = { workspace = true }
 vibeterm-tasks  = { workspace = true }
 vibeterm-ipc    = { workspace = true }
 tracing         = { workspace = true }

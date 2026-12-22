@@ -20,8 +20,13 @@ pub use agent::{AgentKind, ProcessTable};
 
 const RING_SIZE: usize = 16 * 1024; // 16KB
 const IDLE_TIMEOUT_MS: u64 = 800; // N 秒无输出 → idle
-const OSC_RATE_LIMIT: u32 = 10; // 每秒最多 N 个 OSC 事件
+const OSC_RATE_LIMIT: u32 = 10; // 每秒最多 N 个状态变更 OSC 133/633 事件
+const TITLE_FLIP_RATE_LIMIT: u32 = 60; // 每秒最多 N 次标题 spinner 状态翻转
 const OSC_RATE_WINDOW_MS: u64 = 1000;
+/// 未知 OSC(如 OSC 52 剪贴板 / 1337)与未终结控制串的最大吞吐上限(64KB):
+/// 既容纳常见大载荷跨 chunk 不泄漏为 stdout, 又防止畸形未终结串永久吞噬后续提示。
+const STRING_SEQ_MAX_BYTES: usize = 64 * 1024;
+const CSI_MAX_BYTES: usize = 256;
 /// Stalled 默认阈值: agent 在 Idle 状态超过这个时间无任何输出 → Stalled
 const DEFAULT_STALL_THRESHOLD_MS: u64 = 5 * 60 * 1000;
 /// match_waiting 扫描窗口在本次追加字节之前额外回看的字节数 —— 覆盖跨 chunk 被切开的
@@ -30,6 +35,8 @@ const MATCH_LOOKBACK: usize = 512;
 
 pub struct StatusDetector {
     current: TaskStatus,
+    /// 单调递增的状态变更版本号(每次 current 实际变化时 +1)
+    epoch: u64,
     last_chunk_at: Instant,
     /// 最近一次标题 braille spinner 帧时间(= agent 生成期信号;归属强判据)
     last_spinner_at: Option<Instant>,
@@ -38,11 +45,18 @@ pub struct StatusDetector {
     /// `last_appended + MATCH_LOOKBACK` 窗口, 不每 chunk 对整个 16KB 跑正则.
     last_appended: usize,
     osc_recent_count: u32,
+    title_flip_count: u32,
     osc_window_start: Instant,
     agent_rules: Option<&'static agent::AgentDef>,
     /// 跨 chunk OSC 序列缓存(上次 chunk 末尾的不完整 `\x1b]<id>;<kind>;<payload>` 片段)
     /// 上限 OSC_CARRY_MAX 字节,足够承载 cwd 等长 payload
     osc_carry: Vec<u8>,
+    /// 跨 chunk 未知 OSC 状态(如 >8KB 的 OSC 52 / 1337 载荷), 防止续块泄漏为 stdout。
+    in_unknown_osc: bool,
+    unknown_osc_prev_esc: bool,
+    unknown_osc_bytes: usize,
+    /// 跨 chunk 有状态 ANSI 剥离器(CSI / OSC / DCS / APC / PM / SOS)
+    ansi_stripper: AnsiStripper,
     /// OSC 633 P;Cwd= 或 OSC 7 file:// 携带的当前工作目录
     current_cwd: Option<String>,
     /// 当 current == Idle 时, 标记这个 Idle 是否由 OSC 133/633 D 触发(真完成)
@@ -90,14 +104,20 @@ impl StatusDetector {
     pub fn new(command: &str) -> Self {
         Self {
             current: TaskStatus::Idle,
+            epoch: 0,
             last_chunk_at: Instant::now(),
             last_spinner_at: None,
             ring: Vec::with_capacity(RING_SIZE),
             last_appended: 0,
             osc_recent_count: 0,
+            title_flip_count: 0,
             osc_window_start: Instant::now(),
             agent_rules: pick_rules(command),
             osc_carry: Vec::new(),
+            in_unknown_osc: false,
+            unknown_osc_prev_esc: false,
+            unknown_osc_bytes: 0,
+            ansi_stripper: AnsiStripper::default(),
             current_cwd: None,
             idle_finalized_by_osc: false,
             stall_enabled: false,
@@ -109,17 +129,29 @@ impl StatusDetector {
         }
     }
 
+    fn set_status(&mut self, next: TaskStatus) {
+        if self.current != next {
+            self.current = next;
+            self.epoch = self.epoch.wrapping_add(1);
+        }
+    }
+
+    /// 状态变更单调计数器(每次 `current` 发生改变时递增)。
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
     /// 上层在 write_pty (用户键入 → PTY) 时调用. 标记用户当前正在等响应.
     /// 触发 Stalled 的必要条件之一: 此时间 > last_chunk_at.
     ///
     /// 同时解除 WaitingInput:用户已应答(键入)→ 转 Running 并清 ring(防旧授权文案再命中)。
-    /// 这是非 spinner/非 OSC agent(aider/gemini 等)离开 WaitingInput 的**唯一**路径——
+    /// 这是非 spinner/非 OSC agent(aider 等)离开 WaitingInput 的**唯一**路径——
     /// feed 的守卫让普通输出不能拉回 Running,否则一次 (y/n) 之后整个会话恒黄灯、
     /// Stalled 检测被旁路。返回 Some(Running) 表示状态翻转(上层据此回写 registry)。
     pub fn mark_user_input(&mut self) -> Option<TaskStatus> {
         self.last_user_input_at = Some(Instant::now());
         if self.current == TaskStatus::WaitingInput {
-            self.current = TaskStatus::Running;
+            self.set_status(TaskStatus::Running);
             self.idle_finalized_by_osc = false;
             self.has_been_running = true;
             self.ring.clear();
@@ -138,11 +170,15 @@ impl StatusDetector {
     }
 
     /// 关闭 Stalled 检测 (task 的 agent_kind 从 Some 变 None 时, 例如 agent 退出回 shell).
-    /// 如果当前已是 Stalled, 同步转回 Idle.
+    /// 同步清理残留的 title_spinner / ring / last_effort; 若当前处于 Stalled 或 WaitingInput 则转回 Idle.
     pub fn disable_stall_detection(&mut self) -> Option<TaskStatus> {
         self.stall_enabled = false;
-        if self.current == TaskStatus::Stalled {
-            self.current = TaskStatus::Idle;
+        self.title_spinner = false;
+        self.ring.clear();
+        self.last_effort = None;
+        self.ansi_stripper.reset();
+        if matches!(self.current, TaskStatus::Stalled | TaskStatus::WaitingInput) {
+            self.set_status(TaskStatus::Idle);
             self.idle_finalized_by_osc = false;
             return Some(TaskStatus::Idle);
         }
@@ -151,12 +187,22 @@ impl StatusDetector {
 
     /// agent 检测线程识别到该终端在跑某 agent 后调用, 装上对应授权框正则,
     /// 让 body 正则识别"等你决策"(WaitingInput)。kind = AgentKind::as_str()
-    /// ("claude"/"codex"/…); None = 非 agent(回纯 shell), 清空规则。
+    /// ("claude"/"codex"/…); None = 非 agent(回纯 shell), 清空规则及残留 agent 状态。
     ///
     /// 关键修复:detector 用 shell 命令("zsh")构造, agent_rules 恒 None →
     /// match_waiting 从不执行。agent 在 shell 内跑, 必须在这里按嗅探到的 kind 补装。
     pub fn set_agent_rules(&mut self, kind: Option<&str>) {
         self.agent_rules = kind.and_then(pick_rules);
+        self.ansi_stripper.reset();
+        if kind.is_none() {
+            self.title_spinner = false;
+            self.ring.clear();
+            self.last_effort = None;
+            if self.current == TaskStatus::WaitingInput {
+                self.set_status(TaskStatus::Idle);
+                self.idle_finalized_by_osc = false;
+            }
+        }
     }
 
     pub fn current(&self) -> TaskStatus {
@@ -209,34 +255,52 @@ impl StatusDetector {
         let prev = self.current;
 
         // OSC 133/633 / 0/1/2 / 7 优先
-        match self.parse_osc(chunk) {
-            OscOutcome::StatusChanged => {
-                // 状态变更类 OSC 已设置 state
+        let scan = self.parse_osc(chunk);
+        let append_slice = match (scan.ring_clear_offset, scan.post_unknown_osc_offset) {
+            (Some(c), Some(u)) => {
+                self.ansi_stripper.reset();
+                &chunk[c.max(u).min(chunk.len())..]
             }
-            OscOutcome::TitleStopped => {
-                // 标题 spinner→静态已置 Idle(finalized), 仍需跑 body 正则以捕获同 chunk 的授权框
+            (Some(c), None) => {
+                self.ansi_stripper.reset();
+                &chunk[c.min(chunk.len())..]
+            }
+            (None, Some(u)) => {
+                self.ansi_stripper.reset();
+                &chunk[u.min(chunk.len())..]
+            }
+            (None, None) => chunk,
+        };
+
+        match scan.outcome {
+            OscOutcome::StatusChanged | OscOutcome::TitleStopped => {
+                // 状态变更类 OSC(133;C / spinner 帧 / spinner→静态)已更新 state,
+                // 仍对同 chunk 中的 post-OSC 文本做 append_ring + match_waiting,
+                // 避免与 spinner 或 133;C 同 chunk 到达的授权框被漏掉。
                 if let Some(rules) = self.agent_rules {
-                    self.append_ring(chunk);
-                    if self.match_waiting(rules) {
-                        self.current = TaskStatus::WaitingInput;
+                    self.append_ring(append_slice);
+                    if self.current != TaskStatus::WaitingInput && self.match_waiting(rules) {
+                        self.set_status(TaskStatus::WaitingInput);
                         self.idle_finalized_by_osc = false;
                     }
                 }
             }
             OscOutcome::None => {
-                // 通用规则:任何输出 → running(若不在 waiting_input)
-                // Stalled 状态收到任何输出立即解除回 Running.
-                if self.current != TaskStatus::WaitingInput {
-                    self.current = TaskStatus::Running;
-                    self.idle_finalized_by_osc = false;
-                    self.has_been_running = true;
-                }
-                if let Some(rules) = self.agent_rules {
-                    // stdout 规则(append 到 ring,跑正则)
-                    self.append_ring(chunk);
-                    if self.match_waiting(rules) {
-                        self.current = TaskStatus::WaitingInput;
+                if scan.has_non_unknown_osc_bytes {
+                    // 通用规则:任何输出 → running(若不在 waiting_input)
+                    // Stalled 状态收到任何输出立即解除回 Running.
+                    if self.current != TaskStatus::WaitingInput {
+                        self.set_status(TaskStatus::Running);
                         self.idle_finalized_by_osc = false;
+                        self.has_been_running = true;
+                    }
+                    if let Some(rules) = self.agent_rules {
+                        // stdout 规则(append 到 ring,跑正则)
+                        self.append_ring(append_slice);
+                        if self.current != TaskStatus::WaitingInput && self.match_waiting(rules) {
+                            self.set_status(TaskStatus::WaitingInput);
+                            self.idle_finalized_by_osc = false;
+                        }
                     }
                 }
             }
@@ -247,7 +311,7 @@ impl StatusDetector {
         // 恒为 None(agent 在 shell 里跑), 否则此处永不执行(effort 抓不到的真因).
         // "thinking" 预检省开销; extract_effort 要求完整 "thinking with <word> effort",
         // 是 claude 独有字串, shell 输出几乎不会误命中。
-        if contains_subslice(chunk, b"thinking") {
+        if scan.has_non_unknown_osc_bytes && contains_subslice(chunk, b"thinking") {
             if let Some(eff) = extract_effort(&strip_ansi(chunk)) {
                 self.last_effort = Some(eff);
             }
@@ -266,50 +330,52 @@ impl StatusDetector {
         if self.current == TaskStatus::Running
             && self.last_chunk_at.elapsed() > Duration::from_millis(IDLE_TIMEOUT_MS)
         {
-            self.current = TaskStatus::Idle;
+            self.set_status(TaskStatus::Idle);
             // 超时静默 = 普通 idle, **不**算"完成"(by_osc=false)。"完成"靠可靠信号判:
             // feed 路径的 OSC 133;D / 标题 spinner→静态(apply_title), 或上层 transcript
             // (claude stop_reason=end_turn / codex task_complete)。不靠"停了多久"猜完成。
             self.idle_finalized_by_osc = false;
             return Some(TaskStatus::Idle);
         }
-        // 2) Idle 状态 + stall 检测开启 + 曾 Running + 用户发过输入且
-        //    比最后一次 agent 输出更新 + 超过 stall 阈值 → Stalled.
-        //    WaitingInput 不升 Stalled (已知在等用户).
-        //    Done/Stalled 也不重复触发.
-        //    四道守门 (按代价从低到高):
-        //      a. stall_enabled — 用户主动开启 Stalled 通知 + 该 terminal 跑 agent
-        //      b. current == Idle — 还没卡且 agent 也不在产出 (Running 期间不算卡)
-        //      c. has_been_running — 新开窗口从未活过不算"卡住"
-        //      d. user_input 是最新事件 — 排除"agent 任务完成后停在 prompt"误报.
-        //         claude/codex 跑完任务等输入和 agent 真挂了表象相同, 只有用户
-        //         实际提了问 agent 没回应才算"卡". 用户离席 → 自然不响.
-        let user_recent = match self.last_user_input_at {
-            Some(t) => t > self.last_chunk_at,
-            None => false,
-        };
-        // 用户发过输入未获回应, 或 TUI agent 的标题 spinner 仍处于活跃 turn 却长时间静默
-        // (如回显用户输入后在 API 调用中途卡死) → 均视为等待 agent 响应。
-        let awaiting_agent = user_recent || self.title_spinner;
+        // 2) Idle 状态 + stall 检测开启 + 曾 Running + 等待 agent 响应超阈值 → Stalled.
+        //    当用户键入晚于最后一次输出(user_recent)时, 必须从 `last_user_input_at` 起算,
+        //    而非 `last_chunk_at` —— 否则空闲 >5min 后用户刚敲一条指令就会立即误报 Stalled。
+        //    当仅 title_spinner 仍为 true 时(回显后 API 中途卡死), 从 `last_chunk_at` 起算。
+        let wait_elapsed =
+            if let Some(input_at) = self.last_user_input_at.filter(|&t| t > self.last_chunk_at) {
+                Some(input_at.elapsed())
+            } else if self.title_spinner {
+                Some(self.last_chunk_at.elapsed())
+            } else {
+                None
+            };
         if self.stall_enabled
             && self.current == TaskStatus::Idle
             && self.has_been_running
-            && awaiting_agent
-            && self.last_chunk_at.elapsed() >= Duration::from_millis(self.stall_threshold_ms)
+            && wait_elapsed.is_some_and(|e| e >= Duration::from_millis(self.stall_threshold_ms))
         {
-            self.current = TaskStatus::Stalled;
+            self.set_status(TaskStatus::Stalled);
             return Some(TaskStatus::Stalled);
         }
         None
     }
 
     fn append_ring(&mut self, chunk: &[u8]) {
-        let stripped = strip_ansi(chunk);
+        let stripped = self.ansi_stripper.strip(chunk);
         self.last_appended = stripped.len();
-        self.ring.extend_from_slice(&stripped);
-        if self.ring.len() > RING_SIZE {
-            let drain = self.ring.len() - RING_SIZE;
-            self.ring.drain(0..drain);
+        if stripped.is_empty() {
+            return;
+        }
+        if stripped.len() >= RING_SIZE {
+            self.ring.clear();
+            self.ring
+                .extend_from_slice(&stripped[stripped.len() - RING_SIZE..]);
+        } else {
+            let total = self.ring.len() + stripped.len();
+            if total > RING_SIZE {
+                self.ring.drain(0..(total - RING_SIZE));
+            }
+            self.ring.extend_from_slice(&stripped);
         }
     }
 
@@ -335,24 +401,32 @@ impl StatusDetector {
     /// OSC(`633;P;Cwd=`、OSC 7 `file://`、静态标题): 仅含元数据 OSC 时返回 `OscOutcome::None`,
     /// 确保同 chunk 中的授权框仍被 `append_ring`/`match_waiting` 扫描。
     ///
-    /// 支持跨 chunk 重组:仅当真正不完整的已识别 OSC 头落到 chunk 末尾时才进 `osc_carry`。
-    fn parse_osc(&mut self, chunk: &[u8]) -> OscOutcome {
+    /// 支持跨 chunk 重组:仅当真正不完整的已识别 OSC 头落到 chunk 末尾时才进 `osc_carry`;
+    /// 跨 chunk 的未知 OSC(如 >8KB 的 OSC 52 / 1337)通过 `in_unknown_osc` 吞掉, 不泄漏为 stdout。
+    fn parse_osc(&mut self, chunk: &[u8]) -> OscScan {
         // 窗口重置
         if self.osc_window_start.elapsed() > Duration::from_millis(OSC_RATE_WINDOW_MS) {
             self.osc_window_start = Instant::now();
             self.osc_recent_count = 0;
+            self.title_flip_count = 0;
         }
 
-        // Fast path:无 ESC 且 carry 空 → 不可能有 OSC
-        if self.osc_carry.is_empty() && !chunk.contains(&0x1b) {
-            return OscOutcome::None;
+        // Fast path:无 ESC、carry 空且不在跨 chunk 未知 OSC 中 → 不可能有 OSC
+        if self.osc_carry.is_empty() && !self.in_unknown_osc && !chunk.contains(&0x1b) {
+            return OscScan {
+                outcome: OscOutcome::None,
+                ring_clear_offset: None,
+                post_unknown_osc_offset: None,
+                has_non_unknown_osc_bytes: true,
+            };
         }
 
         // Slow path:拼接 carry + chunk
-        let buf: std::borrow::Cow<'_, [u8]> = if self.osc_carry.is_empty() {
+        let carry_len = self.osc_carry.len();
+        let buf: std::borrow::Cow<'_, [u8]> = if carry_len == 0 {
             std::borrow::Cow::Borrowed(chunk)
         } else {
-            let mut v: Vec<u8> = Vec::with_capacity(self.osc_carry.len() + chunk.len());
+            let mut v: Vec<u8> = Vec::with_capacity(carry_len + chunk.len());
             v.extend_from_slice(&self.osc_carry);
             v.extend_from_slice(chunk);
             self.osc_carry.clear();
@@ -361,12 +435,66 @@ impl StatusDetector {
         let buf: &[u8] = &buf;
 
         let mut outcome = OscOutcome::None;
-        let mut i = 0;
+        let mut ring_clear_offset: Option<usize> = None;
+        let mut post_unknown_osc_offset: Option<usize> = None;
+        let mut has_non_unknown_osc_bytes = false;
+        let mut i: usize = 0;
         let mut incomplete_start: Option<usize> = None;
+
+        // 若上一 chunk 结束在未知 OSC 内部, 先继续吞掉该未知 OSC 直到终结/中止/超限
+        if self.in_unknown_osc {
+            let mut resumed = false;
+            if self.unknown_osc_prev_esc {
+                self.unknown_osc_prev_esc = false;
+                if buf.first() == Some(&b'\\') {
+                    // 跨 chunk ST (`\x1b` + `\`) 完成
+                    self.in_unknown_osc = false;
+                    self.unknown_osc_bytes = 0;
+                    i = 1;
+                    post_unknown_osc_offset = Some(i.saturating_sub(carry_len));
+                    resumed = true;
+                } else {
+                    // 上一 chunk 末尾的 ESC 不是 ST, 而是新转义序列起点: 立即中止未知 OSC
+                    self.in_unknown_osc = false;
+                    self.unknown_osc_bytes = 0;
+                    post_unknown_osc_offset = Some(0);
+                    resumed = true;
+                }
+            }
+            if !resumed {
+                match find_osc_terminator(buf) {
+                    OscTerminator::Complete(_, rel_after) => {
+                        self.in_unknown_osc = false;
+                        self.unknown_osc_bytes = 0;
+                        i = rel_after;
+                        post_unknown_osc_offset = Some(i.saturating_sub(carry_len));
+                    }
+                    OscTerminator::Aborted(rel_resume) => {
+                        self.in_unknown_osc = false;
+                        self.unknown_osc_bytes = 0;
+                        i = rel_resume;
+                        post_unknown_osc_offset = Some(i.saturating_sub(carry_len));
+                    }
+                    OscTerminator::Incomplete => {
+                        self.unknown_osc_bytes = self.unknown_osc_bytes.saturating_add(buf.len());
+                        if self.unknown_osc_bytes >= STRING_SEQ_MAX_BYTES {
+                            self.in_unknown_osc = false;
+                            self.unknown_osc_prev_esc = false;
+                            self.unknown_osc_bytes = 0;
+                            post_unknown_osc_offset = Some(buf.len().saturating_sub(carry_len));
+                        } else if buf.last() == Some(&0x1b) {
+                            self.unknown_osc_prev_esc = true;
+                        }
+                        i = buf.len();
+                    }
+                }
+            }
+        }
 
         while i < buf.len() {
             // 寻找 `\x1b]`(OSC introducer)
             if buf[i] != 0x1b {
+                has_non_unknown_osc_bytes = true;
                 i += 1;
                 continue;
             }
@@ -376,6 +504,7 @@ impl StatusDetector {
             }
             if buf[i + 1] != b']' {
                 // 非 OSC 的 ESC(可能是 CSI),跳过
+                has_non_unknown_osc_bytes = true;
                 i += 1;
                 continue;
             }
@@ -383,8 +512,9 @@ impl StatusDetector {
             let rest = &buf[i + 2..];
 
             // OSC 0/1/2 = icon/window title. claude/codex 把工作态写进标题
-            // (braille spinner=working / 静态=idle). 单独处理: 不计入 133/633 限速.
+            // (braille spinner=working / 静态=idle). 单独处理: 走独立翻转限速, 不计入 133/633 限速.
             if rest.len() >= 2 && matches!(rest[0], b'0' | b'1' | b'2') && rest[1] == b';' {
+                has_non_unknown_osc_bytes = true;
                 let payload_start = i + 4;
                 match find_osc_terminator(&buf[payload_start..]) {
                     OscTerminator::Incomplete => {
@@ -397,16 +527,18 @@ impl StatusDetector {
                     }
                     OscTerminator::Complete(rel_end, rel_after) => {
                         let payload = &buf[payload_start..payload_start + rel_end];
+                        let after_pos = payload_start + rel_after;
                         match self.apply_title(payload) {
                             TitleEffect::SpinnerActive => {
                                 outcome = OscOutcome::StatusChanged;
+                                ring_clear_offset = Some(after_pos.saturating_sub(carry_len));
                             }
                             TitleEffect::SpinnerStopped => {
                                 outcome = OscOutcome::TitleStopped;
                             }
                             TitleEffect::Unchanged => {}
                         }
-                        i = payload_start + rel_after;
+                        i = after_pos;
                         continue;
                     }
                 }
@@ -414,6 +546,7 @@ impl StatusDetector {
 
             // OSC 7 = 标准终端工作目录上报 (`file://<host><percent-encoded-path>`), 元数据类.
             if rest.len() >= 2 && rest[0] == b'7' && rest[1] == b';' {
+                has_non_unknown_osc_bytes = true;
                 let payload_start = i + 4;
                 match find_osc_terminator(&buf[payload_start..]) {
                     OscTerminator::Incomplete => {
@@ -437,29 +570,52 @@ impl StatusDetector {
 
             // OSC 133 / 633: 至少需要 "<id>;<kind>" 5 字节
             if rest.len() >= 5 && (rest.starts_with(b"133;") || rest.starts_with(b"633;")) {
+                has_non_unknown_osc_bytes = true;
                 let is_633 = rest[0] == b'6';
-                // 限速:超额的 133/633 丢弃(找到终结符后跳过,不计数、不应用),但**继续扫描
-                // 后续标题 OSC**——若一刀切 break,同 chunk 里排在后面的 spinner→静态标题帧会
-                // 一并丢掉,title_spinner 残留 true,下次任意静态标题变更会伪造 turn-done。
-                if self.osc_recent_count >= OSC_RATE_LIMIT {
-                    match find_osc_terminator(&buf[i + 6..]) {
+                let kind_idx = i + 6;
+                let kind_byte = buf[kind_idx];
+
+                // 空 kind 防御: 如 `\x1b]133;\x07\x1b]133;D;0\x07` 或 `\x1b]133;\x1b\\...`,
+                // kind_byte 本身就是终结/中止字节, 不能吞掉后续合法 OSC。
+                match kind_byte {
+                    0x07 | 0x18 | 0x1a => {
+                        i = kind_idx + 1;
+                        continue;
+                    }
+                    0x1b => {
+                        if kind_idx + 1 >= buf.len() {
+                            incomplete_start = Some(i);
+                            break;
+                        }
+                        if buf[kind_idx + 1] == b'\\' {
+                            i = kind_idx + 2;
+                        } else {
+                            i = kind_idx;
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+
+                let is_state_osc = matches!(kind_byte, b'A' | b'B' | b'C' | b'D');
+                // 限速:仅限速状态变更类 A/B/C/D(不限元数据 633;P/E/F/G);超额时跳过本条但继续扫后续标题 OSC
+                if is_state_osc && self.osc_recent_count >= OSC_RATE_LIMIT {
+                    match find_osc_terminator(&buf[kind_idx + 1..]) {
                         OscTerminator::Incomplete => {
                             // 超额且不完整:彻底丢弃,不入 carry(防逃逸限速到下一窗口)
                             break;
                         }
                         OscTerminator::Aborted(rel_resume) => {
-                            i = i + 6 + rel_resume;
+                            i = kind_idx + 1 + rel_resume;
                             continue;
                         }
                         OscTerminator::Complete(_, rel_after) => {
-                            i = i + 6 + rel_after;
+                            i = kind_idx + 1 + rel_after;
                             continue;
                         }
                     }
                 }
 
-                let kind_idx = i + 6;
-                let kind_byte = buf[kind_idx];
                 // payload 起点 = kind 之后(可能跟 `;` 分隔,也可能直接 ST)
                 let payload_start = if kind_idx + 1 < buf.len() && buf[kind_idx + 1] == b';' {
                     kind_idx + 2
@@ -477,11 +633,16 @@ impl StatusDetector {
                     }
                     OscTerminator::Complete(rel_payload_end, rel_after) => {
                         let payload = &buf[payload_start..payload_start + rel_payload_end];
-                        self.osc_recent_count += 1;
-                        if self.apply_osc(is_633, kind_byte, payload) {
+                        let after_pos = payload_start + rel_after;
+                        let (changed, cleared_ring) = self.apply_osc(is_633, kind_byte, payload);
+                        if changed {
+                            self.osc_recent_count += 1;
                             outcome = OscOutcome::StatusChanged;
                         }
-                        i = payload_start + rel_after;
+                        if cleared_ring {
+                            ring_clear_offset = Some(after_pos.saturating_sub(carry_len));
+                        }
+                        i = after_pos;
                         continue;
                     }
                 }
@@ -493,7 +654,8 @@ impl StatusDetector {
                 break;
             }
 
-            // 未知 OSC (如 OSC 8/10/11/52/1337): 跳过整条序列, 绝不放进 osc_carry
+            // 未知 OSC (如 OSC 8/10/11/52/1337): 跳过整条序列, 绝不放进 osc_carry;
+            // 若跨 chunk 未终结, 置 in_unknown_osc 避免后续 chunk 泄漏为 stdout。
             match find_osc_terminator(rest) {
                 OscTerminator::Complete(_, rel_after) => {
                     i = i + 2 + rel_after;
@@ -502,9 +664,10 @@ impl StatusDetector {
                     i = i + 2 + rel_resume;
                 }
                 OscTerminator::Incomplete => {
-                    // 仅当末尾恰好是孤立 ESC 时保留该单字节(可能是下一条 OSC 的起点)
-                    if buf.last() == Some(&0x1b) {
-                        incomplete_start = Some(buf.len() - 1);
+                    if rest.len() < STRING_SEQ_MAX_BYTES {
+                        self.in_unknown_osc = true;
+                        self.unknown_osc_bytes = rest.len();
+                        self.unknown_osc_prev_esc = buf.last() == Some(&0x1b);
                     }
                     break;
                 }
@@ -520,38 +683,51 @@ impl StatusDetector {
             // 超长 → 视为伪造/损坏,丢弃
         }
 
-        outcome
+        OscScan {
+            outcome,
+            ring_clear_offset,
+            post_unknown_osc_offset,
+            has_non_unknown_osc_bytes,
+        }
     }
 
     /// 应用解析出的 OSC 133/633 payload 到状态字段。
-    /// 返回 true 仅当该 OSC 触发了状态变更(`A/B/C/D`); 元数据(`633;P`)返回 false。
-    fn apply_osc(&mut self, is_633: bool, kind: u8, payload: &[u8]) -> bool {
+    /// 返回 `(state_changed_osc, cleared_ring)`:
+    /// 仅 `A/B/C/D` 返回 `state_changed_osc = true`(计入限速); 元数据(`633;P`)返回 `(false, false)`。
+    fn apply_osc(&mut self, is_633: bool, kind: u8, payload: &[u8]) -> (bool, bool) {
         match kind {
             b'A' | b'B' => {
                 // FTCS 133;A=prompt 开始 / B=prompt 结束: shell 就绪、在 prompt 等输入。
                 // 仅 133/633;D 标记 idle_finalized_by_osc = true; A/B 在本就 Idle 时保留原值
                 // (支持 D 与 A 同 chunk 或相邻 chunk), 否则置 false(防启动 MOTD/首屏 prompt 误报完成)。
+                self.title_spinner = false;
+                let mut cleared = false;
+                if self.current == TaskStatus::WaitingInput {
+                    self.ring.clear();
+                    cleared = true;
+                }
                 if self.current != TaskStatus::Idle {
                     self.idle_finalized_by_osc = false;
                 }
-                self.current = TaskStatus::Idle;
-                true
+                self.set_status(TaskStatus::Idle);
+                (true, cleared)
             }
             b'C' => {
-                self.current = TaskStatus::Running;
+                self.set_status(TaskStatus::Running);
                 self.idle_finalized_by_osc = false;
                 self.has_been_running = true;
                 // 状态转出 WaitingInput: 清空 ring, 否则旧的 `(y/n)` 等残留文本
                 // 会在下一个普通输出 chunk 触发 match_waiting, 把状态误弹回 WaitingInput.
                 self.ring.clear();
-                true
+                (true, true)
             }
             b'D' => {
-                self.current = TaskStatus::Idle;
+                self.set_status(TaskStatus::Idle);
                 self.idle_finalized_by_osc = true;
+                self.title_spinner = false;
                 // 同上: 命令结束转 Idle 时清空 ring, 防残留确认提示误命中.
                 self.ring.clear();
-                true
+                (true, true)
             }
             b'P' if is_633 => {
                 // 633;P;Cwd=<path>(VSCode 还有 IsWindows= 等其他键,只关心 Cwd) — 纯元数据
@@ -562,14 +738,14 @@ impl StatusDetector {
                         }
                     }
                 }
-                false
+                (false, false)
             }
-            _ => false,
+            _ => (false, false),
         }
     }
 
     /// 应用 OSC 0/1/2 窗口标题。claude/codex 把工作态编码进标题字形:
-    ///   - 含 braille spinner(⠋⠙⠹… U+2800–U+28FF) → 正在工作 → Running(并清 ring 防残留
+    ///   - 含 braille spinner(⠋⠙⠹… U+2801–U+28FF) → 正在工作 → Running(并清 ring 防残留
     ///     上一轮确认提示误命中)。
     ///   - 不含 braille 且**上次在 spin** → spinner 刚停 → 本 turn 结束 → Idle(标 finalized,
     ///     等同 OSC D 的"真完成", 供通知层用)。同 chunk 若 body 有授权框, feed 的 body 正则
@@ -577,7 +753,14 @@ impl StatusDetector {
     ///   - 不含 braille 且本就没在 spin → 普通标题变更, 不动状态。
     fn apply_title(&mut self, payload: &[u8]) -> TitleEffect {
         if contains_braille(payload) {
-            self.current = TaskStatus::Running;
+            let is_flip = !self.title_spinner || self.current != TaskStatus::Running;
+            if is_flip {
+                if self.title_flip_count >= TITLE_FLIP_RATE_LIMIT {
+                    return TitleEffect::Unchanged;
+                }
+                self.title_flip_count += 1;
+            }
+            self.set_status(TaskStatus::Running);
             self.idle_finalized_by_osc = false;
             self.has_been_running = true;
             self.title_spinner = true;
@@ -585,7 +768,11 @@ impl StatusDetector {
             self.ring.clear();
             TitleEffect::SpinnerActive
         } else if self.title_spinner {
-            self.current = TaskStatus::Idle;
+            if self.title_flip_count >= TITLE_FLIP_RATE_LIMIT {
+                return TitleEffect::Unchanged;
+            }
+            self.title_flip_count += 1;
+            self.set_status(TaskStatus::Idle);
             self.idle_finalized_by_osc = true;
             self.title_spinner = false;
             TitleEffect::SpinnerStopped
@@ -593,6 +780,13 @@ impl StatusDetector {
             TitleEffect::Unchanged
         }
     }
+}
+
+struct OscScan {
+    outcome: OscOutcome,
+    ring_clear_offset: Option<usize>,
+    post_unknown_osc_offset: Option<usize>,
+    has_non_unknown_osc_bytes: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -636,15 +830,74 @@ fn is_known_osc_prefix(rest: &[u8]) -> bool {
     )
 }
 
-/// 解析 OSC 7 payload: `file://<host><percent-encoded-path>` (支持 `file://hostname/path` 与
-/// `file:///path`)。解码 `%XX` UTF-8 字节; 拒绝空路径、非法 scheme、畸形百分号编码、NUL 与非法 UTF-8。
+fn local_hostnames() -> &'static Vec<String> {
+    static HOSTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    HOSTS.get_or_init(|| {
+        let mut names = Vec::new();
+        let mut push_name = |raw: &str| {
+            let s = raw.trim().to_ascii_lowercase();
+            if s.is_empty() {
+                return;
+            }
+            if !names.contains(&s) {
+                names.push(s.clone());
+            }
+            if let Some((short, _)) = s.split_once('.') {
+                if !short.is_empty() && !names.iter().any(|n| n == short) {
+                    names.push(short.to_string());
+                }
+            } else {
+                let mdns = format!("{s}.local");
+                if !names.contains(&mdns) {
+                    names.push(mdns);
+                }
+            }
+        };
+        #[cfg(unix)]
+        {
+            let mut buf = [0u8; 256];
+            // SAFETY: buf 为 256 字节有效可写栈缓冲, gethostname 写入长度不超过 buf.len()。
+            if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0 {
+                let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                if let Ok(s) = std::str::from_utf8(&buf[..end]) {
+                    push_name(s);
+                }
+            }
+        }
+        for var in ["HOSTNAME", "COMPUTERNAME"] {
+            if let Ok(v) = std::env::var(var) {
+                push_name(&v);
+            }
+        }
+        names
+    })
+}
+
+fn is_local_osc7_host(host: &str) -> bool {
+    if host.is_empty() || host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let h = host.to_ascii_lowercase();
+    local_hostnames().iter().any(|local| local == &h)
+}
+
+/// 解析 OSC 7 payload: `file://<host><percent-encoded-path>` (支持 `file://localhost/path`、
+/// `file://<local-hostname>/path` 与 `file:///path`)。
+/// - 先在原始字节层面校验 ASCII `file://` 前缀, 防止多字节 UTF-8 在字节 7 切片 panic;
+/// - 拒绝远程主机(如 SSH 会话里的远端主机名), 防止远端路径污染本地 cwd;
+/// - 解码 `%XX` UTF-8 字节并拒绝空路径、畸形百分号编码、NUL 与非法 UTF-8;
+/// - 剥离 Windows 盘符路径前导 `/` (`file:///C:/Users/a` → `C:/Users/a`)。
 fn parse_osc7_uri(payload: &[u8]) -> Option<String> {
-    let s = std::str::from_utf8(payload).ok()?;
-    if s.len() < 7 || !s[..7].eq_ignore_ascii_case("file://") {
+    if payload.len() < 7 || !payload[..7].eq_ignore_ascii_case(b"file://") {
         return None;
     }
+    let s = std::str::from_utf8(payload).ok()?;
     let rest = &s[7..];
     let slash = rest.find('/')?;
+    let host = &rest[..slash];
+    if !is_local_osc7_host(host) {
+        return None;
+    }
     let encoded = &rest[slash..];
     let bytes = encoded.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
@@ -674,6 +927,16 @@ fn parse_osc7_uri(payload: &[u8]) -> Option<String> {
     if path.is_empty() {
         return None;
     }
+    // Windows 盘符 URI: `file:///C:/Users/alice` → `C:/Users/alice`, `file:///C:` → `C:`
+    let pb = path.as_bytes();
+    if pb.len() >= 3
+        && pb[0] == b'/'
+        && pb[1].is_ascii_alphabetic()
+        && pb[2] == b':'
+        && (pb.len() == 3 || pb[3] == b'/')
+    {
+        return Some(path[1..].to_string());
+    }
     Some(path)
 }
 
@@ -686,12 +949,16 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-/// 标题里是否含 braille 字符(U+2800–U+28FF)。agent 的 spinner 动画帧都在此区间,
-/// 出现即表示"正在工作"。UTF-8 编码为 `E2 A0..A3 80..BF`,判前两字节即可。
+/// 标题里是否含非空 braille 字符(U+2801–U+28FF)。agent 的 spinner 动画帧都在此区间,
+/// 出现即表示"正在工作"。严格校验完整 3 字节 UTF-8(排除空白 U+2800 与截断 2 字节)。
 fn contains_braille(payload: &[u8]) -> bool {
-    payload
-        .windows(2)
-        .any(|w| w[0] == 0xE2 && (0xA0..=0xA3).contains(&w[1]))
+    payload.windows(3).any(|w| {
+        w[0] == 0xE2
+            && matches!(
+                (w[1], w[2]),
+                (0xA0, 0x81..=0xBF) | (0xA1..=0xA3, 0x80..=0xBF)
+            )
+    })
 }
 
 /// 子串包含(廉价 pre-check, 避免对每个 chunk 都 strip_ansi)。
@@ -752,55 +1019,132 @@ fn find_osc_terminator(s: &[u8]) -> OscTerminator {
     OscTerminator::Incomplete
 }
 
-/// 极简 ANSI/CSI 序列剥离
-/// 处理 CSI `\e[...m`、OSC `\e]...BEL/ST`、3 字节字符集指定(`ESC ( B` 等), 并丢弃末尾孤立 ESC
-fn strip_ansi(input: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(input.len());
-    let mut i = 0;
-    while i < input.len() {
-        if input[i] == 0x1b {
-            if i + 1 >= input.len() {
-                // 丢弃末尾孤立 ESC
-                break;
-            }
-            match input[i + 1] {
-                b'[' => {
-                    // CSI 直到终结字节 0x40..=0x7e
-                    let mut j = i + 2;
-                    while j < input.len() && !(0x40..=0x7e).contains(&input[j]) {
-                        j += 1;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StripState {
+    Ground,
+    Esc,
+    EscIntermediate,
+    Csi {
+        len: usize,
+    },
+    /// 控制字符串: OSC (`\x1b]`) / DCS (`\x1bP`) / APC (`\x1b_`) / PM (`\x1b^`) / SOS (`\x1bX`)
+    StringSeq {
+        is_osc: bool,
+        len: usize,
+    },
+    StringEsc {
+        is_osc: bool,
+        len: usize,
+    },
+}
+
+/// 有状态 ANSI / 控制序列剥离器: 跨 chunk 处理 CSI、OSC、DCS、APC、PM、SOS、字符集指定,
+/// 并对未终结控制串设置上限防止畸形转义吞噬后续授权框。
+#[derive(Debug, Clone)]
+struct AnsiStripper {
+    state: StripState,
+}
+
+impl Default for AnsiStripper {
+    fn default() -> Self {
+        Self {
+            state: StripState::Ground,
+        }
+    }
+}
+
+impl AnsiStripper {
+    fn reset(&mut self) {
+        self.state = StripState::Ground;
+    }
+
+    fn dispatch_esc(&mut self, b: u8) {
+        self.state = match b {
+            b'[' => StripState::Csi { len: 0 },
+            b']' => StripState::StringSeq {
+                is_osc: true,
+                len: 0,
+            },
+            b'P' | b'_' | b'^' | b'X' => StripState::StringSeq {
+                is_osc: false,
+                len: 0,
+            },
+            0x20..=0x2f => StripState::EscIntermediate,
+            0x1b => StripState::Esc,
+            _ => StripState::Ground,
+        };
+    }
+
+    fn strip(&mut self, input: &[u8]) -> Vec<u8> {
+        if self.state == StripState::Ground && !input.contains(&0x1b) {
+            return input.to_vec();
+        }
+        let mut out = Vec::with_capacity(input.len());
+        for &b in input {
+            match self.state {
+                StripState::Ground => {
+                    if b == 0x1b {
+                        self.state = StripState::Esc;
+                    } else {
+                        out.push(b);
                     }
-                    i = (j + 1).min(input.len());
-                    continue;
                 }
-                b']' => {
-                    // OSC 直到 BEL 或 \e\\
-                    let mut j = i + 2;
-                    while j < input.len() && input[j] != 0x07 {
-                        if input[j] == 0x1b && j + 1 < input.len() && input[j + 1] == b'\\' {
-                            j += 1;
-                            break;
-                        }
-                        j += 1;
+                StripState::Esc => {
+                    self.dispatch_esc(b);
+                }
+                StripState::EscIntermediate => {
+                    if (0x20..=0x2f).contains(&b) {
+                        // 继续消费中间字节
+                    } else if b == 0x1b {
+                        self.state = StripState::Esc;
+                    } else {
+                        self.state = StripState::Ground;
                     }
-                    i = (j + 1).min(input.len());
-                    continue;
                 }
-                // 3 字节字符集指定序列(ESC ( B / ESC ) 0 / ESC * / ESC + / ESC #)
-                b'(' | b')' | b'*' | b'+' | b'#' => {
-                    i = (i + 3).min(input.len());
-                    continue;
+                StripState::Csi { len } => {
+                    if (0x40..=0x7e).contains(&b) || matches!(b, 0x07 | 0x18 | 0x1a) {
+                        self.state = StripState::Ground;
+                    } else if b == 0x1b {
+                        self.state = StripState::Esc;
+                    } else if len + 1 >= CSI_MAX_BYTES {
+                        self.state = StripState::Ground;
+                    } else {
+                        self.state = StripState::Csi { len: len + 1 };
+                    }
                 }
-                _ => {
-                    i += 2;
-                    continue;
+                StripState::StringSeq { is_osc, len } => {
+                    if (is_osc && b == 0x07) || matches!(b, 0x18 | 0x1a) {
+                        self.state = StripState::Ground;
+                    } else if b == 0x1b {
+                        self.state = StripState::StringEsc { is_osc, len };
+                    } else if len + 1 >= STRING_SEQ_MAX_BYTES {
+                        self.state = StripState::Ground;
+                    } else {
+                        self.state = StripState::StringSeq {
+                            is_osc,
+                            len: len + 1,
+                        };
+                    }
+                }
+                StripState::StringEsc { is_osc, len } => {
+                    if b == b'\\' || (is_osc && b == 0x07) || matches!(b, 0x18 | 0x1a) {
+                        self.state = StripState::Ground;
+                    } else if b == 0x1b {
+                        self.state = StripState::StringEsc { is_osc, len };
+                    } else {
+                        // 非 ST 的 ESC 序列: 中止当前控制串并按新 ESC 派发
+                        self.dispatch_esc(b);
+                    }
                 }
             }
         }
-        out.push(input[i]);
-        i += 1;
+        out
     }
-    out
+}
+
+/// 单块 ANSI 序列剥离(供 extract_effort 与单测使用)
+fn strip_ansi(input: &[u8]) -> Vec<u8> {
+    AnsiStripper::default().strip(input)
 }
 
 #[cfg(test)]
@@ -1316,7 +1660,7 @@ mod logic_fix_tests {
     #[test]
     fn user_input_releases_waiting_input() {
         let mut d = StatusDetector::new("aider");
-        let _ = d.feed(b"Apply edits? (y)\n");
+        let _ = d.feed(b"Apply edits? (Y)es/(N)o\n");
         assert_eq!(d.current(), TaskStatus::WaitingInput);
         // 普通输出不能离开 WaitingInput(feed 守卫,防 agent 正文回写冲掉黄灯)
         let _ = d.feed(b"some more output\n");
@@ -1359,7 +1703,7 @@ mod logic_fix_tests {
         // 先灌 1KB 无关文本, 让窗口起点落在 ring 中间而非 0
         let _ = d.feed(&vec![b'x'; 1024]);
         assert_eq!(d.current(), TaskStatus::Running);
-        let cjk = "是否继续".as_bytes();
+        let cjk = "是否继续？".as_bytes();
         // 在第二个字的多字节序列中间切断
         let _ = d.feed(&cjk[..4]);
         assert_eq!(d.current(), TaskStatus::Running);
@@ -1385,20 +1729,23 @@ mod logic_fix_tests {
         assert!(d.since_last_spinner_ms().is_some());
     }
 
-    /// H7: OSC 7 file:// URI 解析(主机名/无主机名/空格/CJK 百分号编码/畸形拒绝)
+    /// H7: OSC 7 file:// URI 解析(localhost/本机/无主机名/空格/CJK 百分号编码/Windows 盘符/远程 host 拒绝/多字节 UTF-8 不 panic)
     #[test]
     fn osc_7_parses_cwd_and_rejects_malformed() {
         let mut d = StatusDetector::new("zsh");
-        let _ = d.feed(b"\x1b]7;file://myhost.local/Users/example/my%20project\x07");
+        let _ = d.feed(b"\x1b]7;file://localhost/Users/example/my%20project\x07");
         assert_eq!(d.current_cwd(), Some("/Users/example/my project"));
 
         // 无主机名 file:///path + CJK UTF-8 百分号编码("中文")
         let _ = d.feed(b"\x1b]7;file:///Users/example/%E4%B8%AD%E6%96%87/repo\x1b\\");
         assert_eq!(d.current_cwd(), Some("/Users/example/中文/repo"));
 
-        // 畸形 URI 不覆盖已有有效 cwd
+        // 畸形 URI、多字节 UTF-8 在字节 7 处、以及远程主机一律拒绝(不 panic 且不覆盖有效 cwd)
         for bad in [
             b"\x1b]7;\x07".as_slice(),
+            "\x1b]7;中文中文\x07".as_bytes(),
+            "\x1b]7;🚀🔥a\x07".as_bytes(),
+            b"\x1b]7;file://evil.example/etc\x07",
             b"\x1b]7;http://example.com/foo\x07",
             b"\x1b]7;file://\x07",
             b"\x1b]7;file://onlyhost\x07",
@@ -1411,10 +1758,14 @@ mod logic_fix_tests {
             assert_eq!(
                 d.current_cwd(),
                 Some("/Users/example/中文/repo"),
-                "malformed OSC 7 should be ignored: {:?}",
+                "malformed/remote OSC 7 should be ignored: {:?}",
                 String::from_utf8_lossy(bad)
             );
         }
+
+        // Windows 盘符 URI 剥离前导 '/'
+        let _ = d.feed(b"\x1b]7;file:///C:/Users/alice\x07");
+        assert_eq!(d.current_cwd(), Some("C:/Users/alice"));
 
         // 跨 chunk 拆分 OSC 7 仍能正常解析
         let _ = d.feed(b"\x1b]7;file:///Users/example/");
@@ -1570,5 +1921,161 @@ mod logic_fix_tests {
         assert_eq!(aider.current(), TaskStatus::Running);
         let _ = aider.feed(b"Edit the files?");
         assert_eq!(aider.current(), TaskStatus::WaitingInput);
+    }
+
+    /// P1-16: 状态变更 OSC (spinner 帧 / 133;C) 与授权框同 chunk 到达时不得漏检 WaitingInput
+    #[test]
+    fn status_changing_osc_still_scans_post_osc_waiting_prompt() {
+        let mut d = StatusDetector::new("claude");
+        let _ = d.feed(
+            b"\x1b]0;\xe2\xa0\x8b Claude Code\x073. No, and tell Claude what to do differently",
+        );
+        assert_eq!(d.current(), TaskStatus::WaitingInput);
+
+        let mut d2 = StatusDetector::new("claude");
+        let _ = d2.feed(b"\x1b]133;C\x1b\\3. No, and tell Claude what to do differently");
+        assert_eq!(d2.current(), TaskStatus::WaitingInput);
+    }
+
+    /// P1-17: agent 久闲后用户刚键入不应立刻触发 Stalled, 须从 mark_user_input 时刻起算阈值
+    #[test]
+    fn stall_measures_from_user_input_not_stale_last_chunk() {
+        let mut d = StatusDetector::new("claude");
+        d.enable_stall_detection(120);
+        let _ = d.feed(b"finished previous task");
+        std::thread::sleep(std::time::Duration::from_millis(IDLE_TIMEOUT_MS + 60));
+        assert_eq!(d.tick(), Some(TaskStatus::Idle));
+        // 此时 last_chunk_at.elapsed() 已远超 120ms 阈值
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        // 用户刚输入一条新指令: 立刻 tick 绝不能瞬间 Stalled
+        d.mark_user_input();
+        assert_eq!(
+            d.tick(),
+            None,
+            "fresh user input after long idle must not immediately Stall"
+        );
+        assert_eq!(d.current(), TaskStatus::Idle);
+        // 真正等过 120ms 仍无回应才升 Stalled
+        std::thread::sleep(std::time::Duration::from_millis(140));
+        assert_eq!(d.tick(), Some(TaskStatus::Stalled));
+    }
+
+    /// P1-18: 空 kind OSC 133/633 不吞后续合法 OSC; title_spinner 清理; epoch 单调递增
+    #[test]
+    fn empty_kind_osc_and_epoch_and_title_spinner_reset() {
+        let mut d = StatusDetector::new("claude");
+        assert_eq!(d.epoch(), 0);
+        let _ = d.feed(b"\x1b]0;\xe2\xa0\x8b Claude Code\x07");
+        assert_eq!(d.current(), TaskStatus::Running);
+        assert!(d.title_spinner);
+        let e1 = d.epoch();
+        assert!(e1 >= 1);
+
+        // 空 kind BEL + 紧邻 133;D;0 必须正常解析并清 title_spinner
+        let _ = d.feed(b"\x1b]133;\x07\x1b]133;D;0\x07");
+        assert_eq!(d.current(), TaskStatus::Idle);
+        assert!(d.idle_by_osc());
+        assert!(!d.title_spinner);
+        assert!(d.epoch() > e1);
+
+        // 空 kind ST (`\x1b\\`) 后紧邻 133;C 与 133;D 同样正常解析
+        let _ = d.feed(b"\x1b]133;\x1b\\\x1b]133;C\x07");
+        assert_eq!(d.current(), TaskStatus::Running);
+        let _ = d.feed(b"\x1b]633;\x1b\\\x1b]133;D;0\x07");
+        assert_eq!(d.current(), TaskStatus::Idle);
+
+        // set_agent_rules(None) 清理 WaitingInput → Idle、ring、title_spinner、last_effort 并推进 epoch
+        let _ = d.feed(b"\x1b]0;\xe2\xa0\x8b working\x07thinking with high effort");
+        let _ = d.feed(b"3. No, and tell Claude what to do differently");
+        assert_eq!(d.current(), TaskStatus::WaitingInput);
+        assert_eq!(d.last_effort(), Some("high"));
+        let before = d.epoch();
+        d.set_agent_rules(None);
+        assert_eq!(d.current(), TaskStatus::Idle);
+        assert!(!d.title_spinner);
+        assert_eq!(d.last_effort(), None);
+        assert!(d.ring.is_empty());
+        assert!(d.epoch() > before);
+    }
+
+    /// P2-12 + P2-13 + P3: 元数据不耗限速、大跨 chunk 未知 OSC 52 不泄漏、有状态 ANSI 剥离、braille 严格 3 字节、规则收紧
+    #[test]
+    fn metadata_rate_limit_unknown_osc_stateful_strip_and_braille() {
+        // 1) 633;P 元数据不消耗 133/633 限速额度
+        let mut d = StatusDetector::new("zsh");
+        let mut meta_burst = Vec::new();
+        for i in 0..20 {
+            meta_burst.extend_from_slice(format!("\x1b]633;P;Cwd=/tmp/p{i}\x07").as_bytes());
+        }
+        meta_burst.extend_from_slice(b"\x1b]133;D;0\x07");
+        let _ = d.feed(&meta_burst);
+        assert_eq!(d.current(), TaskStatus::Idle);
+        assert!(d.idle_by_osc());
+        assert_eq!(d.osc_recent_count, 1);
+
+        // 2) >8KB 跨 chunk OSC 52 不泄漏为 stdout 也不翻转 Idle → Running
+        let mut d2 = StatusDetector::new("claude");
+        let mut part1 = b"\x1b]52;c;".to_vec();
+        part1.extend(vec![b'A'; 8192]);
+        let _ = d2.feed(&part1);
+        assert_eq!(d2.current(), TaskStatus::Idle);
+        assert!(d2.ring.is_empty());
+        let mut part2 = vec![b'B'; 8192];
+        part2.push(0x07);
+        let _ = d2.feed(&part2);
+        assert_eq!(d2.current(), TaskStatus::Idle);
+        assert!(d2.ring.is_empty());
+
+        // 3) 有状态 ANSI 剥离: 跨 chunk CSI + DCS/APC/PM/SOS
+        let mut d3 = StatusDetector::new("claude");
+        let _ = d3.feed(b"\x1b[38;5;");
+        let _ = d3.feed(b"196m3. No, and\x1bPignored dcs\x1b\\\x1b_ignored apc\x1b\\\x1b^pm\x1b\\\x1bXsos\x1b\\ tell Claude");
+        assert_eq!(d3.current(), TaskStatus::WaitingInput);
+
+        // 4) 严格 3 字节 braille 校验: 排除空白 U+2800 与截断 2 字节
+        assert!(!contains_braille("\u{2800} blank".as_bytes()));
+        assert!(!contains_braille(&[0xE2, 0xA0]));
+        assert!(!contains_braille(&[0xE2, 0xA0, 0x20]));
+        assert!(contains_braille("\u{2801}".as_bytes()));
+        assert!(contains_braille("\u{28FF}".as_bytes()));
+
+        // 5) 规则收紧: Aider f(y) / Claude 正文 "don't ask again" / Kimi 无问号叙述均不误报;
+        //    大小写无关 (Y/n) 正常命中
+        let mut aider = StatusDetector::new("aider");
+        let _ = aider.feed(b"let z = f(y) + g(x);");
+        assert_eq!(aider.current(), TaskStatus::Running);
+
+        let mut claude = StatusDetector::new("claude");
+        let _ = claude.feed(b"Please don't ask again in the docs.");
+        assert_eq!(claude.current(), TaskStatus::Running);
+        let _ = claude.feed(b"2. Yes, and don't ask again");
+        assert_eq!(claude.current(), TaskStatus::WaitingInput);
+
+        let mut kimi = StatusDetector::new("kimi");
+        let _ = kimi.feed("由用户决定是否继续该步骤。".as_bytes());
+        assert_eq!(kimi.current(), TaskStatus::Running);
+        let _ = kimi.feed("是否同意修改？".as_bytes());
+        assert_eq!(kimi.current(), TaskStatus::WaitingInput);
+
+        let mut codex = StatusDetector::new("codex");
+        let _ = codex.feed(b"Proceed? (Y/n)");
+        assert_eq!(codex.current(), TaskStatus::WaitingInput);
+
+        // 6) 未终结的畸形 OSC 超过上限后自动回 Ground, 不会永久吞掉后续授权框
+        let mut d4 = StatusDetector::new("claude");
+        let mut malformed = b"\x1b]0;".to_vec();
+        malformed.extend(vec![b'z'; STRING_SEQ_MAX_BYTES + 16]);
+        malformed.extend_from_slice(b"3. No, and tell Claude what to do differently");
+        let _ = d4.feed(&malformed);
+        assert_eq!(d4.current(), TaskStatus::WaitingInput);
+
+        // 7) OSC 0/2 标题状态翻转受每秒上限保护(不无限刷状态)
+        let mut d5 = StatusDetector::new("claude");
+        let mut spam = Vec::new();
+        for _ in 0..(TITLE_FLIP_RATE_LIMIT + 20) {
+            spam.extend_from_slice(b"\x1b]0;\xe2\xa0\x8b spin\x07\x1b]0;idle\x07");
+        }
+        let _ = d5.feed(&spam);
+        assert!(d5.title_flip_count <= TITLE_FLIP_RATE_LIMIT);
     }
 }

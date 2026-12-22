@@ -67,7 +67,7 @@ tokens_per_min_recent: number;
 burn_rate_level: string }
 
 /**
- * 11 种 agent — 与 Prowl 对齐
+ * 12 种 agent — 与 Prowl 对齐
  */
 export type AgentKind = "pi" | "claude" | "codex" | "gemini" | "cursor" | "cline" | "opencode" | "copilot" | "kimi" | "droid" | "amp" | "aider"
 
@@ -404,7 +404,7 @@ utilization: number;
 /**
  * ISO8601 (UTC); 注意 Claude 文件里可能是 null
  */
-resets_at: string | null }
+resets_at?: string | null }
 
 export type RateLimit = { used_percent: number; 
 /**

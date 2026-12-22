@@ -75,7 +75,7 @@ fn default_true() -> bool {
 
 impl Default for StatusLineFile {
     /// 默认布局 — 已根据真实使用打磨简化 (= 作者实际在用的配置):
-    ///   - default profile: cwd + worktree + branch + stash + PR (5 项, 极简)
+    ///   - default profile: cwd + worktree + branch + stash (4 项, 极简; 不含 pr-status 避免默认轮询 gh 联网)
     ///   - claude profile: plan/model/effort/ctx/短窗/长窗 (6 项核心 quota)
     ///   - codex profile: plan/model/effort/ctx/短窗/长窗 (6 项, 多 effort 维度)
     ///   - 不放 burn-rate / flex-separator: 视觉噪声大, 用户用不上
@@ -91,7 +91,6 @@ impl Default for StatusLineFile {
                     bare("worktree-name"),
                     bare("git-branch"),
                     bare("git-stash-count"),
-                    bare("pr-status"),
                 ],
             },
         );
@@ -137,6 +136,47 @@ impl Default for StatusLineFile {
     }
 }
 
+#[derive(Deserialize)]
+struct RawStatusLineFile {
+    #[serde(default = "default_version")]
+    schema_version: u32,
+    #[serde(default = "default_true")]
+    use_theme_colors: bool,
+    #[serde(default)]
+    profiles: HashMap<String, ProfileConfig>,
+    /// v1 顶层 items 字段(v1→v2 迁移至 `profiles["default"]`)
+    #[serde(default)]
+    items: Option<Vec<StatusLineItem>>,
+}
+
+fn parse_statusline_toml(s: &str) -> Result<StatusLineFile, toml::de::Error> {
+    let raw: RawStatusLineFile = toml::from_str(s)?;
+    if raw.schema_version < 2 || (raw.profiles.is_empty() && raw.items.is_some()) {
+        let mut migrated = StatusLineFile {
+            schema_version: 2,
+            use_theme_colors: raw.use_theme_colors,
+            ..Default::default()
+        };
+        if let Some(items) = raw.items {
+            if !items.is_empty() {
+                migrated.profiles.insert(
+                    "default".into(),
+                    ProfileConfig {
+                        display_name: Some("终端".into()),
+                        items,
+                    },
+                );
+            }
+        }
+        return Ok(migrated);
+    }
+    Ok(StatusLineFile {
+        schema_version: raw.schema_version,
+        use_theme_colors: raw.use_theme_colors,
+        profiles: raw.profiles,
+    })
+}
+
 impl StatusLineFile {
     pub fn load() -> Self {
         let p = match super::statusline_toml_path() {
@@ -147,7 +187,7 @@ impl StatusLineFile {
             return Self::default();
         }
         match std::fs::read_to_string(&p) {
-            Ok(s) => toml::from_str(&s).unwrap_or_else(|e| {
+            Ok(s) => parse_statusline_toml(&s).unwrap_or_else(|e| {
                 tracing::warn!(err = %e, "statusline parse failed, fallback default");
                 Self::default()
             }),
@@ -231,5 +271,44 @@ items = [
         } else {
             panic!("expected detailed");
         }
+    }
+
+    #[test]
+    fn default_profile_omits_pr_status() {
+        let d = StatusLineFile::default();
+        let p = d.profile_for(None);
+        assert!(
+            !p.items.iter().any(|i| i.kind() == "pr-status"),
+            "pr-status must not be enabled by default"
+        );
+    }
+
+    #[test]
+    fn v1_migration_moves_top_level_items_into_default_profile() {
+        let raw = r#"
+schema_version = 1
+use_theme_colors = false
+items = ["current-dir", "git-branch"]
+"#;
+        let parsed = parse_statusline_toml(raw).unwrap();
+        assert_eq!(parsed.schema_version, 2);
+        assert!(!parsed.use_theme_colors);
+        let p = parsed.profile_for(None);
+        let kinds: Vec<&str> = p.items.iter().map(|i| i.kind()).collect();
+        assert_eq!(kinds, vec!["current-dir", "git-branch"]);
+        assert!(parsed.profiles.contains_key("claude"));
+        assert!(parsed.profiles.contains_key("codex"));
+    }
+
+    #[test]
+    fn v1_migration_with_empty_items_uses_default_profile() {
+        let raw = r#"
+schema_version = 1
+items = []
+"#;
+        let parsed = parse_statusline_toml(raw).unwrap();
+        assert_eq!(parsed.schema_version, 2);
+        let p = parsed.profile_for(None);
+        assert!(p.items.iter().any(|i| i.kind() == "current-dir"));
     }
 }

@@ -9,22 +9,29 @@ use vibeterm_core::TaskRegistry;
 use vibeterm_ipc::{IpcError, IpcResult, TaskStatus, TerminalId};
 
 use crate::{
-    emit_tasks_changed, main_window_focused, AppState, NotifySoundData, AGENT_COMPLETED_COOLDOWN,
-    AGENT_COMPLETION_OUTPUT_WINDOW_MS,
+    current_focused_window, emit_tasks_changed, parse_floating_task_id, require_main_window,
+    AppState, NotifySoundData, AGENT_COMPLETED_COOLDOWN, AGENT_COMPLETION_OUTPUT_WINDOW_MS,
 };
 
+type NotifyPrefsStamp = Option<(std::path::PathBuf, std::time::SystemTime, u64)>;
+static NOTIFY_PREFS_CACHE: Mutex<Option<(NotifyPrefsStamp, Arc<NotifyFile>)>> = Mutex::new(None);
+
+/// 显式失效 `notify_prefs()` 内存缓存(供 `save_notify_prefs` 在原子写盘后调用)。
+pub(crate) fn invalidate_notify_prefs_cache() {
+    if let Ok(mut g) = NOTIFY_PREFS_CACHE.lock() {
+        *g = None;
+    }
+}
+
 /// notify.toml 内存缓存 —— 通知偏好被 200ms tick(`maybe_persistent_remind`)与 PTY 读线程
-/// (`notify_status_transition`,持 sinks 锁)高频读取,每次 `NotifyFile::load()` 读盘 + TOML
-/// 解析太贵。这里以文件 (mtime, len) 为版本戳:每次只做一次 `metadata()`,戳变了才重读。
-/// 设置保存(atomic_write rename)与外部编辑都会改 mtime,无需别处显式 invalidate。
+/// (`notify_status_transition`)高频读取,每次 `NotifyFile::load()` 读盘 + TOML 解析太贵。
+/// 以 `(path, mtime, len)` 为版本戳:路径变化(测试切换 VIBETERM_CONFIG_DIR)或文件变更均自动失效。
 pub(crate) fn notify_prefs() -> Arc<NotifyFile> {
-    type Stamp = Option<(std::time::SystemTime, u64)>;
-    static CACHE: Mutex<Option<(Stamp, Arc<NotifyFile>)>> = Mutex::new(None);
-    let stamp: Stamp = vibeterm_config::notify_toml_path()
-        .ok()
-        .and_then(|p| std::fs::metadata(p).ok())
-        .and_then(|m| Some((m.modified().ok()?, m.len())));
-    let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let stamp: NotifyPrefsStamp = vibeterm_config::notify_toml_path().ok().and_then(|p| {
+        let m = std::fs::metadata(&p).ok()?;
+        Some((p, m.modified().ok()?, m.len()))
+    });
+    let mut g = NOTIFY_PREFS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((cached_stamp, prefs)) = g.as_ref() {
         if *cached_stamp == stamp {
             return prefs.clone();
@@ -65,8 +72,19 @@ pub(crate) fn notify_preflight(
     let muted = tasks.notify_muted_of(task_id).unwrap_or(false);
     let prefs = notify_prefs();
     let now_hhmm = chrono::Local::now().format("%H:%M").to_string();
-    let focused = main_window_focused(app);
-    let is_active = tasks.active_main() == Some(task_id);
+    let focused_label = current_focused_window(app);
+    let focused = focused_label.is_some();
+    let is_active = match focused_label.as_deref() {
+        Some("main") => {
+            tasks.active_main() == Some(task_id)
+                && !matches!(
+                    tasks.task_dto(task_id).ok().flatten().map(|d| d.location),
+                    Some(vibeterm_ipc::TaskLocation::Floating(_))
+                )
+        }
+        Some(label) => parse_floating_task_id(label) == Some(task_id),
+        None => false,
+    };
     decide_notify_route(
         is_agent,
         muted,
@@ -225,11 +243,15 @@ pub(crate) fn poll_agent_turn_for_terminal(
         _ => return,
     };
     let tasks: &TaskRegistry = &state.tasks;
-    // 兜底实时窗口焦点(macOS 切 app 时 Focused 事件不可靠;每轮校正 → 失焦时完成转 Done)。
+    // 兜底实时窗口焦点(macOS 切 app 时 Focused 事件不可靠;每轮同步主窗与浮窗焦点)。
     // 注意:焦点变更与完成态变更合并为轮次末尾一次 emit,避免同轮重复触发前端全量渲染。
-    let focus_changed = tasks
-        .set_window_focused(main_window_focused(app))
-        .unwrap_or(false);
+    let focused_label = current_focused_window(app);
+    let main_focused = focused_label.as_deref() == Some("main");
+    let float_focused = focused_label.as_deref().and_then(parse_floating_task_id);
+    let focus_changed = tasks.set_window_focused(main_focused).unwrap_or(false)
+        | tasks
+            .set_focused_floating_task(float_focused)
+            .unwrap_or(false);
     // per-terminal:直接按 (task_id, term_id) 记完成态,无需按 cwd 反查 task。
     let (changed, just_completed) = tasks
         .set_agent_turn_done(task_id, term_id, done, turn_id.as_deref())
@@ -303,8 +325,8 @@ pub(crate) fn maybe_persistent_remind(app: &AppHandle, state: &AppState) {
         reset();
         return;
     }
-    if state.tasks.unseen_done_count() == 0 || main_window_focused(app) {
-        // 看完了 / 人回到 app → 停止催促并重置计时
+    if state.tasks.unseen_done_count() == 0 || current_focused_window(app).is_some() {
+        // 看完了 / 人回到 app(主窗或浮窗)→ 停止催促并重置计时
         reset();
         return;
     }
@@ -566,13 +588,26 @@ pub(crate) fn init_audio_thread() {
                     }
                 }
                 let src = match std::fs::File::open(&path) {
-                    Ok(f) => match rodio::Decoder::new(std::io::BufReader::new(f)) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            tracing::warn!(err = %e, "audio: 解码失败");
+                    Ok(f) => {
+                        let meta_ok = f
+                            .metadata()
+                            .map(|m| m.is_file() && m.len() <= NOTIFY_SOUND_MAX_BYTES)
+                            .unwrap_or(false);
+                        if !meta_ok {
+                            tracing::warn!(
+                                path = %path.display(),
+                                "audio: 文件非常规文件或超出大小上限,跳过播放"
+                            );
                             continue;
                         }
-                    },
+                        match rodio::Decoder::new(std::io::BufReader::new(f)) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                tracing::warn!(err = %e, "audio: 解码失败");
+                                continue;
+                            }
+                        }
+                    }
                     Err(e) => {
                         tracing::warn!(err = %e, "audio: 打开文件失败");
                         continue;
@@ -581,7 +616,9 @@ pub(crate) fn init_audio_thread() {
                 let sink_res = output.as_ref().map(|(_, h)| rodio::Sink::try_new(h));
                 match sink_res {
                     Some(Ok(sink)) => {
-                        sink.append(src);
+                        use rodio::Source;
+                        // 硬上限 15s:防止超长或恶意构造的音频占死常驻串行音频线程。
+                        sink.append(src.take_duration(std::time::Duration::from_secs(15)));
                         tracing::info!("audio: 开始播放(Sink)");
                         sink.sleep_until_end(); // 同步播到完,本线程串行
                         tracing::info!("audio: 播放结束");
@@ -881,7 +918,7 @@ pub(crate) fn mime_for_ext(p: &std::path::Path) -> &'static str {
         Some(ref e) if e == "wav" => "audio/wav",
         Some(ref e) if e == "mp3" => "audio/mpeg",
         Some(ref e) if e == "ogg" || e == "oga" => "audio/ogg",
-        Some(ref e) if e == "m4a" || e == "mp4" || e == "aac" => "audio/mp4",
+        Some(ref e) if e == "m4a" || e == "aac" => "audio/mp4",
         Some(ref e) if e == "flac" => "audio/flac",
         _ => "application/octet-stream",
     }
@@ -895,17 +932,29 @@ pub(crate) const NOTIFY_SOUND_MAX_BYTES: u64 = 10 * 1024 * 1024;
 #[tauri::command]
 pub(crate) async fn preview_notify_sound(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     sound: String,
 ) -> IpcResult<NotifySoundData> {
+    require_main_window(&window)?;
     tokio::task::spawn_blocking(move || {
         use base64::Engine;
+        use std::io::Read;
         let path = resolve_sound_to_path(&app, &sound).ok_or_else(|| IpcError::NotFound {
             resource: "notify_sound".into(),
             id: sound.clone(),
         })?;
-        let meta = std::fs::metadata(&path).map_err(|e| IpcError::Unknown {
+        // 单次打开 fd + fstat + 有界读取,消除 metadata 与 read 之间的 TOCTOU。
+        let file = std::fs::File::open(&path).map_err(|e| IpcError::Unknown {
+            trace_id: format!("notify_sound_open:{e}"),
+        })?;
+        let meta = file.metadata().map_err(|e| IpcError::Unknown {
             trace_id: format!("notify_sound_meta:{e}"),
         })?;
+        if !meta.is_file() {
+            return Err(IpcError::PermissionDenied {
+                reason: "audio path is not a regular file".into(),
+            });
+        }
         if meta.len() > NOTIFY_SOUND_MAX_BYTES {
             return Err(IpcError::PermissionDenied {
                 reason: format!(
@@ -915,9 +964,17 @@ pub(crate) async fn preview_notify_sound(
                 ),
             });
         }
-        let bytes = std::fs::read(&path).map_err(|e| IpcError::Unknown {
-            trace_id: format!("notify_sound_read:{e}"),
-        })?;
+        let mut bytes = Vec::with_capacity((meta.len() as usize).min(256 * 1024));
+        file.take(NOTIFY_SOUND_MAX_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| IpcError::Unknown {
+                trace_id: format!("notify_sound_read:{e}"),
+            })?;
+        if bytes.len() as u64 > NOTIFY_SOUND_MAX_BYTES {
+            return Err(IpcError::PermissionDenied {
+                reason: format!("audio file too large (>{} bytes)", NOTIFY_SOUND_MAX_BYTES),
+            });
+        }
         Ok(NotifySoundData {
             mime: mime_for_ext(&path).to_string(),
             base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
@@ -946,23 +1003,32 @@ pub(crate) struct SoundsManifest {
 }
 
 #[tauri::command]
-pub(crate) async fn list_builtin_sounds(app: AppHandle) -> IpcResult<Vec<BuiltinSound>> {
-    let Ok(res_dir) = app.path().resource_dir() else {
-        return Ok(vec![]);
-    };
-    let path = res_dir.join("resources/sounds/sounds.json");
-    let Ok(s) = std::fs::read_to_string(&path) else {
-        tracing::debug!(?path, "sounds.json not found");
-        return Ok(vec![]);
-    };
-    let manifest: SoundsManifest = match serde_json::from_str(&s) {
-        Ok(m) => m,
-        Err(e) => {
-            tracing::warn!(err = %e, "sounds.json parse failed");
-            return Ok(vec![]);
+pub(crate) async fn list_builtin_sounds(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+) -> IpcResult<Vec<BuiltinSound>> {
+    require_main_window(&window)?;
+    tokio::task::spawn_blocking(move || {
+        let Ok(res_dir) = app.path().resource_dir() else {
+            return Vec::new();
+        };
+        let path = res_dir.join("resources/sounds/sounds.json");
+        let Ok(s) = std::fs::read_to_string(&path) else {
+            tracing::debug!(?path, "sounds.json not found");
+            return Vec::new();
+        };
+        match serde_json::from_str::<SoundsManifest>(&s) {
+            Ok(m) => m.sounds,
+            Err(e) => {
+                tracing::warn!(err = %e, "sounds.json parse failed");
+                Vec::new()
+            }
         }
-    };
-    Ok(manifest.sounds)
+    })
+    .await
+    .map_err(|e| IpcError::Unknown {
+        trace_id: format!("list_builtin_sounds:join:{e}"),
+    })
 }
 
 #[cfg(test)]

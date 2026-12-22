@@ -713,19 +713,29 @@ pub(crate) fn menu_labels(l: MenuLang) -> &'static MenuLabels {
 // 由系统自动 dispatch;我们只通过 Some(text) 覆盖 label,跟随应用 lang。
 #[cfg(target_os = "macos")]
 pub(crate) fn build_menu(app: &AppHandle, lang: MenuLang) -> tauri::Result<Menu<tauri::Wry>> {
+    build_menu_excluding(app, lang, None)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn build_menu_excluding(
+    app: &AppHandle,
+    lang: MenuLang,
+    exclude_label: Option<&str>,
+) -> tauri::Result<Menu<tauri::Wry>> {
     let lbl = menu_labels(lang);
-    // 收集当前浮窗 labels — 用于「窗口」子菜单动态项
-    let floating_labels: Vec<String> = app
+    // 收集当前浮窗 labels — 排序保持菜单项确定性顺序,并排除刚销毁中的浮窗
+    let mut floating_labels: Vec<String> = app
         .webview_windows()
         .keys()
         .filter_map(|label| {
-            if label.starts_with("floating") {
+            if label.starts_with("floating") && exclude_label != Some(label.as_str()) {
                 Some(label.clone())
             } else {
                 None
             }
         })
         .collect();
+    floating_labels.sort();
     let app_submenu = Submenu::with_items(
         app,
         "VibeTerm",
@@ -813,8 +823,8 @@ pub(crate) fn build_menu(app: &AppHandle, lang: MenuLang) -> tauri::Result<Menu<
                 Some("Cmd+K"),
             )?,
             &PredefinedMenuItem::separator(app)?,
-            &MenuItem::with_id(app, "next_task", lbl.next_task, true, Some("Cmd+Shift+]"))?,
-            &MenuItem::with_id(app, "prev_task", lbl.prev_task, true, Some("Cmd+Shift+["))?,
+            &MenuItem::with_id(app, "next_task", lbl.next_task, true, Some("Cmd+]"))?,
+            &MenuItem::with_id(app, "prev_task", lbl.prev_task, true, Some("Cmd+["))?,
             &PredefinedMenuItem::separator(app)?,
             &MenuItem::with_id(
                 app,

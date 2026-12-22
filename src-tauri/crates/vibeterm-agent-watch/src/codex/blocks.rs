@@ -17,16 +17,14 @@ use std::path::{Path, PathBuf};
 
 use crate::claude::blocks::{chrono_parse_iso, ActiveBlock};
 
-use super::session::sessions_root;
+use super::session::{recent_rollouts_in, sessions_root, RECENT_DAY_LIMIT};
 
 const FIVE_HOURS_MS: i64 = 5 * 60 * 60 * 1000;
 const ROLLOUT_MAX_BYTES: u64 = 16 * 1024 * 1024;
-/// 扫最近 N 天目录 — 5h block 边界最多跨 1 天, 但留余地兜底容错时钟漂移.
-const RECENT_DAY_LIMIT: usize = 3;
 
 fn floor_to_hour_ms(ms: i64) -> i64 {
-    let hour_ms = 60 * 60 * 1000;
-    (ms / hour_ms) * hour_ms
+    const HOUR_MS: i64 = 60 * 60 * 1000;
+    ms.div_euclid(HOUR_MS) * HOUR_MS
 }
 
 fn now_ms() -> i64 {
@@ -44,8 +42,7 @@ struct Entry {
     total_tokens: u64,
 }
 
-/// 扫近 RECENT_DAY_LIMIT 天 rollout 文件, 按 mtime 倒序返回路径列表.
-/// (跟 codex::session 的扫描逻辑同, 但暴露文件列表而不是先解析全文)
+/// 扫近 RECENT_DAY_LIMIT 个日历日目录的 rollout 文件, 按文件 mtime 倒序返回路径列表.
 fn recent_rollouts() -> Vec<PathBuf> {
     let Some(root) = sessions_root() else {
         return Vec::new();
@@ -53,93 +50,20 @@ fn recent_rollouts() -> Vec<PathBuf> {
     if !root.exists() {
         return Vec::new();
     }
-    let mut day_dirs: Vec<(PathBuf, i64)> = Vec::new();
-    if let Ok(ys) = std::fs::read_dir(&root) {
-        for y in ys.flatten() {
-            if !y.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                continue;
-            }
-            let yp = y.path();
-            let Ok(ms) = std::fs::read_dir(&yp) else {
-                continue;
-            };
-            for m in ms.flatten() {
-                if !m.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                    continue;
-                }
-                let mp = m.path();
-                let Ok(ds) = std::fs::read_dir(&mp) else {
-                    continue;
-                };
-                for d in ds.flatten() {
-                    if !d.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                        continue;
-                    }
-                    let dp = d.path();
-                    let mtime = d
-                        .metadata()
-                        .ok()
-                        .and_then(|m| m.modified().ok())
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .and_then(|d| i64::try_from(d.as_millis()).ok())
-                        .unwrap_or(0);
-                    day_dirs.push((dp, mtime));
-                }
-            }
-        }
-    }
-    day_dirs.sort_by_key(|e| std::cmp::Reverse(e.1));
-    day_dirs.truncate(RECENT_DAY_LIMIT);
-
-    let mut files: Vec<(PathBuf, i64)> = Vec::new();
-    for (dir, _) in day_dirs {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for f in entries.flatten() {
-            if !f.file_type().map(|t| t.is_file()).unwrap_or(false) {
-                continue;
-            }
-            let fp = f.path();
-            if fp.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-                continue;
-            }
-            let mtime = f
-                .metadata()
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .and_then(|d| i64::try_from(d.as_millis()).ok())
-                .unwrap_or(0);
-            files.push((fp, mtime));
-        }
-    }
-    files.sort_by_key(|e| std::cmp::Reverse(e.1));
-    files.into_iter().map(|(p, _)| p).collect()
+    recent_rollouts_in(&root, RECENT_DAY_LIMIT)
+        .into_iter()
+        .map(|(p, _)| p)
+        .collect()
 }
 
 /// 从单个常规 rollout 流式提取 token_count entries. symlink 或文件过大跳过.
 fn extract_entries_from(path: &Path, out: &mut Vec<Entry>) {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return;
-    };
-    if !meta.file_type().is_file() {
-        return;
-    }
-    if meta.len() > ROLLOUT_MAX_BYTES {
-        tracing::debug!(
-            "codex blocks: skip oversized {} ({} bytes)",
-            path.display(),
-            meta.len()
-        );
-        return;
-    }
-    let Ok(file) = std::fs::File::open(path) else {
+    let Some((file, _)) = crate::open_regular_readonly(path, ROLLOUT_MAX_BYTES) else {
         return;
     };
     let mut reader = BufReader::new(file);
     let mut buf = Vec::with_capacity(8192);
-    while let Ok(Some(oversized)) =
+    while let Ok(Some((_, oversized))) =
         crate::read_bounded_line(&mut reader, &mut buf, crate::MAX_LINE_BYTES)
     {
         if oversized {
@@ -270,8 +194,10 @@ fn compute_active_block(entries: &mut [Entry], now: i64) -> Option<ActiveBlock> 
     let recent = if recent_n >= 2 {
         let first_ts = recent_slice.first().map(|(t, _)| *t).unwrap_or(0);
         let last_ts = recent_slice.last().map(|(t, _)| *t).unwrap_or(0);
-        let span_min = ((last_ts - first_ts).max(1) as f64) / 60_000.0;
-        let tokens_sum: u64 = recent_slice.iter().map(|(_, t)| t).sum();
+        let span_min = ((last_ts - first_ts).max(1_000) as f64) / 60_000.0;
+        let tokens_sum: u64 = recent_slice
+            .iter()
+            .fold(0u64, |acc, (_, t)| acc.saturating_add(*t));
         if span_min > 0.0 {
             tokens_sum as f64 / span_min
         } else {

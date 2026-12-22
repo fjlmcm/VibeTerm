@@ -16,10 +16,10 @@ const CTX_1M: u64 = 1_000_000;
 
 /// 从 `claude-…` id 里取 (major, minor). 版本段是 1~2 位数字(8 位数字是日期后缀, 不算);
 /// 第一个版本段是 major, 紧随其后的版本段是 minor, 没有则 0.
-/// 兼容两种排列: `claude-opus-4-8-20260416` 与老式 `claude-3-7-sonnet-20250219`.
+/// 兼容 `-` 与 `.` 分隔及两种排列: `claude-opus-4-8-20260416`、`claude-sonnet-4.6` 与老式 `claude-3-7-sonnet-20250219`.
 fn parse_version(norm: &str) -> Option<(u32, u32)> {
     let is_ver = |s: &str| (1..=2).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
-    let mut segs = norm.strip_prefix("claude-")?.split('-');
+    let mut segs = norm.strip_prefix("claude-")?.split(['-', '.']);
     let major = segs.find(|s| is_ver(s))?.parse().ok()?;
     let minor = segs
         .next()
@@ -30,15 +30,23 @@ fn parse_version(norm: &str) -> Option<(u32, u32)> {
 }
 
 /// 模型 id → 默认上下文窗口 (tokens). 无法判定时 None.
+/// 兼容 Bedrock (`anthropic.claude-opus-4-6-v1:0`)、Vertex (`claude-opus-4-6@20260205`)、
+/// 代理前缀 (`anthropic/claude-sonnet-4.6`) 与 `[1m]` 后缀。
 pub fn context_window_of(model: &str) -> Option<u64> {
     let lower = model.trim().to_ascii_lowercase();
-    if !lower.starts_with("claude") {
-        return None;
-    }
-    let (norm, one_m_suffix) = match lower.strip_suffix("[1m]") {
+    let (without_1m, one_m_suffix) = match lower.strip_suffix("[1m]") {
         Some(s) => (s, true),
         None => (lower.as_str(), false),
     };
+    let idx = without_1m.find("claude-")?;
+    if idx > 0 && !matches!(without_1m.as_bytes()[idx - 1], b'.' | b'/' | b':') {
+        return None;
+    }
+    let after_prefix = &without_1m[idx..];
+    let norm = after_prefix
+        .split(['@', ':'])
+        .next()
+        .unwrap_or(after_prefix);
     if one_m_suffix || norm.starts_with("claude-fable") || norm.starts_with("claude-mythos") {
         return Some(CTX_1M);
     }
@@ -61,6 +69,7 @@ mod tests {
             "claude-opus-4-6",
             "claude-opus-4-6-20260205",
             "claude-sonnet-4-6",
+            "claude-sonnet-4.6",
             "claude-opus-4-7",
             "claude-opus-4-8",
             "claude-opus-4-8-20991231",
@@ -74,9 +83,10 @@ mod tests {
         ] {
             assert_eq!(context_window_of(m), Some(CTX_1M), "{m}");
         }
-        // 200k: 4.5 及以前(含老式 3.x 排列)
+        // 200k: 4.5 及以前(含老式 3.x 排列与点号版本)
         for m in [
             "claude-sonnet-4-5",
+            "claude-sonnet-4.5",
             "claude-sonnet-4-5-20250929",
             "claude-opus-4-5",
             "claude-haiku-4-5-20251001",
@@ -88,6 +98,36 @@ mod tests {
         ] {
             assert_eq!(context_window_of(m), Some(CTX_200K), "{m}");
         }
+    }
+
+    #[test]
+    fn provider_prefixes_vertex_bedrock_and_dot_versions() {
+        // Bedrock
+        assert_eq!(
+            context_window_of("anthropic.claude-opus-4-6-v1:0"),
+            Some(CTX_1M)
+        );
+        assert_eq!(
+            context_window_of("us.anthropic.claude-sonnet-4-5-20250929-v1:0"),
+            Some(CTX_200K)
+        );
+        // Vertex
+        assert_eq!(context_window_of("claude-opus-4-6@20260205"), Some(CTX_1M));
+        assert_eq!(
+            context_window_of("claude-3-7-sonnet@20250219"),
+            Some(CTX_200K)
+        );
+        // Proxy / OpenRouter prefix + dot version
+        assert_eq!(
+            context_window_of("anthropic/claude-sonnet-4.6"),
+            Some(CTX_1M)
+        );
+        assert_eq!(
+            context_window_of("anthropic.claude-sonnet-4-5-v1:0[1m]"),
+            Some(CTX_1M)
+        );
+        // Non-separator prefix must not match
+        assert!(context_window_of("myclaude-opus-4-6").is_none());
     }
 
     #[test]
@@ -104,6 +144,7 @@ mod tests {
     #[test]
     fn version_parsing_ignores_date_suffix() {
         assert_eq!(parse_version("claude-opus-4-8-20260416"), Some((4, 8)));
+        assert_eq!(parse_version("claude-sonnet-4.6"), Some((4, 6)));
         assert_eq!(parse_version("claude-3-7-sonnet-20250219"), Some((3, 7)));
         assert_eq!(parse_version("claude-3-haiku-20240307"), Some((3, 0)));
         assert_eq!(parse_version("claude-opus-5"), Some((5, 0)));

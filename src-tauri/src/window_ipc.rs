@@ -9,7 +9,10 @@ use vibeterm_ipc::{IpcError, IpcResult, TaskLocation};
 use crate::menu::MenuLang;
 #[cfg(target_os = "macos")]
 use crate::menu::{build_menu, current_menu_lang};
-use crate::{emit_tasks_changed, AppState};
+use crate::{
+    emit_tasks_changed, parse_floating_task_id, refresh_dock_badge, require_main_window,
+    require_task_access, AppState,
+};
 
 /// macOS:把 NSVisualEffectView underWindowBackground material 装到窗口下层。
 /// WebView 设了 transparent → resize 时新扩展区域露出毛玻璃模糊层,
@@ -35,10 +38,37 @@ pub(crate) fn apply_macos_vibrancy(window: &tauri::WebviewWindow) {
 #[tauri::command]
 pub(crate) async fn open_floating(
     task_id: vibeterm_ipc::TaskId,
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> IpcResult<String> {
-    let label = format!("floating-{}", chrono_label());
+    require_main_window(&window)?;
+    // 先校验 task_id 真实存在,避免为不存在的任务创建孤儿浮窗
+    let task_exists = state
+        .tasks
+        .task_dto(task_id)
+        .map_err(crate::map_task_err)?
+        .is_some();
+    if !task_exists {
+        return Err(IpcError::NotFound {
+            resource: "task".into(),
+            id: task_id.to_string(),
+        });
+    }
+
+    // 确定性 label:同 task 最多一个浮窗;已存在时直接聚焦复用而非重复创建
+    let label = format!("floating-{task_id}");
+    if let Some(existing) = app.get_webview_window(&label) {
+        let _ = existing.unminimize();
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        let _ = state
+            .tasks
+            .set_location(task_id, TaskLocation::Floating(label.clone()));
+        emit_tasks_changed(&app, &state.tasks);
+        return Ok(label);
+    }
+
     let builder = WebviewWindowBuilder::new(
         &app,
         &label,
@@ -80,30 +110,29 @@ pub(crate) async fn open_floating(
 #[tauri::command]
 pub(crate) async fn close_floating(
     label: String,
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> IpcResult<()> {
-    if !label.starts_with("floating-") {
+    let Some(task_id) = parse_floating_task_id(&label) else {
         return Err(IpcError::PermissionDenied {
             reason: format!("invalid floating window label: {label}"),
         });
-    }
+    };
+    require_task_access(&window, task_id)?;
     if let Some(w) = app.get_webview_window(&label) {
+        // 统一由 WindowEvent::Destroyed 做 set_location(MainWorkspace) / floating_closed / 菜单重建,
+        // 避免 close_floating 与窗口关闭事件各做一次产生双 emit。
         let _ = w.close();
+        return Ok(());
     }
-    // 找到对应 task 并改回 nowhere(主工作区不主动激活)
-    if let Ok(tasks) = state.tasks.list() {
-        for t in tasks {
-            if let TaskLocation::Floating(ref l) = t.location {
-                if l == &label {
-                    let _ = state.tasks.set_location(t.id, TaskLocation::Nowhere);
-                }
-            }
-        }
-    }
+    // 兜底:若窗口已不存在但任务状态仍滞留 Floating,就地还原。
+    let _ = state
+        .tasks
+        .set_location(task_id, TaskLocation::MainWorkspace);
     emit_tasks_changed(&app, &state.tasks);
+    refresh_dock_badge(&app, &state.tasks);
     let _ = app.emit("floating_closed", &label);
-    // rebuild menu
     #[cfg(target_os = "macos")]
     if let Ok(menu) = build_menu(&app, current_menu_lang(&state)) {
         let _ = app.set_menu(menu);
@@ -115,9 +144,11 @@ pub(crate) async fn close_floating(
 #[tauri::command]
 pub(crate) async fn set_menu_lang(
     lang: String,
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> IpcResult<()> {
+    require_main_window(&window)?;
     let l = MenuLang::from_tag(&lang);
     if let Ok(mut g) = state.menu_lang.lock() {
         *g = l;
@@ -135,7 +166,12 @@ pub(crate) async fn set_menu_lang(
 }
 
 #[tauri::command]
-pub(crate) async fn focus_window(label: String, app: AppHandle) -> IpcResult<()> {
+pub(crate) async fn focus_window(
+    label: String,
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+) -> IpcResult<()> {
+    require_main_window(&window)?;
     if let Some(w) = app.get_webview_window(&label) {
         let _ = w.show();
         let _ = w.set_focus();
@@ -143,10 +179,31 @@ pub(crate) async fn focus_window(label: String, app: AppHandle) -> IpcResult<()>
     Ok(())
 }
 
+/// 浮窗允许通过 `invoke_global_action` 转发给主窗口的安全 UI 动作白名单。
+/// 禁止转发破坏性或越权动作(如 `close_terminal` / `split_*` / `check_update`)。
+pub(crate) fn is_allowed_global_action(action: &str) -> bool {
+    matches!(
+        action,
+        "command_palette"
+            | "open_settings"
+            | "new_task"
+            | "next_task"
+            | "prev_task"
+            | "prompt_picker"
+            | "switch_theme"
+            | "open_shortcuts"
+    )
+}
+
 // 浮窗里按 Cmd+K 等全局快捷键时 → 通知主窗口 + 拉前台 + 触发该 action
 // (浮窗内全局快捷键自动拉主窗口前台执行)
 #[tauri::command]
 pub(crate) async fn invoke_global_action(action: String, app: AppHandle) -> IpcResult<()> {
+    if !is_allowed_global_action(&action) {
+        return Err(IpcError::PermissionDenied {
+            reason: format!("global action not allowed: {action}"),
+        });
+    }
     if let Some(main) = app.get_webview_window("main") {
         let _ = main.show();
         let _ = main.set_focus();
@@ -247,6 +304,7 @@ pub(crate) fn open_url_safe(_app: &AppHandle, url: &str) {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn chrono_label() -> String {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let ms = std::time::SystemTime::now()
@@ -257,13 +315,35 @@ pub(crate) fn chrono_label() -> String {
     format!("{ms}-{seq}")
 }
 
+/// 校验并解析 `open_external` 的本地路径参数:
+/// 先拒绝 NUL 与 UNC/设备命名空间(防止 Windows 在 canonicalize 阶段触发 SMB 外连认证),
+/// 再经 `vibeterm_config::expand_user_path` 统一展开 `~`/`~/`/`~\`,要求为绝对路径且真实存在。
+pub(crate) fn resolve_external_fs_path(target: &str) -> Option<std::path::PathBuf> {
+    let trimmed = target.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || vibeterm_config::is_unc_or_device_path(trimmed)
+    {
+        return None;
+    }
+    let expanded = vibeterm_config::expand_user_path(trimmed);
+    let expanded_str = expanded.to_string_lossy();
+    if expanded_str.contains('\0')
+        || vibeterm_config::is_unc_or_device_path(&expanded_str)
+        || !expanded.is_absolute()
+    {
+        return None;
+    }
+    std::fs::canonicalize(expanded).ok()
+}
+
 // ============================
 // 打开外部资源(URL / 文件路径)
 // ============================
 //
 // 单一 command:open_external,先判断是 URL 还是 fs path:
 //   - URL 白名单:https:// / http://localhost / http://127.0.0.1 / http://[::1]
-//   - 文件路径:只收绝对路径或 `~/` 前缀(后端展开 HOME),canonicalize 后必须实际存在。
+//   - 文件路径:只收绝对路径或 `~/`/`~\` 前缀(后端展开 HOME),拒绝 UNC/设备路径后 canonicalize 必须实际存在。
 //     普通目录 → 系统文件管理器打开;普通文件及 macOS package/bundle(.app 等)→ 只在文件管理器里
 //     **定位**(reveal),不直接执行。终端输出可被 agent / 远程程序伪造,Cmd+Click 一个
 //     .app/.dmg/.command 若直接 open 就是任意代码执行。
@@ -273,37 +353,35 @@ pub(crate) fn chrono_label() -> String {
 // 不放行 file:// URL:确需 file:// 的调用方先剥前缀再传路径,走上面的 fs path 分支。
 #[tauri::command]
 pub(crate) async fn open_external(target: String) -> IpcResult<()> {
-    if is_allowed_external_url(&target) {
-        return tauri_plugin_opener::open_url(&target, None::<&str>).map_err(|e| {
-            IpcError::Unknown {
-                trace_id: format!("open_external: {e}"),
-            }
-        });
-    }
-    // fs path:`~/` 展开 HOME;相对路径拒绝(app 进程 cwd 与终端 cwd 无关,解析必错);
-    // canonicalize 消除 `../` 穿越歧义并要求目标真实存在。
-    let expanded = match target.strip_prefix("~/") {
-        Some(rest) => dirs::home_dir().map(|h| h.join(rest)),
-        None => Some(std::path::PathBuf::from(&target)),
-    };
-    let resolved = expanded
-        .filter(|p| p.is_absolute())
-        .and_then(|p| std::fs::canonicalize(p).ok());
-    let Some(path) = resolved else {
-        tracing::warn!(target, "rejected open_external — not in whitelist");
-        return Err(IpcError::PermissionDenied {
-            reason: "target not in whitelist (need https / localhost / existing absolute fs path)"
-                .into(),
-        });
-    };
-    let result = if path.is_dir() && !is_macos_package(&path) {
-        tauri_plugin_opener::open_path(&path, None::<&str>)
-    } else {
-        tauri_plugin_opener::reveal_item_in_dir(&path)
-    };
-    result.map_err(|e| IpcError::Unknown {
-        trace_id: format!("open_external: {e}"),
+    tokio::task::spawn_blocking(move || {
+        if is_allowed_external_url(&target) {
+            return tauri_plugin_opener::open_url(&target, None::<&str>).map_err(|e| {
+                IpcError::Unknown {
+                    trace_id: format!("open_external: {e}"),
+                }
+            });
+        }
+        let Some(path) = resolve_external_fs_path(&target) else {
+            tracing::warn!(target, "rejected open_external — not in whitelist");
+            return Err(IpcError::PermissionDenied {
+                reason:
+                    "target not in whitelist (need https / localhost / existing absolute fs path)"
+                        .into(),
+            });
+        };
+        let result = if path.is_dir() && !is_macos_package(&path) {
+            tauri_plugin_opener::open_path(&path, None::<&str>)
+        } else {
+            tauri_plugin_opener::reveal_item_in_dir(&path)
+        };
+        result.map_err(|e| IpcError::Unknown {
+            trace_id: format!("open_external: {e}"),
+        })
     })
+    .await
+    .map_err(|e| IpcError::Unknown {
+        trace_id: format!("open_external:join:{e}"),
+    })?
 }
 
 #[cfg(test)]
@@ -361,5 +439,28 @@ mod tests {
         let a = chrono_label();
         let b = chrono_label();
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn external_fs_path_rejects_unc_device_nul_and_relative() {
+        assert!(resolve_external_fs_path(r"\\evil\share\file").is_none());
+        assert!(resolve_external_fs_path("//evil/share/file").is_none());
+        assert!(resolve_external_fs_path(r"\\?\C:\Windows").is_none());
+        assert!(resolve_external_fs_path("/tmp/foo\0bar").is_none());
+        assert!(resolve_external_fs_path("relative/path").is_none());
+        assert!(resolve_external_fs_path("~").is_some());
+    }
+
+    #[test]
+    fn global_action_allowlist_blocks_destructive_actions() {
+        assert!(is_allowed_global_action("command_palette"));
+        assert!(is_allowed_global_action("open_settings"));
+        assert!(is_allowed_global_action("new_task"));
+        assert!(is_allowed_global_action("prompt_picker"));
+        assert!(is_allowed_global_action("switch_theme"));
+        assert!(is_allowed_global_action("open_shortcuts"));
+        assert!(!is_allowed_global_action("close_terminal"));
+        assert!(!is_allowed_global_action("check_update"));
+        assert!(!is_allowed_global_action("arbitrary_cmd"));
     }
 }

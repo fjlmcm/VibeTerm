@@ -871,3 +871,118 @@ fn deterministic_agent_kind_follows_terminal_order() {
         );
     }
 }
+
+#[test]
+fn bind_slot_rejects_unattached_terminal_and_slot_lock_rejects_unknown_task() {
+    let _cfg = isolated_config();
+    let tasks = TaskRegistry::new();
+    let task_id = tasks.create("guard".into(), None, None).unwrap();
+
+    // 未 attach 的 terminal 不得绑进 slot
+    assert!(tasks.bind_slot(task_id, 0, 999).is_err());
+    assert_eq!(tasks.terminal_for_slot(task_id, 0).unwrap(), None);
+
+    // attach 后允许 bind;detach 后不得再 bind
+    tasks.attach_terminal(task_id, 42).unwrap();
+    tasks.bind_slot(task_id, 0, 42).unwrap();
+    assert_eq!(tasks.terminal_for_slot(task_id, 0).unwrap(), Some(42));
+    assert!(tasks.task_owns_terminal(task_id, 42).unwrap());
+    assert!(!tasks.task_owns_terminal(task_id, 999).unwrap());
+
+    tasks.detach_terminal(42).unwrap();
+    assert!(tasks.bind_slot(task_id, 1, 42).is_err());
+
+    // 不存在的 task 不得分配 slot_lock
+    assert!(tasks.slot_lock(999_999, 0).is_err());
+    assert!(tasks.slot_lock(task_id, 0).is_ok());
+}
+
+#[test]
+fn focused_floating_task_suppresses_done_and_marks_seen() {
+    let _cfg = isolated_config();
+    let tasks = TaskRegistry::new();
+    let t_main = tasks.create("main".into(), None, None).unwrap();
+    let t_float = tasks.create("float".into(), None, None).unwrap();
+    tasks.set_active_main(t_main).unwrap();
+    tasks
+        .set_location(
+            t_float,
+            TaskLocation::Floating(format!("floating-{t_float}")),
+        )
+        .unwrap();
+    tasks.attach_terminal(t_float, 11).unwrap();
+
+    // 浮窗聚焦时:该 task 完成视为已看,不升 Done 也不计角标
+    assert!(tasks.set_focused_floating_task(Some(t_float)).unwrap());
+    tasks
+        .update_terminal_status(11, TaskStatus::Running, false)
+        .unwrap();
+    tasks
+        .update_terminal_status(11, TaskStatus::Idle, true)
+        .unwrap();
+    assert_eq!(
+        tasks.aggregated_status_of(t_float).unwrap(),
+        Some(TaskStatus::Idle)
+    );
+    assert_eq!(tasks.unseen_done_count(), 0);
+
+    // 浮窗失焦后完成 → Done(未看)+ 计角标
+    assert!(tasks.clear_focused_floating_task(t_float).unwrap());
+    tasks
+        .update_terminal_status(11, TaskStatus::Running, false)
+        .unwrap();
+    tasks
+        .update_terminal_status(11, TaskStatus::Idle, true)
+        .unwrap();
+    assert_eq!(
+        tasks.aggregated_status_of(t_float).unwrap(),
+        Some(TaskStatus::Done)
+    );
+    assert_eq!(tasks.unseen_done_count(), 1);
+
+    // 重新聚焦该浮窗 → 标已读 → Idle + 角标清零
+    assert!(tasks.set_focused_floating_task(Some(t_float)).unwrap());
+    assert_eq!(
+        tasks.aggregated_status_of(t_float).unwrap(),
+        Some(TaskStatus::Idle)
+    );
+    assert_eq!(tasks.unseen_done_count(), 0);
+}
+
+#[test]
+fn update_terminal_status_with_epoch_rejects_stale_updates() {
+    let _cfg = isolated_config();
+    let tasks = TaskRegistry::new();
+    let t = tasks.create("epoch".into(), None, None).unwrap();
+    tasks.attach_terminal(t, 7).unwrap();
+
+    // epoch 2 到达:Running
+    let r = tasks
+        .update_terminal_status_with_epoch(7, TaskStatus::Running, false, 2)
+        .unwrap();
+    assert!(r.is_some());
+    assert_eq!(
+        tasks.aggregated_status_of(t).unwrap(),
+        Some(TaskStatus::Running)
+    );
+
+    // 乱序旧事件 epoch 1 (Idle) 必须被拒绝
+    let stale = tasks
+        .update_terminal_status_with_epoch(7, TaskStatus::Idle, true, 1)
+        .unwrap();
+    assert!(stale.is_none());
+    assert_eq!(
+        tasks.aggregated_status_of(t).unwrap(),
+        Some(TaskStatus::Running)
+    );
+
+    // 新事件 epoch 3 (Idle) 放行
+    let fresh = tasks
+        .update_terminal_status_with_epoch(7, TaskStatus::Idle, true, 3)
+        .unwrap();
+    assert!(fresh.is_some());
+    assert_eq!(
+        tasks.aggregated_status_of(t).unwrap(),
+        Some(TaskStatus::Idle)
+    );
+}

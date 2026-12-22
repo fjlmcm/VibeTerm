@@ -56,40 +56,109 @@ impl KeybindingsFile {
     }
 }
 
+fn bind(cmd: &str, k: &str) -> KeybindingEntry {
+    KeybindingEntry {
+        command: cmd.into(),
+        keys: k.into(),
+        when: None,
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn default_macos_bindings() -> Vec<KeybindingEntry> {
+    vec![
+        bind("command_palette", "Mod+K"),
+        bind("new_task", "Mod+N"),
+        bind("new_terminal", "Mod+T"),
+        bind("close_terminal", "Mod+W"),
+        bind("next_task", "Mod+]"),
+        bind("prev_task", "Mod+["),
+        bind("split_horizontal", "Mod+D"),
+        bind("split_vertical", "Mod+Shift+D"),
+        bind("close_split", "Mod+Shift+W"),
+        bind("font_size_up", "Mod+="),
+        bind("font_size_down", "Mod+-"),
+        bind("font_size_reset", "Mod+0"),
+        bind("find_in_terminal", "Mod+F"),
+        bind("scroll_to_bottom", "Mod+End"),
+        bind("open_settings", "Mod+,"),
+        // prompt picker — 默认双击 Mod (macOS=Cmd / Win+Linux=Ctrl).
+        // 不送字符流, agent TUI (codex/claude code/aider) 内都生效.
+        // 即使 300ms 内连按两次误触发, 也有两层防御保证不会误干扰用户输入:
+        //   1. highlighted 初始 -1, 没主动选 Enter 不 insert
+        //   2. listener 注册时挂在 owner scope, 不会 leak 累积
+        // 用户偏好改为 chord (Mod+Shift+P) 或换双击键 (DoubleTap+Shift) 可在设置改.
+        bind("prompt_picker", "DoubleTap+Mod"),
+    ]
+}
+
+/// Windows / Linux 主流终端快捷键(避免与 shell 的 Ctrl+C/D/F/K/N/P/R/T/V/W/[/] 冲突)。
+#[cfg(any(not(target_os = "macos"), test))]
+fn default_non_macos_bindings() -> Vec<KeybindingEntry> {
+    vec![
+        bind("command_palette", "Ctrl+Shift+P"),
+        bind("new_task", "Ctrl+Shift+N"),
+        bind("new_terminal", "Ctrl+Shift+T"),
+        bind("close_terminal", "Ctrl+Shift+W"),
+        bind("next_task", "Ctrl+Shift+]"),
+        bind("prev_task", "Ctrl+Shift+["),
+        bind("split_horizontal", "Ctrl+Shift+D"),
+        bind("split_vertical", "Ctrl+Alt+D"),
+        bind("close_split", "Ctrl+Alt+W"),
+        bind("font_size_up", "Mod+="),
+        bind("font_size_down", "Mod+-"),
+        bind("font_size_reset", "Mod+0"),
+        bind("find_in_terminal", "Ctrl+Shift+F"),
+        bind("scroll_to_bottom", "Mod+End"),
+        bind("open_settings", "Mod+,"),
+        bind("prompt_picker", "DoubleTap+Mod"),
+    ]
+}
+
 impl Default for KeybindingsFile {
-    /// 默认键位
+    /// 平台感知默认键位:macOS 用 Cmd(Mod),Windows/Linux 用 Ctrl+Shift / Ctrl+Alt 避开 shell 控制符。
     fn default() -> Self {
-        let bind = |cmd: &str, k: &str| KeybindingEntry {
-            command: cmd.into(),
-            keys: k.into(),
-            when: None,
-        };
+        #[cfg(target_os = "macos")]
+        let bindings = default_macos_bindings();
+        #[cfg(not(target_os = "macos"))]
+        let bindings = default_non_macos_bindings();
         Self {
             schema_version: 1,
-            bindings: vec![
-                bind("command_palette", "Mod+K"),
-                bind("new_task", "Mod+N"),
-                bind("new_terminal", "Mod+T"),
-                bind("close_terminal", "Mod+W"),
-                bind("next_task", "Mod+]"),
-                bind("prev_task", "Mod+["),
-                bind("split_horizontal", "Mod+D"),
-                bind("split_vertical", "Mod+Shift+D"),
-                bind("close_split", "Mod+Shift+W"),
-                bind("font_size_up", "Mod+="),
-                bind("font_size_down", "Mod+-"),
-                bind("font_size_reset", "Mod+0"),
-                bind("find_in_terminal", "Mod+F"),
-                bind("scroll_to_bottom", "Mod+End"),
-                bind("open_settings", "Mod+,"),
-                // prompt picker — 默认双击 Mod (macOS=Cmd / Win+Linux=Ctrl).
-                // 不送字符流, agent TUI (codex/claude code/aider) 内都生效.
-                // 即使 300ms 内连按两次误触发, 也有两层防御保证不会误干扰用户输入:
-                //   1. highlighted 初始 -1, 没主动选 Enter 不 insert
-                //   2. listener 注册时挂在 owner scope, 不会 leak 累积
-                // 用户偏好改为 chord (Mod+Shift+P) 或换双击键 (DoubleTap+Shift) 可在设置改.
-                bind("prompt_picker", "DoubleTap+Mod"),
-            ],
+            bindings,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_macos_defaults_do_not_collide_with_shell_ctrl_keys() {
+        let bindings = default_non_macos_bindings();
+        let find = |cmd: &str| {
+            bindings
+                .iter()
+                .find(|b| b.command == cmd)
+                .map(|b| b.keys.as_str())
+        };
+        assert_eq!(find("command_palette"), Some("Ctrl+Shift+P"));
+        assert_eq!(find("new_task"), Some("Ctrl+Shift+N"));
+        assert_eq!(find("new_terminal"), Some("Ctrl+Shift+T"));
+        assert_eq!(find("close_terminal"), Some("Ctrl+Shift+W"));
+        assert_eq!(find("next_task"), Some("Ctrl+Shift+]"));
+        assert_eq!(find("prev_task"), Some("Ctrl+Shift+["));
+        assert_eq!(find("split_horizontal"), Some("Ctrl+Shift+D"));
+        assert_eq!(find("split_vertical"), Some("Ctrl+Alt+D"));
+        assert_eq!(find("close_split"), Some("Ctrl+Alt+W"));
+        assert_eq!(find("find_in_terminal"), Some("Ctrl+Shift+F"));
+        assert_eq!(find("prompt_picker"), Some("DoubleTap+Mod"));
+        // 核对命令集合与 macOS 完全一致
+        let mac_cmds: Vec<_> = default_macos_bindings()
+            .into_iter()
+            .map(|b| b.command)
+            .collect();
+        let non_mac_cmds: Vec<_> = bindings.into_iter().map(|b| b.command).collect();
+        assert_eq!(mac_cmds, non_mac_cmds);
     }
 }

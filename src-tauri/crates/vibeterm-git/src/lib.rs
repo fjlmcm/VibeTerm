@@ -87,7 +87,7 @@ pub enum BranchSpec {
 
 /// 判断 `path` 是否在 git 工作树内
 pub async fn is_git_repo(path: &Path) -> Result<bool, GitError> {
-    let out = run_git(path, &["rev-parse", "--is-inside-work-tree"]).await;
+    let out = run_git_ro(path, &["rev-parse", "--is-inside-work-tree"]).await;
     match out {
         Ok(s) => Ok(s.trim() == "true"),
         Err(GitError::CommandFailed(_)) => Ok(false),
@@ -95,15 +95,29 @@ pub async fn is_git_repo(path: &Path) -> Result<bool, GitError> {
     }
 }
 
-/// 解析 `path` 所属的主仓库 .git 公共目录(`git rev-parse --git-common-dir` 的 parent)
+/// 解析 `path` 所属的主仓库根目录(`git rev-parse --path-format=absolute --git-common-dir` 的 parent)。
+/// 即使 `path` 在 linked worktree 内也能准确返回主仓库根;bare 或非标准布局回退 `--show-toplevel`。
 pub async fn repo_common_root(path: &Path) -> Result<PathBuf, GitError> {
-    let out = run_git(path, &["rev-parse", "--show-toplevel"]).await?;
+    if let Ok(common_out) = run_git_ro(
+        path,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .await
+    {
+        let common = PathBuf::from(common_out.trim());
+        if common.file_name().and_then(|n| n.to_str()) == Some(".git") {
+            if let Some(parent) = common.parent() {
+                return Ok(parent.to_path_buf());
+            }
+        }
+    }
+    let out = run_git_ro(path, &["rev-parse", "--show-toplevel"]).await?;
     Ok(PathBuf::from(out.trim()))
 }
 
 /// `git worktree list --porcelain` 解析
 pub async fn list_worktrees(repo_path: &Path) -> Result<Vec<WorktreeEntry>, GitError> {
-    let out = run_git(repo_path, &["worktree", "list", "--porcelain"]).await?;
+    let out = run_git_ro(repo_path, &["worktree", "list", "--porcelain"]).await?;
     parse_worktree_porcelain(&out)
 }
 
@@ -255,7 +269,7 @@ pub async fn remove_worktree(
 /// 当前工作树状态(branch / head / dirty / ahead / behind)
 pub async fn worktree_status(worktree_path: &Path) -> Result<WorktreeStatus, GitError> {
     // porcelain=v2 + --branch:第一行是 `# branch.head ...`,后续是 `# branch.ab +N -M`,然后是变更项
-    let out = run_git(worktree_path, &["status", "--porcelain=v2", "--branch"]).await?;
+    let out = run_git_ro(worktree_path, &["status", "--porcelain=v2", "--branch"]).await?;
     parse_status_porcelain_v2(&out)
 }
 
@@ -307,13 +321,13 @@ fn parse_status_porcelain_v2(text: &str) -> Result<WorktreeStatus, GitError> {
 
 /// stash 数量 (`git stash list | wc -l`). 没 stash 返回 0; 命令失败返回 Err.
 pub async fn stash_count(repo_path: &Path) -> Result<u32, GitError> {
-    let out = run_git(repo_path, &["stash", "list"]).await?;
+    let out = run_git_ro(repo_path, &["stash", "list"]).await?;
     Ok(out.lines().filter(|l| !l.trim().is_empty()).count() as u32)
 }
 
 /// 列出仓库所有本地分支(refs/heads/<name>),供 UI autocomplete
 pub async fn list_local_branches(repo_path: &Path) -> Result<Vec<String>, GitError> {
-    let out = run_git(
+    let out = run_git_ro(
         repo_path,
         &["for-each-ref", "--format=%(refname:short)", "refs/heads/"],
     )
@@ -338,7 +352,8 @@ pub enum DiffSource {
 
 /// 生成 unified diff 文本(`--no-color --no-ext-diff --no-textconv`,前端自行解析渲染)。
 /// 禁用外部 diff / textconv 防止恶意仓库配置执行任意命令;stdout 限额读取避免内存膨胀。
-pub async fn diff(worktree_path: &Path, source: &DiffSource) -> Result<String, GitError> {
+/// 返回 `(text, truncated)` — `truncated` 基于原始字节流超限判定,不受非法 UTF-8 替换膨胀干扰。
+pub async fn diff(worktree_path: &Path, source: &DiffSource) -> Result<(String, bool), GitError> {
     let mut args: Vec<String> = vec![
         "diff".into(),
         "--no-color".into(),
@@ -363,7 +378,7 @@ pub async fn diff(worktree_path: &Path, source: &DiffSource) -> Result<String, G
 /// 给 VsRef diff 当默认 base。
 pub async fn default_base_ref(worktree_path: &Path) -> Option<String> {
     // origin/HEAD → 形如 "refs/remotes/origin/main"
-    if let Ok(s) = run_git(
+    if let Ok(s) = run_git_ro(
         worktree_path,
         &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
     )
@@ -376,7 +391,7 @@ pub async fn default_base_ref(worktree_path: &Path) -> Option<String> {
         }
     }
     for cand in ["main", "master", "develop"] {
-        if run_git(worktree_path, &["rev-parse", "--verify", "--quiet", cand])
+        if run_git_ro(worktree_path, &["rev-parse", "--verify", "--quiet", cand])
             .await
             .is_ok()
         {
@@ -388,22 +403,34 @@ pub async fn default_base_ref(worktree_path: &Path) -> Option<String> {
 
 // ---- 内部 ----
 
+async fn run_git_ro(cwd: &Path, args: &[&str]) -> Result<String, GitError> {
+    run_git_impl(cwd, args, true).await
+}
+
 async fn run_git(cwd: &Path, args: &[&str]) -> Result<String, GitError> {
-    let child = Command::new("git")
+    run_git_impl(cwd, args, false).await
+}
+
+async fn run_git_impl(cwd: &Path, args: &[&str], read_only: bool) -> Result<String, GitError> {
+    let mut cmd = Command::new("git");
+    if read_only {
+        cmd.arg("--no-optional-locks");
+    }
+    // 强制禁用仓库级 core.fsmonitor,防止不可信仓库配置通过 git status/diff 触发任意外部程序执行。
+    cmd.args(["-c", "core.fsmonitor=false"])
         .args(args)
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                GitError::GitNotFound
-            } else {
-                GitError::Io(e)
-            }
-        })?;
+        .kill_on_drop(true);
+    let child = cmd.spawn().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            GitError::GitNotFound
+        } else {
+            GitError::Io(e)
+        }
+    })?;
 
     let output = tokio::time::timeout(GIT_CMD_TIMEOUT, child.wait_with_output())
         .await
@@ -429,10 +456,52 @@ async fn run_git(cwd: &Path, args: &[&str]) -> Result<String, GitError> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// 带 stdout 字节上限的 git 执行器:最多读 `max_bytes + 1` 字节(保留超限信号供调用方设 truncated),
-/// 超限立即 kill 子进程并回收,避免大 diff 撑爆内存或 pipe 死锁。
-async fn run_git_bounded(cwd: &Path, args: &[&str], max_bytes: usize) -> Result<String, GitError> {
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// 裁掉 `out_buf` 截断尾部可能残留的不完整 UTF-8 尾字节序列(最多 3 字节),避免凭空造出替换字符。
+fn trim_incomplete_utf8_tail(buf: &[u8]) -> &[u8] {
+    let len = buf.len();
+    let check_start = len.saturating_sub(3);
+    for i in (check_start..len).rev() {
+        let b = buf[i];
+        // ASCII 或多字节首字节
+        if b & 0b1000_0000 == 0 {
+            return buf;
+        }
+        if b & 0b1100_0000 != 0b1000_0000 {
+            let expected = if b & 0b1110_0000 == 0b1100_0000 {
+                2
+            } else if b & 0b1111_0000 == 0b1110_0000 {
+                3
+            } else if b & 0b1111_1000 == 0b1111_0000 {
+                4
+            } else {
+                return buf;
+            };
+            if len - i < expected {
+                return &buf[..i];
+            }
+            return buf;
+        }
+    }
+    buf
+}
+
+/// 带 stdout 字节上限的 git 执行器(只读):最多读 `max_bytes + 1` 字节,
+/// 超限立即 kill 子进程并回收,返回 `(text, truncated)`。超时或提前退出时自动 abort stderr 排空任务。
+async fn run_git_bounded(
+    cwd: &Path,
+    args: &[&str],
+    max_bytes: usize,
+) -> Result<(String, bool), GitError> {
     let mut child = Command::new("git")
+        .args(["--no-optional-locks", "-c", "core.fsmonitor=false"])
         .args(args)
         .current_dir(cwd)
         .stdin(Stdio::null())
@@ -459,12 +528,13 @@ async fn run_git_bounded(cwd: &Path, args: &[&str], max_bytes: usize) -> Result<
 
     let limit = max_bytes.saturating_add(1) as u64;
     let work = async {
-        // 并发排空 stderr(限 64KB),避免 stdout/stderr 双管写满死锁
-        let err_task = tokio::spawn(async move {
+        // 并发排空 stderr(限 64KB),避免 stdout/stderr 双管写满死锁;
+        // AbortOnDrop 保证超时 / 截断 / 错误路径都会 abort 后台任务不泄漏。
+        let mut err_task = AbortOnDrop(tokio::spawn(async move {
             let mut buf = Vec::new();
             let _ = stderr.take(64 * 1024).read_to_end(&mut buf).await;
             buf
-        });
+        }));
 
         let mut out_buf = Vec::new();
         stdout.take(limit).read_to_end(&mut out_buf).await?;
@@ -472,12 +542,13 @@ async fn run_git_bounded(cwd: &Path, args: &[&str], max_bytes: usize) -> Result<
         if out_buf.len() > max_bytes {
             let _ = child.kill().await;
             let _ = child.wait().await;
-            err_task.abort();
-            return Ok(String::from_utf8_lossy(&out_buf).into_owned());
+            out_buf.truncate(max_bytes);
+            let slice = trim_incomplete_utf8_tail(&out_buf);
+            return Ok((String::from_utf8_lossy(slice).into_owned(), true));
         }
 
         let status = child.wait().await?;
-        let err_buf = err_task.await.unwrap_or_default();
+        let err_buf = (&mut err_task.0).await.unwrap_or_default();
         if !status.success() {
             let stderr_s = String::from_utf8_lossy(&err_buf).trim().to_string();
             return Err(GitError::CommandFailed(format!(
@@ -487,7 +558,7 @@ async fn run_git_bounded(cwd: &Path, args: &[&str], max_bytes: usize) -> Result<
                 stderr_s
             )));
         }
-        Ok(String::from_utf8_lossy(&out_buf).into_owned())
+        Ok((String::from_utf8_lossy(&out_buf).into_owned(), false))
     };
 
     tokio::time::timeout(GIT_CMD_TIMEOUT, work)

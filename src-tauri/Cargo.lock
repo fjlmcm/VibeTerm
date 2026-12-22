@@ -5740,6 +5740,7 @@ dependencies = [
  "chrono",
  "dirs 5.0.1",
  "image",
+ "libc",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
@@ -5769,7 +5770,6 @@ dependencies = [
  "vibeterm-ipc",
  "vibeterm-pty",
  "vibeterm-status",
- "vibeterm-tasks",
  "which",
  "window-vibrancy",
 ]
@@ -5779,6 +5779,7 @@ name = "vibeterm-agent-watch"
 version = "1.2.1"
 dependencies = [
  "dirs 5.0.1",
+ "libc",
  "notify",
  "serde",
  "serde_json",
@@ -5814,7 +5815,6 @@ dependencies = [
  "vibeterm-config",
  "vibeterm-ipc",
  "vibeterm-pty",
- "vibeterm-status",
  "vibeterm-tasks",
 ]
 
@@ -5849,6 +5849,7 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5856,6 +5857,7 @@ name = "vibeterm-status"
 version = "1.2.1"
 dependencies = [
  "criterion",
+ "libc",
  "regex",
  "serde",
  "specta",

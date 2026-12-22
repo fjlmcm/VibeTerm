@@ -163,6 +163,24 @@ fn default_clipboard_images_dir() -> Result<PathBuf, ConfigError> {
     Ok(config_dir()?.join("clipboard-images"))
 }
 
+/// 判断路径字符串是否为 Windows UNC(`\\server\share` / `//server/share`)或设备命名空间
+/// (`\\.\...` / `\\?\...` / `Prefix::UNC` / `Prefix::VerbatimUNC` / `Prefix::DeviceNS`)。
+/// 必须在 `canonicalize` / `symlink_metadata` 之前调用,防止 Windows 触发 SMB 外连 NTLM 认证或设备访问。
+pub fn is_unc_or_device_path(raw: &str) -> bool {
+    if raw.starts_with("\\\\") || raw.starts_with("//") {
+        return true;
+    }
+    use std::path::{Component, Prefix};
+    matches!(
+        Path::new(raw).components().next(),
+        Some(Component::Prefix(p))
+            if matches!(
+                p.kind(),
+                Prefix::UNC(..) | Prefix::VerbatimUNC(..) | Prefix::DeviceNS(..)
+            )
+    )
+}
+
 /// 校验用户配置的粘贴图片目录:必须位于 home_dir 或 config_dir 之内,
 /// 防止渲染进程被攻陷后经 save_env_file 把落盘/清理路径重定向到任意敏感目录。
 ///
@@ -170,6 +188,17 @@ fn default_clipboard_images_dir() -> Result<PathBuf, ConfigError> {
 /// 校验(对齐 git/cwd 路径校验的 canonicalize + starts_with 范式),
 /// 这样既能解析 `..`/符号链接,又不要求目标目录已存在。
 fn validate_clipboard_images_dir(candidate: PathBuf) -> Result<PathBuf, ConfigError> {
+    let raw = candidate.to_string_lossy();
+    if raw.contains('\0') || is_unc_or_device_path(&raw) {
+        tracing::warn!(
+            dir = ?candidate,
+            "clipboard_images.dir is UNC/device/NUL path, rejecting",
+        );
+        return Err(ConfigError::Invalid(
+            "clipboard_images.dir must not be a UNC/device path".into(),
+        ));
+    }
+
     let candidate = if candidate.is_absolute() {
         candidate
     } else {
@@ -195,8 +224,9 @@ fn validate_clipboard_images_dir(candidate: PathBuf) -> Result<PathBuf, ConfigEr
     }
 
     // 找到 candidate 中最近的已存在祖先并 canonicalize,再拼回剩余的未创建部分。
+    // 用 symlink_metadata 而非 exists():悬空符号链接 exists()==false 会被误判为"不存在"而跳过。
     let mut existing = candidate.as_path();
-    while !existing.exists() {
+    while std::fs::symlink_metadata(existing).is_err() {
         match existing.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => existing = parent,
             _ => {
@@ -258,6 +288,54 @@ pub fn expand_user_path(s: &str) -> PathBuf {
 /// 用户可通过 env.toml `[clipboard_images].max_count` / `max_mb` 覆盖。
 pub const CLIPBOARD_IMAGES_MAX_COUNT: usize = 200;
 pub const CLIPBOARD_IMAGES_MAX_BYTES: u64 = 200 * 1024 * 1024;
+/// 剪贴板图片缓存目录标记文件:仅默认 cache 目录或含此普通文件的目录才允许淘汰/清空,
+/// 防止用户把 `clipboard_images.dir` 指向 `~/Desktop` 等个人目录后误删用户 PNG。
+pub const CLIPBOARD_IMAGES_MARKER: &str = ".vibeterm-clipboard-cache";
+
+/// 判断文件名是否匹配 VibeTerm 产出的剪贴板图片格式(`<16-hex>.png` 或 `<digits>.png`)。
+pub fn is_vibeterm_clipboard_image_name(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".png") else {
+        return false;
+    };
+    if stem.is_empty() {
+        return false;
+    }
+    stem.bytes().all(|b| b.is_ascii_digit())
+        || (stem.len() == 16 && stem.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+/// 目录是否安全可清理:必须是默认 app cache 目录,或包含普通文件标记 `.vibeterm-clipboard-cache`。
+pub fn is_safe_clipboard_cache_dir(dir: &Path) -> bool {
+    let marker = dir.join(CLIPBOARD_IMAGES_MARKER);
+    if std::fs::symlink_metadata(&marker)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if let Ok(default_dir) = default_clipboard_images_dir() {
+        if dir == default_dir {
+            return true;
+        }
+        if let (Ok(a), Ok(b)) = (dir.canonicalize(), default_dir.canonicalize()) {
+            if a == b {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn ensure_clipboard_cache_marker(dir: &Path) -> Result<(), ConfigError> {
+    let marker = dir.join(CLIPBOARD_IMAGES_MARKER);
+    let has_regular_marker = std::fs::symlink_metadata(&marker)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false);
+    if !has_regular_marker {
+        atomic_write(&marker, b"")?;
+    }
+    Ok(())
+}
 
 /// 从 env.toml 读取生效的上限,缺省字段取常量。
 pub fn clipboard_images_caps() -> (usize, u64) {
@@ -289,8 +367,8 @@ pub fn save_clipboard_image_in(
     )
 }
 
-/// 共享 FIFO 淘汰核心:按 mtime 升序删除最旧 `*.png`,直到腾出足够配额容纳
-/// `incoming_count` / `incoming_bytes`。并发删除导致的 `NotFound` 静默跳过,不中断淘汰。
+/// 共享 FIFO 淘汰核心:按 mtime 升序删除最旧的 VibeTerm `*.png`,直到腾出足够配额容纳
+/// `incoming_count` / `incoming_bytes`。拒绝未标记目录、拒绝符号链接与非 VibeTerm 命名文件。
 fn evict_clipboard_images(
     dir: &Path,
     max_count: usize,
@@ -298,6 +376,13 @@ fn evict_clipboard_images(
     incoming_count: usize,
     incoming_bytes: u64,
 ) -> Result<usize, ConfigError> {
+    if !is_safe_clipboard_cache_dir(dir) {
+        tracing::warn!(
+            ?dir,
+            "refusing to evict clipboard images from unmarked directory"
+        );
+        return Ok(0);
+    }
     let mut entries: Vec<(PathBuf, std::time::SystemTime, u64)> = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let entry = match entry {
@@ -305,25 +390,42 @@ fn evict_clipboard_images(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(ConfigError::Io(e)),
         };
-        let p = entry.path();
-        if p.extension().and_then(|s| s.to_str()) != Some("png") {
+        let ft = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(ConfigError::Io(e)),
+        };
+        // 严禁删符号链接或子目录
+        if !ft.is_file() {
             continue;
         }
-        let md = match entry.metadata() {
+        let name = entry.file_name();
+        if !name.to_str().is_some_and(is_vibeterm_clipboard_image_name) {
+            continue;
+        }
+        let p = entry.path();
+        let md = match std::fs::symlink_metadata(&p) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(ConfigError::Io(e)),
         };
+        if !md.file_type().is_file() {
+            continue;
+        }
         let mtime = md.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
         entries.push((p, mtime, md.len()));
     }
     entries.sort_by_key(|(_, t, _)| *t);
 
-    let mut total: u64 = entries.iter().map(|(_, _, l)| *l).sum();
+    let mut total: u64 = entries
+        .iter()
+        .fold(0u64, |acc, (_, _, l)| acc.saturating_add(*l));
     let mut count = entries.len();
     let mut removed = 0usize;
     for (p, _, l) in &entries {
-        if count + incoming_count <= max_count && total + incoming_bytes <= max_bytes {
+        if count.saturating_add(incoming_count) <= max_count
+            && total.saturating_add(incoming_bytes) <= max_bytes
+        {
             break;
         }
         match std::fs::remove_file(p) {
@@ -351,6 +453,49 @@ fn evict_clipboard_images(
     Ok(removed)
 }
 
+/// 清空 `dir` 下所有 VibeTerm 剪贴板图片(`<16-hex>.png` / `<digits>.png`)。
+/// 拒绝未标记目录、拒绝符号链接、不触碰其它用户 PNG 文件。
+pub fn clear_clipboard_images_in(dir: &Path) -> Result<usize, ConfigError> {
+    if !std::fs::symlink_metadata(dir)
+        .map(|m| m.file_type().is_dir())
+        .unwrap_or(false)
+    {
+        return Ok(0);
+    }
+    if !is_safe_clipboard_cache_dir(dir) {
+        tracing::warn!(
+            ?dir,
+            "refusing to clear clipboard images from unmarked directory"
+        );
+        return Ok(0);
+    }
+    let mut removed = 0usize;
+    let read = match std::fs::read_dir(dir) {
+        Ok(r) => r,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(ConfigError::Io(e)),
+    };
+    for entry in read.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        if !entry
+            .file_name()
+            .to_str()
+            .is_some_and(is_vibeterm_clipboard_image_name)
+        {
+            continue;
+        }
+        if std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 /// 与 [`save_clipboard_image_in`] 相同,但 caps 可注入(供生产路径从
 /// env.toml 读出后传入)。
 pub fn save_clipboard_image_in_with_caps(
@@ -363,25 +508,27 @@ pub fn save_clipboard_image_in_with_caps(
     if !dir.exists() {
         std::fs::create_dir_all(dir)?;
     }
+    ensure_clipboard_cache_marker(dir)?;
     evict_clipboard_images(dir, max_count, max_bytes, 1, bytes.len() as u64)?;
     let target = dir.join(format!("{now_ms}.png"));
-    std::fs::write(&target, bytes)?;
+    atomic_write(&target, bytes)?;
     Ok(target)
 }
 
-/// 直接写到指定路径(命名由调用方决定,例如内容 hash);
+/// 直接写到指定路径(命名由调用方决定,例如内容 hash),走原子写绝不跟随符号链接;
 /// 不做 FIFO 清理,清理由 [`enforce_clipboard_images_caps`] 单独调度。
 pub fn save_clipboard_image_at(target: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
     if let Some(parent) = target.parent() {
         if !parent.exists() {
             std::fs::create_dir_all(parent)?;
         }
+        ensure_clipboard_cache_marker(parent)?;
     }
-    std::fs::write(target, bytes)?;
+    atomic_write(target, bytes)?;
     Ok(())
 }
 
-/// 对 `dir` 下 *.png 应用 FIFO 上限(按 mtime 升序删除最旧)。
+/// 对 `dir` 下 VibeTerm `*.png` 应用 FIFO 上限(按 mtime 升序删除最旧)。
 /// 与 [`save_clipboard_image_at`] 解耦:hash 命名场景下也能复用同一清理逻辑。
 pub fn enforce_clipboard_images_caps(
     dir: &Path,
@@ -587,11 +734,14 @@ impl ConfigWatcher {
                     EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_)
                         if ev.paths.iter().any(|p| is_config_toml(p)) =>
                     {
-                        let mut t = last_change_w.lock().unwrap_or_else(|p| p.into_inner());
-                        *t = std::time::Instant::now();
-                        drop(t);
-                        // 已有在途去抖线程则只更新时间戳,不再 spawn。
-                        if pending.swap(true, Ordering::SeqCst) {
+                        // 持 last_change 锁同时更新时间戳与 pending 标志,与去抖线程里的
+                        // elapsed 判定 + pending.store(false) 形成严格临界区,消除漏唤醒竞态。
+                        let should_spawn = {
+                            let mut t = last_change_w.lock().unwrap_or_else(|p| p.into_inner());
+                            *t = std::time::Instant::now();
+                            !pending.swap(true, Ordering::SeqCst)
+                        };
+                        if !should_spawn {
                             return;
                         }
                         let lc = last_change_w.clone();
@@ -601,13 +751,12 @@ impl ConfigWatcher {
                             // 自旋等待至最后一次事件后静默满 50ms 再触发。
                             loop {
                                 std::thread::sleep(Duration::from_millis(50));
-                                if lc.lock().unwrap_or_else(|p| p.into_inner()).elapsed()
-                                    >= Duration::from_millis(50)
-                                {
+                                let lc_guard = lc.lock().unwrap_or_else(|p| p.into_inner());
+                                if lc_guard.elapsed() >= Duration::from_millis(50) {
+                                    pending2.store(false, Ordering::SeqCst);
                                     break;
                                 }
                             }
-                            pending2.store(false, Ordering::SeqCst);
                             cb2();
                         });
                     }
@@ -659,5 +808,31 @@ mod tests {
     fn validate_clipboard_dir_rejects_parent_dir_traversal() {
         let candidate = expand_user_path("~/nonexistent_vt_dir/../../../tmp/victim");
         assert!(validate_clipboard_images_dir(candidate).is_err());
+    }
+
+    #[test]
+    fn unc_and_device_paths_rejected() {
+        assert!(is_unc_or_device_path(r"\\evil\share\file"));
+        assert!(is_unc_or_device_path("//evil/share/file"));
+        assert!(is_unc_or_device_path(r"\\?\C:\Windows"));
+        assert!(is_unc_or_device_path(r"\\.\PhysicalDrive0"));
+        assert!(!is_unc_or_device_path("/Users/demo/project"));
+        assert!(!is_unc_or_device_path(r"C:\Users\demo\project"));
+        assert!(validate_clipboard_images_dir(PathBuf::from(r"\\evil\share")).is_err());
+        assert!(validate_clipboard_images_dir(PathBuf::from("//evil/share")).is_err());
+    }
+
+    #[test]
+    fn clipboard_image_name_filter() {
+        assert!(is_vibeterm_clipboard_image_name("0123456789abcdef.png"));
+        assert!(is_vibeterm_clipboard_image_name("1700000000000.png"));
+        assert!(is_vibeterm_clipboard_image_name("0.png"));
+        assert!(!is_vibeterm_clipboard_image_name("vacation.png"));
+        assert!(!is_vibeterm_clipboard_image_name("file_0.png"));
+        assert!(!is_vibeterm_clipboard_image_name("0123456789abcde.png")); // 15 hex
+        assert!(!is_vibeterm_clipboard_image_name("0123456789abcdef0.png")); // 17 hex
+        assert!(!is_vibeterm_clipboard_image_name("0123456789ABCDEF.png")); // uppercase
+        assert!(!is_vibeterm_clipboard_image_name(".png"));
+        assert!(!is_vibeterm_clipboard_image_name("0123456789abcdef.jpg"));
     }
 }
