@@ -79,11 +79,8 @@ jobs:
           IS_PRERELEASE: ${{ steps.check.outputs.prerelease }}
         run: |
           set -euo pipefail
-          find_release_id() {
-            gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" \
-              --jq ".[] | select(.tag_name == \"${GITHUB_REF_NAME}\") | .id" | head -n1
-          }
-          rid="$(find_release_id || true)"
+          rid="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" \
+            --jq "[.[] | select(.tag_name == \"${GITHUB_REF_NAME}\")][0].id // empty" || true)"
           if [[ -z "$rid" ]]; then
             notes_file="$(mktemp)"
             cat > "$notes_file" <<EOF
@@ -99,15 +96,16 @@ jobs:
           详细 changelog 见 commits 比较。
           EOF
             sed -i 's/^          //' "$notes_file"
-            args=(release create "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --draft --title "VibeTerm ${GITHUB_REF_NAME}" --notes-file "$notes_file")
-            if [[ "${IS_PRERELEASE}" == "true" ]]; then
-              args+=(--prerelease)
-            fi
-            gh "${args[@]}"
+            rid="$(gh api -X POST "repos/${GITHUB_REPOSITORY}/releases" \
+              -f tag_name="${GITHUB_REF_NAME}" \
+              -f name="VibeTerm ${GITHUB_REF_NAME}" \
+              -F body=@"$notes_file" \
+              -F draft=true \
+              -F prerelease="${IS_PRERELEASE}" \
+              --jq '.id')"
             rm -f "$notes_file"
-            rid="$(find_release_id)"
           fi
-          if [[ -z "$rid" ]]; then
+          if [[ -z "$rid" || "$rid" == "null" ]]; then
             echo "ERROR: failed to resolve draft release id for ${GITHUB_REF_NAME}" >&2
             exit 1
           fi
