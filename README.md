@@ -66,7 +66,7 @@ _All the usual terminal features, plus state-awareness and orchestration built f
 Three layers of sniffing, plus read-only file watching. No hooks, no login, nothing written.
 
 1. **OSC 133 / 633 sequences** — Command boundary markers from shell integration. The most reliable layer: it knows exactly when a command starts, ends, or sits waiting for input.
-2. **Reading agent output** — Matches the approval prompts of 11 common agents to tell when one's waiting on you.
+2. **Reading agent output** — Matches the approval prompts of 12 common agents to tell when one's waiting on you.
 3. **That spinner in the title bar** — If the braille spinner in the window title is moving, the agent's working.
 
 > **The one rule: hands off your stuff** — Never writes ~/.claude or ~/.codex, installs no hooks, runs no background services. Every state is watched, never injected.
@@ -80,6 +80,7 @@ Almost every major AI-terminal repo has CJK bugs sitting open, buried under Engl
 - Chinese line-wrap doesn't truncate; streaming never splits a glyph.
 - Copy is guarded by Intl.Segmenter, so it won't tear surrogate pairs or break ZWJ emoji.
 - CJK doesn't drop or shift under GPU rendering.
+- Native notifications when a background agent does something.
 
 ## Give it a go?
 

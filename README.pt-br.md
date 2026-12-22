@@ -66,7 +66,7 @@ _Todos os recursos comuns de terminal, mais percepção de estado e orquestraç�
 Três jeitos de observar, mais monitoramento de arquivos só de leitura. Sem hooks, sem login, nada escrito.
 
 1. **Sequências OSC 133 / 633** — Marcadores de limite de comando da integração do shell. A camada mais confiável: sabe exatamente quando um comando começa, termina ou fica esperando entrada.
-2. **Ler a saída do agente** — Compara os prompts de autorização de 11 agentes comuns para identificar quando algum deles está esperando você.
+2. **Ler a saída do agente** — Compara os prompts de autorização de 12 agentes comuns para identificar quando algum deles está esperando você.
 3. **Aquele spinner no título** — Se o spinner braille no título da janela está girando, o agente está trabalhando.
 
 > **A regra: não mexe nas suas coisas** — Nunca escreve em ~/.claude ou ~/.codex, não instala hook, não sobe serviço em segundo plano. Todo estado é observado, nunca injetado.
@@ -80,6 +80,7 @@ Quase todo repositório de grande terminal de IA tem bugs de CJK em aberto, sote
 - A quebra de linha não corta; o streaming nunca parte um glifo.
 - A cópia é protegida pelo Intl.Segmenter: não quebra surrogate pairs nem ZWJ.
 - O CJK não some nem desloca sob renderização GPU.
+- Atividade de agente em segundo plano é notificada, nativamente.
 
 ## Quer testar?
 

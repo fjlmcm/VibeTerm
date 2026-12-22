@@ -66,7 +66,7 @@ _Tutte le solite funzioni di un terminale, più consapevolezza dello stato e orc
 Tre modi di osservare, più la sorveglianza dei file in sola lettura. Niente hook, niente login, niente di scritto.
 
 1. **Sequenze OSC 133 / 633** — Marcatori di confine dei comandi dall'integrazione della shell. Lo strato più affidabile: sa esattamente quando un comando inizia, finisce o resta in attesa di input.
-2. **Leggere l'output dell'agente** — Riconosce i prompt di autorizzazione di 11 agenti comuni per capire quando uno ti aspetta.
+2. **Leggere l'output dell'agente** — Riconosce i prompt di autorizzazione di 12 agenti comuni per capire quando uno ti aspetta.
 3. **Quello spinner nel titolo** — Se lo spinner braille nel titolo della finestra gira, l'agente sta lavorando.
 
 > **La regola: giù le mani dalla tua roba** — Non scrive mai in ~/.claude o ~/.codex, non installa hook, non avvia servizi in background. Ogni stato è osservato, mai iniettato.
@@ -80,6 +80,7 @@ Quasi ogni repo di un grande terminale IA ha bug CJK aperti, sepolti sotto quell
 - L'a capo non viene troncato; lo streaming non spezza mai un glifo.
 - La copia è protetta da Intl.Segmenter, non spezza coppie surrogate né ZWJ.
 - Il CJK non sparisce né si sposta sotto il rendering GPU.
+- L'attività degli agenti in background viene notificata in modo nativo.
 
 ## Lo provi?
 

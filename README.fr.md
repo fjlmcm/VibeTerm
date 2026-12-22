@@ -66,7 +66,7 @@ _Toutes les fonctions habituelles d'un terminal, plus la détection d'état et l
 Trois façons d'observer, plus une surveillance de fichiers en lecture seule. Aucun hook, aucune connexion, rien d'écrit.
 
 1. **Séquences OSC 133 / 633** — Marqueurs de limites de commande issus de l'intégration shell. La couche la plus fiable : elle sait exactement quand une commande démarre, se termine ou attend une saisie.
-2. **Lecture de la sortie de l'agent** — Compare les invites d'autorisation de 11 agents courants pour repérer quand l'un vous attend.
+2. **Lecture de la sortie de l'agent** — Compare les invites d'autorisation de 12 agents courants pour repérer quand l'un vous attend.
 3. **Ce petit spinner dans le titre de la fenêtre** — Si le spinner braille dans le titre de la fenêtre tourne, l'agent travaille.
 
 > **La seule règle : on ne touche pas à vos affaires** — N'écrit jamais dans ~/.claude ou ~/.codex, n'installe aucun hook, ne lance aucun service en arrière-plan. Chaque état est observé, jamais injecté.
@@ -80,6 +80,7 @@ Presque chaque dépôt de grand terminal IA a des bugs CJK ouverts, enfouis sous
 - Le retour à la ligne ne tronque pas ; le flux ne coupe jamais une glyphe.
 - La copie est protégée par Intl.Segmenter, elle ne casse ni les paires de substitution ni les séquences ZWJ.
 - Le CJK ne saute pas et ne se décale pas sous le rendu GPU.
+- L'activité des agents en arrière-plan est notifiée, nativement.
 
 ## Envie d'essayer ?
 

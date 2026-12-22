@@ -1,6 +1,7 @@
 ---
 import type { Locale } from '../i18n';
 import { HTML_LANG, useTranslations } from '../i18n';
+import { DEFAULT_THEME_ID, THEME_IDS, THEMES } from '../data/themes';
 import '@fontsource-variable/geist';
 import '@fontsource-variable/geist-mono';
 import '../styles/tokens.css';
@@ -22,6 +23,7 @@ const htmlLang = HTML_LANG[lang];
 const pageTitle = title ?? t('meta.title');
 const pageDesc = description ?? t('meta.description');
 const canonical = Astro.site ? new URL(Astro.url.pathname, Astro.site).href : Astro.url.pathname;
+const lightThemeIds = THEMES.filter((th) => th.appearance === 'light').map((th) => th.id);
 ---
 
 <!doctype html>
@@ -32,6 +34,7 @@ const canonical = Astro.site ? new URL(Astro.url.pathname, Astro.site).href : As
     <link rel="icon" type="image/svg+xml" href={fav} />
     <title>{pageTitle}</title>
     <meta name="description" content={pageDesc} />
+    <meta name="referrer" content="strict-origin-when-cross-origin" />
     <link rel="canonical" href={canonical} />
     <meta name="generator" content={Astro.generator} />
 
@@ -41,21 +44,21 @@ const canonical = Astro.site ? new URL(Astro.url.pathname, Astro.site).href : As
     <meta property="og:description" content={pageDesc} />
     <meta property="og:url" content={canonical} />
     <meta property="og:locale" content={htmlLang} />
-    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:card" content="summary" />
     <meta name="twitter:title" content={pageTitle} />
     <meta name="twitter:description" content={pageDesc} />
     <meta name="theme-color" content="#282828" />
 
     <ThemeStyles />
 
-    <script is:inline>
+    <script is:inline define:vars={{ validIds: THEME_IDS, lightIds: lightThemeIds, defaultId: DEFAULT_THEME_ID }}>
       (function () {
         try {
-          var id = localStorage.getItem('vibeterm-theme') || 'gruvbox';
-          var light = { 'catppuccin-latte': 1, 'solarized-light': 1, 'github-light': 1 };
+          var raw = localStorage.getItem('vibeterm-theme');
+          var id = raw && validIds.indexOf(raw) !== -1 ? raw : defaultId;
           var r = document.documentElement;
           r.setAttribute('data-theme', id);
-          r.setAttribute('data-appearance', light[id] ? 'light' : 'dark');
+          r.setAttribute('data-appearance', lightIds.indexOf(id) !== -1 ? 'light' : 'dark');
         } catch (e) {}
         document.documentElement.classList.remove('no-js');
       })();

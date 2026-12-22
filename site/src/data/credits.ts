@@ -32,20 +32,22 @@ export const CREDIT_GROUPS: CreditGroup[] = [
       { name: 'notify', url: 'https://github.com/notify-rs/notify' },
       { name: 'thiserror', url: 'https://github.com/dtolnay/thiserror' },
       { name: 'tracing', url: 'https://github.com/tokio-rs/tracing' },
-      { name: 'ureq', url: 'https://github.com/algesten/ureq', note: 'Manual update check only' },
     ],
   },
   {
     id: 'frontend',
     items: [
       { name: 'solid-dnd', url: 'https://github.com/thisbeyond/solid-dnd' },
-      { name: 'Tauri plugins', note: 'clipboard / dialog / notification' },
+      {
+        name: 'Tauri plugins',
+        note: 'clipboard / dialog / notification / updater / process / single-instance / opener',
+      },
     ],
   },
   {
     id: 'inspiration',
     items: [
-      { name: 'ccusage', url: 'https://github.com/ryoppippi/ccusage', note: 'Model pricing, 5h blocks' },
+      { name: 'ccusage', url: 'https://github.com/ryoppippi/ccusage', note: '5h blocks & usage aggregation' },
       { name: 'WezTerm', url: 'https://github.com/wezterm/wezterm', note: 'PTY & terminal craft' },
       { name: 'Tabby', url: 'https://github.com/Eugeny/tabby', note: 'Terminal UX' },
       { name: 'Prowl', note: 'Agent status inspiration' },
@@ -56,7 +58,7 @@ export const CREDIT_GROUPS: CreditGroup[] = [
   {
     id: 'assets',
     items: [
-      { name: 'JetBrains Mono', url: 'https://github.com/JetBrains/JetBrainsMono', note: 'OFL-1.1' },
+      { name: 'Geist & Geist Mono', url: 'https://vercel.com/font', note: 'OFL-1.1 (site typography)' },
       { name: 'Color themes', note: 'Nord · Tokyo Night · Catppuccin · Solarized · Gruvbox · One Dark · GitHub' },
       { name: 'Pixabay', url: 'https://pixabay.com', note: 'Notification sounds' },
     ],

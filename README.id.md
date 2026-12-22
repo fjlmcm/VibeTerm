@@ -66,7 +66,7 @@ _Semua fitur terminal biasa, plus kesadaran status dan orkestrasi untuk layar pe
 Tiga cara mengamati, plus pemantauan berkas hanya-baca. Tanpa hook, tanpa login, tanpa menulis apa pun.
 
 1. **Urutan OSC 133 / 633** — Penanda batas perintah dari integrasi shell. Lapisan paling andal: tahu persis kapan perintah mulai, selesai, atau menunggu input.
-2. **Membaca output agent** — Mencocokkan prompt izin dari 11 agent umum untuk tahu kapan salah satunya menunggumu.
+2. **Membaca output agent** — Mencocokkan prompt izin dari 12 agent umum untuk tahu kapan salah satunya menunggumu.
 3. **Spinner di judul itu** — Kalau spinner braille di judul jendela berputar, agent sedang bekerja.
 
 > **Garis merahnya: tidak menyentuh apa pun milikmu.** — Tak pernah menulis ke ~/.claude atau ~/.codex, tak memasang hook, tak menjalankan layanan latar. Setiap status diamati, tak pernah disuntikkan.
@@ -80,6 +80,7 @@ Hampir tiap repo terminal AI besar punya bug CJK yang masih terbuka, terkubur di
 - Pembungkusan baris tak terpotong; streaming tak pernah memotong glyph.
 - Penyalinan dijaga Intl.Segmenter, tak merobek pasangan surrogate atau ZWJ.
 - CJK tak hilang atau bergeser saat render GPU.
+- Aktivitas agent di latar memunculkan notifikasi, secara native.
 
 ## Cobain, yuk?
 

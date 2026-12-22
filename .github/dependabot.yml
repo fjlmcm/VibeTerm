@@ -13,6 +13,14 @@ updates:
     ignore:
       - dependency-name: "@xterm/*"
 
+  - package-ecosystem: npm
+    directory: /site
+    schedule:
+      interval: monthly
+    groups:
+      site-npm:
+        patterns: ["*"]
+
   - package-ecosystem: cargo
     directory: /src-tauri
     schedule:

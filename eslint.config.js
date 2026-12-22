@@ -1,4 +1,4 @@
-// Web 侧 lint(flat config)。规则集只取 typescript-eslint 与 solid 插件的 recommended,
+// Web 侧与脚本 lint(flat config)。规则集取 typescript-eslint 与 solid 插件的 recommended,
 // 不加风格类规则(格式交给 tsc + 人审)。`pnpm lint` 与 CI lint job 同步跑。
 import tseslint from "typescript-eslint";
 import solid from "eslint-plugin-solid/configs/typescript";
@@ -18,6 +18,12 @@ export default tseslint.config(
   {
     files: ["web/packages/*/src/**/*.{ts,tsx}"],
     ...solid,
+  },
+  {
+    files: ["web/packages/**/*.{ts,tsx,js,mjs}"],
+    rules: {
+      "no-console": ["error", { allow: ["warn", "error"] }],
+    },
   },
   {
     rules: {

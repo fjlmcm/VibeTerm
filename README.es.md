@@ -66,7 +66,7 @@ _Todas las funciones habituales de una terminal, más detección de estado y orq
 Tres formas de observar, más vigilancia de archivos en solo lectura. Sin hooks, sin inicio de sesión, sin escribir nada.
 
 1. **Secuencias OSC 133 / 633** — Marcadores de límite de comando de la integración del shell. La capa más fiable: sabe exactamente cuándo un comando empieza, termina o espera entrada.
-2. **Leer la salida del agente** — Coteja los avisos de autorización de 11 agentes comunes para detectar cuándo uno te espera.
+2. **Leer la salida del agente** — Coteja los avisos de autorización de 12 agentes comunes para detectar cuándo uno te espera.
 3. **Ese spinner del título** — Si el spinner braille del título de la ventana gira, el agente está trabajando.
 
 > **La regla: no se toca lo tuyo** — Nunca escribe en ~/.claude ni ~/.codex, no instala ningún hook, no levanta ningún servicio en segundo plano. Cada estado se observa, nunca se inyecta.
@@ -80,6 +80,7 @@ Casi todo repo de una gran terminal de IA tiene bugs de CJK abiertos, enterrados
 - El ajuste de línea no se corta; el streaming nunca parte un glifo.
 - La copia está protegida por Intl.Segmenter: no parte pares sustitutos ni secuencias ZWJ de emoji.
 - El CJK no se cae ni se desplaza bajo el renderizado GPU.
+- Avisa de la actividad de agentes en segundo plano, de forma nativa.
 
 ## ¿Lo probamos?
 

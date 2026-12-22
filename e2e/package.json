@@ -3,12 +3,13 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "typecheck": "tsc --noEmit",
     "test": "playwright test",
     "test:headed": "playwright test --headed",
     "test:smoke": "playwright test smoke.spec.ts"
   },
   "devDependencies": {
-    "@playwright/test": "^1.49.0",
-    "@types/node": "^25.9.1"
+    "@playwright/test": "^1.66.1",
+    "@types/node": "^25.9.13"
   }
 }

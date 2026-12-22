@@ -1,6 +1,6 @@
 /* 全局设计 token —— 不随主题变化的部分。
    主题色变量(--bg / --accent / --term-* 等)由 ThemeStyles 组件按 html[data-theme] 注入。
-   :root 默认值 = Vibe 主题,作为无 JS / 首屏兜底。 */
+   :root 默认值 = Gruvbox 主题,作为无 JS / 首屏兜底。 */
 
 :root {
   /* ── 字体(Geist:无衬线 display/正文;Geist Mono:代码/终端;CJK 走系统) ── */

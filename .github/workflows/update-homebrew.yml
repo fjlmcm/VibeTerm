@@ -28,7 +28,7 @@ jobs:
     if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Resolve version + sha256
         id: meta
@@ -37,15 +37,20 @@ jobs:
           # 经 env 传入,不直接把用户输入插值进 shell(防模板注入)
           INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
+          set -euo pipefail
           ver="$INPUT_VERSION"
-          if [ -n "$ver" ] && ! echo "$ver" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
-            echo "invalid version format: $ver" >&2
-            exit 1
-          fi
           if [ -z "$ver" ]; then
             ver="$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases -L 1 --json tagName -q '.[0].tagName' | sed 's/^v//')"
           fi
-          if [ -z "$ver" ]; then echo "no stable release found"; exit 1; fi
+          if [ -z "$ver" ]; then
+            echo "no stable release found" >&2
+            exit 1
+          fi
+          # 无论来自手工输入还是 gh release list，均校验为严格 X.Y.Z 稳定版（跳过 prerelease）
+          if ! printf '%s\n' "$ver" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "invalid stable version format (expected X.Y.Z): $ver" >&2
+            exit 1
+          fi
           asset="VibeTerm_${ver}_universal.dmg"
           url="https://github.com/${GITHUB_REPOSITORY}/releases/download/v${ver}/${asset}"
           echo "Downloading $url"
@@ -55,13 +60,40 @@ jobs:
           echo "sha256=$sha" >> "$GITHUB_OUTPUT"
 
       - name: Checkout tap repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: fjlmcm/homebrew-vibeterm
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           path: tap
 
+      - name: Guard against cask downgrade
+        id: guard
+        env:
+          VER: ${{ steps.meta.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re
+
+          ver_str = os.environ["VER"]
+          ver = tuple(int(x) for x in ver_str.split("."))
+          cask = pathlib.Path("tap/Casks/vibeterm.rb")
+          allow = True
+          if cask.is_file():
+              m = re.search(r'^\s*version\s+"(\d+\.\d+\.\d+)"', cask.read_text("utf-8"), re.M)
+              if m:
+                  cur_str = m.group(1)
+                  cur = tuple(int(x) for x in cur_str.split("."))
+                  if ver < cur:
+                      print(f"Skipping downgrade: resolved version {ver_str} < current cask version {cur_str}")
+                      allow = False
+                  else:
+                      print(f"Version check OK: {cur_str} -> {ver_str}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"allow={'true' if allow else 'false'}\n")
+          PY
+
       - name: Render cask from template
+        if: steps.guard.outputs.allow == 'true'
         env:
           VER: ${{ steps.meta.outputs.version }}
           SHA: ${{ steps.meta.outputs.sha256 }}
@@ -73,6 +105,7 @@ jobs:
           cat tap/Casks/vibeterm.rb
 
       - name: Commit & push
+        if: steps.guard.outputs.allow == 'true'
         env:
           VER: ${{ steps.meta.outputs.version }}
         run: |

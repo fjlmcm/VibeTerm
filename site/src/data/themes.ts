@@ -457,5 +457,5 @@ export const DEFAULT_THEME_ID = 'gruvbox';
 export const THEME_IDS = THEMES.map((t) => t.id);
 
 export function themeById(id: string): ThemePalette {
-  return THEMES.find((t) => t.id === id) ?? THEMES[0];
+  return THEMES.find((t) => t.id === id) ?? THEMES.find((t) => t.id === DEFAULT_THEME_ID) ?? THEMES[0];
 }

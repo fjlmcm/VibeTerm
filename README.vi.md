@@ -66,7 +66,7 @@ _Đủ các tính năng terminal thường thấy, cộng thêm nhận biết tr
 Ba cách quan sát, cộng theo dõi tệp chỉ đọc. Không hook, không đăng nhập, không ghi gì cả.
 
 1. **Chuỗi OSC 133 / 633** — Dấu ranh giới lệnh từ tích hợp shell. Lớp đáng tin nhất: biết chính xác khi nào một lệnh bắt đầu, kết thúc hay đang chờ nhập.
-2. **Đọc output của agent** — Đối chiếu lời nhắc cấp quyền của 11 agent phổ biến để biết khi nào một cái đang đợi bạn.
+2. **Đọc output của agent** — Đối chiếu lời nhắc cấp quyền của 12 agent phổ biến để biết khi nào một cái đang đợi bạn.
 3. **Spinner trên thanh tiêu đề** — Nếu biểu tượng quay kiểu braille trên thanh tiêu đề cửa sổ đang chạy, tức là agent đang làm việc.
 
 > **Lằn ranh: không đụng vào đồ của bạn** — Không bao giờ ghi vào ~/.claude hay ~/.codex, không cài hook, không chạy dịch vụ nền. Mọi trạng thái đều được quan sát, không bao giờ chèn vào.
@@ -80,6 +80,7 @@ Gần như mọi repo terminal AI lớn đều có lỗi CJK còn mở, bị ch�
 - Ngắt dòng CJK không bị cắt cụt; khi truyền theo luồng (streaming) cũng không xé đôi một glyph.
 - Sao chép được Intl.Segmenter bảo vệ, không làm vỡ cặp surrogate hay cụm emoji ghép (ZWJ).
 - CJK không rớt hay lệch khi dựng hình bằng GPU.
+- Agent chạy nền có động tĩnh là báo ngay, qua thông báo gốc của hệ điều hành.
 
 ## Thử nhé?
 

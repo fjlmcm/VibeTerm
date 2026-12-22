@@ -7,8 +7,8 @@
 // dev server 由下方 webServer 自动拉起(本地 :1420 已有服务时直接复用);
 // 跑法:`pnpm --filter @vibeterm/e2e run test:smoke`(CI 同款)。
 //
-// 注意:devices["Desktop Chrome"] 的 UA 是 Windows —— app 按 UA 判平台,
-// 快捷键用例须按 Control+ 组合,别写 Meta+(isMacPlatform()=false)。
+// 注意:devices["Desktop Chrome"] 的默认 UA 为非 macOS —— app 按 UA 判平台,
+// 默认套件按 Control+ 组合测试,macOS 专用 describe 通过 test.use({ userAgent }) 覆盖。
 
 import { defineConfig, devices } from "@playwright/test";
 

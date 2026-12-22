@@ -13,7 +13,7 @@ cask "vibeterm" do
       verified: "github.com/fjlmcm/VibeTerm/"
   name "VibeTerm"
   desc "CJK-first, local-first terminal manager for multi-agent workflows"
-  homepage "https://github.com/fjlmcm/VibeTerm"
+  homepage "https://www.vibeterm.org"
 
   # 应用内自更新由 tauri-plugin-updater 处理;Homebrew 不再重复管理 livecheck。
   auto_updates true
@@ -27,5 +27,6 @@ cask "vibeterm" do
     "~/Library/Caches/com.vibeterm.desktop",
     "~/Library/Preferences/com.vibeterm.desktop.plist",
     "~/Library/Saved Application State/com.vibeterm.desktop.savedState",
+    "~/Library/WebKit/com.vibeterm.desktop",
   ]
 end

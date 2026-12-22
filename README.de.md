@@ -66,7 +66,7 @@ _Alle üblichen Terminal-Funktionen, dazu Zustandserkennung und Orchestrierung f
 Drei Arten zu beobachten, plus nur-lesende Dateiüberwachung. Keine Hooks, kein Login, nichts geschrieben.
 
 1. **OSC 133 / 633-Sequenzen** — Befehlsgrenzen-Marker aus der Shell-Integration. Die zuverlässigste Schicht: Sie weiß genau, wann ein Befehl startet, endet oder auf Eingabe wartet.
-2. **Agent-Ausgabe lesen** — Erkennt an den Bestätigungs-Prompts von 11 gängigen Agents, wann einer auf deine Entscheidung wartet.
+2. **Agent-Ausgabe lesen** — Erkennt an den Bestätigungs-Prompts von 12 gängigen Agents, wann einer auf deine Entscheidung wartet.
 3. **Dieser Spinner im Titel** — Wenn sich der Braille-Spinner im Fenstertitel dreht, arbeitet der Agent.
 
 > **Die eine Regel: Finger weg von deinem Zeug** — Schreibt nie nach ~/.claude oder ~/.codex, installiert keinen Hook, startet keinen Hintergrunddienst. Jeder Zustand wird beobachtet, nie eingeschleust.
@@ -80,6 +80,7 @@ Fast jedes große KI-Terminal-Repo hat offene CJK-Bugs, vergraben unter den drin
 - Zeilenumbruch wird nicht abgeschnitten; Streaming zerlegt keine Glyphe.
 - Kopieren ist durch Intl.Segmenter geschützt, zerreißt keine Surrogatpaare und keine ZWJ-Sequenzen.
 - CJK fällt beim GPU-Rendering nicht aus und verrutscht nicht.
+- Tut sich bei einem Agent im Hintergrund etwas, kommt eine native Benachrichtigung.
 
 ## Lust, es auszuprobieren?
 

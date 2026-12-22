@@ -9,8 +9,11 @@ README 的营销文案(标语 / 价值主张 / 原则 / 5 状态 / 特性 / 机�
 ② 14 份保持结构一致;③ 官网文案改了重跑即可同步。代码块 / 链接 / 第三方项目名等通用技术
 内容保持英文(各语言 README 通行做法)。
 
-用法:python3 scripts/gen-readme.py   # 写出 README.md + README.<code>.md
+用法:
+  python3 scripts/gen-readme.py          # 写出 README.md + README.<code>.md
+  python3 scripts/gen-readme.py --check  # 校验全部 README 是否与官网 locale 同步(CI 用)
 """
+import argparse
 import json
 import pathlib
 
@@ -135,7 +138,7 @@ def render(loc: str) -> str:
     A("")
     A(t("section.cjk.subtitle"))
     A("")
-    for k in ["ime", "width", "wrap", "copy", "render"]:
+    for k in ["ime", "width", "wrap", "copy", "render", "notify"]:
         A(f"- {t(f'cjk.point.{k}')}")
     A("")
 
@@ -172,19 +175,47 @@ def render(loc: str) -> str:
     return "\n".join(L)
 
 
-def main():
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Generate or verify 14-locale README files.")
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Check that all README*.md files match generated output without writing.",
+    )
+    args = parser.parse_args()
+
     written = []
+    stale = []
+    checked = 0
     for loc in ORDER:
         if loc not in dicts:
             print(f"  ! 缺 locale: {loc}(跳过)")
             continue
         out = ROOT / fname(loc)
-        out.write_text(render(loc), encoding="utf-8")
-        written.append(fname(loc))
+        expected = render(loc)
+        if args.check:
+            checked += 1
+            actual = out.read_text(encoding="utf-8") if out.is_file() else None
+            if actual != expected:
+                stale.append(fname(loc))
+        else:
+            out.write_text(expected, encoding="utf-8")
+            written.append(fname(loc))
+
+    if args.check:
+        if stale:
+            print("✗ README 与官网 locale 不同步,请运行 `python3 scripts/gen-readme.py`:")
+            for s in stale:
+                print(f"    {s}")
+            return 1
+        print(f"✓ {checked} 份 README 与官网 locale 完全一致。")
+        return 0
+
     print(f"✓ 生成 {len(written)} 份 README:")
     for w in written:
         print(f"    {w}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

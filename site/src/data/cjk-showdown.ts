@@ -1,4 +1,4 @@
-// CJK 实锤对比数据 —— 源:docs/CJK_SHOWDOWN.md
+// CJK 实锤对比数据
 // 立场:事实判断依据,不抹黑;每条都指向公开 GitHub issue。
 // 描述保留英文(issue 原生语言),区块标题/结论/列头走 i18n。
 

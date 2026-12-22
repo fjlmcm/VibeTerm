@@ -66,7 +66,7 @@ _Her zamanki terminal özellikleri, artı ekranı dolduran yapay zekâ ajanları
 Üç izleme yolu, artı salt okunur dosya izleme. Hook yok, giriş yok, hiçbir şey yazılmaz.
 
 1. **OSC 133 / 633 dizileri** — Kabuk entegrasyonundan gelen komut sınırı işaretleri. En güvenilir katman: bir komutun ne zaman başladığını, bittiğini ya da giriş beklediğini tam olarak bilir.
-2. **Ajan çıktısını okuma** — 11 yaygın ajanın onay istemlerini eşleştirerek birinin seni ne zaman beklediğini anlar.
+2. **Ajan çıktısını okuma** — 12 yaygın ajanın onay istemlerini eşleştirerek birinin seni ne zaman beklediğini anlar.
 3. **Başlıktaki o döner ikon** — Pencere başlığındaki braille döner ikon dönüyorsa, ajan çalışıyor.
 
 > **Kural: senin şeylerine dokunmak yok** — ~/.claude veya ~/.codex'e asla yazmaz, hook kurmaz, arka plan servisi başlatmaz. Her durum gözlemlenir, asla içeri sokulmaz.
@@ -80,6 +80,7 @@ Neredeyse her büyük yapay zekâ terminali deposunda, İngilizce kullanıcılar
 - Satır sarma kesintisiz; akış asla bir glifi bölmez.
 - Kopyalama Intl.Segmenter ile korunur, surrogate çiftlerini ya da ZWJ'yi parçalamaz.
 - GPU çiziminde CJK düşmez ve kaymaz.
+- Arka plandaki ajan etkinliği için yerleşik bildirim var.
 
 ## Bir denesene?
 

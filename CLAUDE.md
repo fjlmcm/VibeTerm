@@ -31,9 +31,9 @@
 | `@vibeterm/main` | 根 SolidJS app(`main.tsx`):任务列表(侧栏)+ 工作区(终端网格)+ 浮窗 + 设置 / 命令面板 / prompt picker |
 | `@vibeterm/ui-core` | 组件库:`Terminal`(xterm+Webgl)/ `TaskList` / `SplitView`(n 叉分屏树)/ `StatusBar`(widget registry)/ keybindings / i18n / theme / ipc bridge |
 | `@vibeterm/ipc-types` | Rust IPC schema 的 TS 镜像 |
-| `e2e` | Playwright(开发 smoke)+ WebdriverIO(Windows 真 Tauri E2E) |
+| `e2e` | Playwright(Web 层 smoke 与回归 E2E,22 用例) |
 
-**StatusBar 配置**:`statusline.toml` schema **v2** —— `profiles` 按 `agent_kind`(default / claude / codex)分组,每 profile 一组 `items`(各带 color/bold/max_width)。前端编辑器 `web/packages/main/src/settings-statusline.tsx`(拖拽排序),Rust schema `src-tauri/crates/vibeterm-config/src/statusline.rs`(v1→v2 自动迁移)。
+**StatusBar 配置**:`statusline.toml` schema **v2** —— `profiles` 按 `agent_kind`(default / claude / codex)分组,每 profile 一组 `items`(各带 color/bold/max_width)。前端编辑器 `web/packages/main/src/settings-statusline.tsx`(拖拽排序),Rust schema `src-tauri/crates/vibeterm-config/src/statusline.rs`(解析失败时回退默认 `default` / `claude` / `codex` 三套 profile)。
 
 ---
 
@@ -71,12 +71,12 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
 
 # 验证 / 工具
-scripts/smoke-app.sh [--build]   # 隔离启动 .app ~8s,验存活/无 panic/PTY/截图 → .smoke/
+scripts/smoke-app.sh [--build]   # 启动 release .app ~8s,验存活/无 panic/PTY/截图 → .smoke/(release 忽略 VIBETERM_CONFIG_DIR,本地有真实配置或运行实例时默认拒绝启动,需 ALLOW_REAL_CONFIG=1)
 scripts/fix-launchpad.sh         # 装包后修 macOS Launchpad/Spotlight 找不到
 scripts/build-sounds.py          # ffmpeg 压缩提示音 → src-tauri/resources/sounds/
 ```
 
-CI(`.github/workflows/ci.yml`):lint(含 `cargo test --bin vibeterm` 与 `eslint --max-warnings 0`)+ cargo test(全部 8 个子 crate)+ Playwright(17 用例)+ app-smoke + build-smoke。发布(`release.yml`):推 `v*` tag 自动签名公证并 publish(也可 `workflow_dispatch` 手动触发,仅限 `v*` tag),流程见 `/release` skill。
+CI(`.github/workflows/ci.yml`):lint(含 `cargo test --bin vibeterm`、`eslint --max-warnings 0`、`check-i18n.mjs`、`gen-readme.py --check`)+ site-check + cargo test(macOS/Ubuntu/Windows 全部 8 个子 crate,Windows 另跑主 crate 单元测试)+ Playwright(22 用例)+ app-smoke + build-smoke。发布(`release.yml`):推 `v*` tag 先由 `verify` 校验 tag 与版本一致,再分平台构建上传 Draft Release,核验产物齐全后由 `publish` 公开(也可 `workflow_dispatch` 手动触发,仅限 `v*` tag),流程见 `/release` skill。
 
 **打包注意(macOS 27)**:`src-tauri/Cargo.toml` 的 `[profile.release]` 必须保持 `strip = false`(release 默认 `debug = false` 无 DWARF)。macOS 27 下 Apple `strip` 在 `strip = true` / `"debuginfo"` 时有 ~50% 概率写出未 8 字节对齐的 `LC_SYMTAB.stroff`,触发 `dyld` 拒载(`mis-aligned LINKEDIT string pool`)。
 

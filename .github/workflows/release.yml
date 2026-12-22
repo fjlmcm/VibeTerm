@@ -1,16 +1,15 @@
 # Release — tag push 触发 macOS universal + Windows x64 build
-# 产物上传到 GitHub Release 并自动 publish(releaseDraft: false,不再人工 review)
-# 注意:多平台 matrix —— 先完成的 job 会先把 Release 设为已发布,后完成的平台(如 Windows)
-# 产物随后追加;故发布后短时间内可能暂缺某平台二进制,稍候补齐。
+# 先由 verify 校验 tag 与版本号一致，再构建并上传产物到 Draft Release，
+# 全部平台成功并核验产物齐全后由 publish 统一公开（避免半成品提前曝光）。
 #
-# macOS 签名+notarize 由 4 个 GitHub secret 驱动(见下方 env)
-# Windows 首发不签名(用户首次运行会遇到 SmartScreen 警告,属预期)
+# macOS 签名+notarize 由 6 个 APPLE_* secrets 驱动（仅注入 macOS job）
+# Windows 首发不签名（首次运行 SmartScreen 警告属预期，已在 Release Notes 内联说明）
 
 name: Release
 
 on:
-  # tag push(v*)自动触发 macOS 签名+公证 + Windows build → Release 自动 publish。
-  # 6 个 APPLE_* secrets 已配置(Settings → Secrets and variables → Actions)。
+  # tag push (v*) 自动触发 verify → macOS 签名+公证 + Windows build → 核验产物后 publish。
+  # 6 个 APPLE_* secrets 已配置（Settings → Secrets and variables → Actions）。
   push:
     tags: ["v*"]
   workflow_dispatch:
@@ -18,87 +17,216 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
-# tauri-action 创建 GitHub Release + 上传产物需要写权限
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  verify:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      prerelease: ${{ steps.check.outputs.prerelease }}
+      release_id: ${{ steps.draft.outputs.release_id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Verify release tag and version parity
+        id: check
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then
+            echo "ERROR: release must be run against a git tag, got ref_type='${GITHUB_REF_TYPE}' ref='${GITHUB_REF_NAME}'" >&2
+            exit 1
+          fi
+          if [[ ! "${GITHUB_REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "ERROR: invalid release tag '${GITHUB_REF_NAME}' (expected vX.Y.Z or vX.Y.Z-prerelease)" >&2
+            exit 1
+          fi
+
+          python3 - <<'PY'
+          import json, os, tomllib
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          tag_ver = tag[1:]
+
+          with open("src-tauri/tauri.conf.json", encoding="utf-8") as fh:
+              tauri_ver = json.load(fh)["version"]
+          with open("src-tauri/Cargo.toml", "rb") as fh:
+              cargo_ver = tomllib.load(fh)["workspace"]["package"]["version"]
+
+          if tag_ver != tauri_ver or tag_ver != cargo_ver:
+              raise SystemExit(
+                  f"ERROR: tag version {tag_ver!r} does not match "
+                  f"src-tauri/tauri.conf.json ({tauri_ver!r}) and "
+                  f"src-tauri/Cargo.toml [workspace.package] ({cargo_ver!r})"
+              )
+          print(f"Verified tag {tag} matches tauri.conf.json and Cargo.toml ({tag_ver})")
+          PY
+
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Ensure single draft release exists
+        id: draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IS_PRERELEASE: ${{ steps.check.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          find_release_id() {
+            gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" \
+              --jq ".[] | select(.tag_name == \"${GITHUB_REF_NAME}\") | .id" | head -n1
+          }
+          rid="$(find_release_id || true)"
+          if [[ -z "$rid" ]]; then
+            notes_file="$(mktemp)"
+            cat > "$notes_file" <<EOF
+          ## VibeTerm ${GITHUB_REF_NAME}
+
+          ### Installation
+          - **macOS**: \`brew install --cask fjlmcm/vibeterm/vibeterm\` 或下载 \`.dmg\`
+          - **Windows**: 下载 NSIS \`.exe\`（或 \`.msi\`）安装包。Windows 版本暂未购买商业代码签名证书，首次运行若弹出 Windows SmartScreen 提示，点击 **「更多信息 / More info」→「仍要运行 / Run anyway」** 即可继续安装。
+
+          ### 隐私 / 网络变更
+          本版本不引入默认联网行为（可选状态栏 \`pr-status\` 组件默认关闭，仅在用户主动启用时调用本地 \`gh pr view\`）。
+
+          详细 changelog 见 commits 比较。
+          EOF
+            sed -i 's/^          //' "$notes_file"
+            args=(release create "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --draft --title "VibeTerm ${GITHUB_REF_NAME}" --notes-file "$notes_file")
+            if [[ "${IS_PRERELEASE}" == "true" ]]; then
+              args+=(--prerelease)
+            fi
+            gh "${args[@]}"
+            rm -f "$notes_file"
+            rid="$(find_release_id)"
+          fi
+          if [[ -z "$rid" ]]; then
+            echo "ERROR: failed to resolve draft release id for ${GITHUB_REF_NAME}" >&2
+            exit 1
+          fi
+          echo "Using release_id=${rid}"
+          echo "release_id=${rid}" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: verify
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
         include:
           # --config tauri.updater.conf.json 仅在 CI 开启 createUpdaterArtifacts —— 本地无密钥
-          # 构建不受影响(基础 tauri.conf.json 不开,避免 pnpm build 因缺签名私钥报错)。
-          - os: macos-latest
+          # 构建不受影响（基础 tauri.conf.json 不开，避免 pnpm build 因缺签名私钥报错）。
+          - platform: macos-latest
             target: universal-apple-darwin
             args: --target universal-apple-darwin --config tauri.updater.conf.json
-          - os: windows-latest
+          - platform: windows-latest
             target: x86_64-pc-windows-msvc
             args: --config tauri.updater.conf.json
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.platform }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with: { version: 10 }
-      - uses: actions/setup-node@v4
-        with: { node-version: "20", cache: pnpm }
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with: { node-version: "24", cache: pnpm }
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       # macOS universal 需要两个 target
       - name: Add macOS targets
-        if: matrix.os == 'macos-latest'
+        if: matrix.platform == 'macos-latest'
         run: |
           rustup target add aarch64-apple-darwin
           rustup target add x86_64-apple-darwin
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with: { workspaces: src-tauri }
 
       - run: pnpm install --frozen-lockfile
 
-      - name: Verify release ref is a v* tag
-        if: github.event_name == 'workflow_dispatch'
-        shell: bash
-        run: |
-          if [[ "${GITHUB_REF_NAME}" != v* ]]; then
-            echo "ERROR: workflow_dispatch must be run against a v* tag, got '${GITHUB_REF_NAME}'" >&2
-            exit 1
-          fi
-
-      - name: Tauri build
-        uses: tauri-apps/tauri-action@v0
+      - name: Tauri build (macOS)
+        if: matrix.platform == 'macos-latest'
+        uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
         env:
-          # tauri-action 创建 Release + 传产物用(GitHub 自动注入, 无需手配 secret)
+          # tauri-action 创建 Draft Release + 传产物用（GitHub 自动注入，无需手配 secret）
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # macOS sign + notarize
+          # macOS sign + notarize（6 个 APPLE_* secrets，严格隔离在 macOS 步骤）
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          # 应用内自动更新签名(minisign). 这两个 secret 在时, tauri-action 会签名 updater 产物
-          # 并生成 / 上传 latest.json 到 Release(updater 端点指向它). 缺失则只出普通 dmg/exe,
-          # 应用内"下载并安装"会失败回退到"打开下载页"——不影响常规分发.
+          # 应用内自动更新签名（minisign）
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          # Windows 首发不签名(README SmartScreen 区块)
         with:
           projectPath: src-tauri
           args: ${{ matrix.args }}
-          tagName: ${{ github.ref_name }}
-          releaseName: "VibeTerm ${{ github.ref_name }}"
-          releaseDraft: false
-          prerelease: false
-          releaseBody: |
-            ## VibeTerm ${{ github.ref_name }}
+          releaseId: ${{ needs.verify.outputs.release_id }}
 
-            ### Installation
-            - **macOS**: `brew install --cask vibeterm` 或下载 `.dmg`
-            - **Windows**: `scoop install vibeterm` 或下载 NSIS `.exe`(⚠️ 首次安装 SmartScreen 警告,见 README)
+      - name: Tauri build (Windows)
+        if: matrix.platform != 'macos-latest'
+        uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # 仅注入 updater 签名密钥，绝不向 Windows runner 暴露 APPLE_* secrets
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          projectPath: src-tauri
+          args: ${{ matrix.args }}
+          releaseId: ${{ needs.verify.outputs.release_id }}
 
-            ### 隐私 / 网络变更
-            (本版本是否引入新网络请求 — 默认无;若有,在此声明)
+  publish:
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Verify release assets and publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ needs.verify.outputs.release_id }}
+          IS_PRERELEASE: ${{ needs.verify.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          assets="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" --jq '.assets[].name')"
+          echo "Draft release assets for ${GITHUB_REF_NAME} (id=${RELEASE_ID}):"
+          echo "$assets"
 
-            详细 changelog 见 commits 比较。
+          missing=0
+          if ! grep -Eq '\.dmg$' <<< "$assets"; then
+            echo "ERROR: missing macOS .dmg asset" >&2
+            missing=1
+          fi
+          if ! grep -Eq '^latest\.json$' <<< "$assets"; then
+            echo "ERROR: missing latest.json updater manifest" >&2
+            missing=1
+          fi
+          if ! grep -Eq '\.(exe|msi)$' <<< "$assets"; then
+            echo "ERROR: missing Windows installer (.exe/.msi) asset" >&2
+            missing=1
+          fi
+          if [[ "$missing" -ne 0 ]]; then
+            echo "Refusing to publish incomplete draft release ${GITHUB_REF_NAME}" >&2
+            exit 1
+          fi
+
+          make_latest="true"
+          if [[ "${IS_PRERELEASE}" == "true" ]]; then
+            make_latest="false"
+          fi
+          gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
+            -F draft=false \
+            -F prerelease="${IS_PRERELEASE}" \
+            -f make_latest="${make_latest}"
+          echo "Published release ${GITHUB_REF_NAME} (id=${RELEASE_ID}, prerelease=${IS_PRERELEASE}, make_latest=${make_latest})"

@@ -73,8 +73,8 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     manifest = {"sounds": []}
-    total_in = 0
-    total_out = 0
+    total_in = 0.0
+    total_out = 0.0
     failed = []
 
     for sound_id, src_prefix, display, category in SOUND_MAP:
@@ -123,18 +123,23 @@ def main() -> int:
             }
         )
 
-    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
-
     print()
-    print(f"  total {total_in:>7.1f} KB → {total_out:>6.1f} KB  ({100 * total_out / total_in:.1f}%)")
+    if total_in:
+        print(f"  total {total_in:>7.1f} KB → {total_out:>6.1f} KB  ({100 * total_out / total_in:.1f}%)")
+
+    if failed or not manifest["sounds"]:
+        if failed:
+            print(f"  {len(failed)} failed:")
+            for sid, why in failed:
+                print(f"    - {sid}: {why}")
+        else:
+            print("  no sounds produced")
+        print(f"  ✗ refusing to overwrite {manifest_path.relative_to(repo_root)}")
+        return 2
+
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
     print(f"  → {out_dir}")
     print(f"  → {manifest_path.relative_to(repo_root)}")
-    if failed:
-        print()
-        print(f"  {len(failed)} failed:")
-        for sid, why in failed:
-            print(f"    - {sid}: {why}")
-        return 2
     return 0
 
 

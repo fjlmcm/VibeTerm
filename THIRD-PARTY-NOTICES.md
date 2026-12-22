@@ -4,6 +4,58 @@ VibeTerm bundles or derives from the following third-party open-source software.
 
 ---
 
+## MPL-2.0 Source Availability Notice
+
+VibeTerm binaries statically link unmodified upstream Rust crates licensed under the
+**Mozilla Public License 2.0 (MPL-2.0)**. Pursuant to Section 3.2 of the MPL-2.0,
+the corresponding source code for each of these crates is publicly available at their
+respective upstream repositories (exact pinned versions are recorded in
+`src-tauri/Cargo.lock`), and the full text of the MPL-2.0 is available at
+https://www.mozilla.org/en-US/MPL/2.0/.
+
+| Crate(s) | License | Upstream Source |
+|---|---|---|
+| `symphonia`, `symphonia-bundle-mp3`, `symphonia-codec-pcm`, `symphonia-core`, `symphonia-format-riff`, `symphonia-metadata` | MPL-2.0 | https://github.com/pdeljanov/Symphonia |
+| `option-ext` | MPL-2.0 | https://github.com/soc/option-ext |
+| `cssparser`, `cssparser-macros` | MPL-2.0 | https://github.com/servo/rust-cssparser |
+| `dtoa-short` | MPL-2.0 | https://github.com/servo/dtoa-short |
+| `selectors` | MPL-2.0 | https://github.com/servo/stylo |
+
+---
+
+## Direct Runtime Dependencies Summary
+
+### Rust (`src-tauri/`)
+
+| Project / Crate | License | Upstream |
+|---|---|---|
+| `tauri` & official `tauri-plugin-*` (`clipboard-manager`, `dialog`, `notification`, `opener`, `process`, `single-instance`, `updater`) | MIT / Apache-2.0 | https://github.com/tauri-apps/tauri |
+| `portable-pty` | MIT | https://github.com/wezterm/wezterm |
+| `rodio` | MIT / Apache-2.0 | https://github.com/RustAudio/rodio |
+| `tokio` | MIT | https://github.com/tokio-rs/tokio |
+| `serde` / `serde_json` | MIT / Apache-2.0 | https://github.com/serde-rs/serde |
+| `objc2`, `objc2-app-kit`, `objc2-foundation` (macOS) | MIT | https://github.com/madsmtm/objc2 |
+| `window-vibrancy` (macOS) | MIT / Apache-2.0 | https://github.com/tauri-apps/window-vibrancy |
+| `image` | MIT / Apache-2.0 | https://github.com/image-rs/image |
+| `blake3` | CC0-1.0 / Apache-2.0 / Apache-2.0 WITH LLVM-exception | https://github.com/BLAKE3-team/BLAKE3 |
+| `chrono` | MIT / Apache-2.0 | https://github.com/chronotope/chrono |
+| `notify` | CC0-1.0 | https://github.com/notify-rs/notify |
+| `tracing` / `tracing-subscriber` | MIT | https://github.com/tokio-rs/tracing |
+| `thiserror` | MIT / Apache-2.0 | https://github.com/dtolnay/thiserror |
+| `dirs`, `which`, `base64`, `sysinfo` (Windows) | MIT / Apache-2.0 | crates.io |
+
+### Frontend (`web/packages/`)
+
+| Package | License | Upstream |
+|---|---|---|
+| `@xterm/xterm` & `@xterm/addon-*` (`fit`, `search`, `serialize`, `unicode-graphemes`, `web-links`, `webgl`) | MIT | https://github.com/xtermjs/xterm.js |
+| `solid-js` | MIT | https://github.com/solidjs/solid |
+| `lucide-solid` | ISC | https://github.com/lucide-icons/lucide |
+| `@thisbeyond/solid-dnd` | MIT | https://github.com/thisbeyond/solid-dnd |
+| `@tauri-apps/api` & `@tauri-apps/plugin-*` | MIT / Apache-2.0 | https://github.com/tauri-apps/tauri |
+
+---
+
 ## ccusage
 
 VibeTerm's agent usage logic — the 5-hour rolling **block** detection
@@ -43,18 +95,25 @@ version rule in `claude/models.rs` — no external model table is bundled or fet
 
 ---
 
-## Network
+## Network Requests
 
 VibeTerm checks for software updates from **Settings → Update**, and at startup
-when automatic update checks are enabled. Version checks read these endpoints:
+only when the user explicitly enables automatic update checks (`auto_check_updates`,
+off by default). Version checks read this endpoint:
 
 - `https://github.com/fjlmcm/VibeTerm/releases/latest/download/latest.json` — latest app version
 
-These checks go through tauri-plugin-updater (a plain `GET`; the manifest is signature-verified). Downloading and
-installing a signed update requires a user action. No telemetry or user data is
-uploaded, and there is no background polling or automatic installation.
-Agent configuration and session files are only read locally; VibeTerm does not
-write to `~/.claude` or `~/.codex`.
+These checks go through `tauri-plugin-updater` (a plain `GET`; the manifest is
+signature-verified). Downloading and installing a signed update requires an explicit
+user action.
+
+Additionally, the optional **`pr-status`** statusline widget (off by default) invokes
+the local GitHub CLI (`gh pr view`) to display pull-request status for the active
+repository **only** when explicitly enabled by the user in statusline settings.
+
+No telemetry or user data is uploaded, and there is no hidden background polling or
+automatic installation. Agent configuration and session files are only read locally;
+VibeTerm does not write to `~/.claude` or `~/.codex`.
 
 ---
 
@@ -70,8 +129,9 @@ approach only; no third-party code is redistributed:
 - **CodexBar** — provider fallback-chain design
 - **ccstatusline** — status bar widget design
 
-## Assets
+## Assets & Fonts
 
-- **JetBrains Mono** — UI / terminal monospace font (SIL Open Font License 1.1)
+- **JetBrains Mono** — referenced only as a system font fallback in the desktop app (not bundled in the application binary)
+- **`@fontsource-variable/geist` & `@fontsource-variable/geist-mono`** — bundled in the landing site (`site/`) for display and monospace typography (SIL Open Font License 1.1)
 - **Notification sounds** — sourced from **Pixabay** (Pixabay Content License)
 - **Color themes** — Gruvbox, Nord, Tokyo Night, Catppuccin, Solarized and others; ANSI palettes credit their respective authors

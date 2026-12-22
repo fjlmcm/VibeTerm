@@ -10,16 +10,16 @@ VibeTerm 的底线:agent 状态只能**纯嗅探 + 只读文件监听**。任何
   `tempfile` + `persist` 到这些路径;追加 settings.json / hooks.json / config.toml)。
 - 安装 / 写入 agent hook 的任何逻辑(关键词:`hook_install`、`install_hook`、`settings.json` 写、
   `claude-wrapper`、PATH 前置同名 wrapper、`hooks setup`)。agent hook 层已被彻底删除,**不要复活**。
-- 起常驻后台 server(HTTP/socket)用于接收 agent 上报。注意:本仓**没有**任何 agent hook server;
-  既有 `tiny_http` 仅历史遗留语境,新代码不得新增监听端口的常驻服务。
-- 启动期或定时器里**自动**发起网络请求(后台轮询、遥测、自动检查更新)。
+- 起常驻后台 server(HTTP/socket)用于接收 agent 上报。本仓不得新增任何监听端口的常驻服务。
+- 默认开启的启动期或定时器后台联网(后台遥测、默认开启的自动更新检查、未经用户显式启用的远端查询)。
 
 ## 允许(不要误报)
 
 - **只读**监听 `~/.claude/projects`、`~/.codex/sessions`、`~/.claude/usage_cache.json`
   (notify watcher / read_to_string)。这是核心机制,合法。
-- **仅用户手动点击**时联网:更新检查、模型价格更新、应用内更新下载安装、PR 状态查询(默认关)。
-  判据:调用点必须由前端用户操作触发,绝无启动期 / interval / setup 自动调用。
+- **用户主动触发或显式开启**的只读联网:
+  - 手动点击检查更新 / 应用内更新下载安装,或用户在设置中主动开启 `auto_check_updates`(默认关闭,仅 GET `latest.json` 比对版本号)。
+  - 可选状态栏 `pr-status` widget(默认关闭):仅当用户在状态栏配置中显式启用该 widget 时,调用本机 `gh pr view` 查询当前分支 PR 状态。
 - 落 VibeTerm 自己的配置目录(`~/Library/Application Support/VibeTerm` / `config_dir()`)。
 
 ## 审查动作

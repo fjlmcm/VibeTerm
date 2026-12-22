@@ -5,12 +5,12 @@
 一处 bump,同步 tauri.conf.json + Cargo workspace + 官网 site.ts。
 
 用法:
-  python scripts/bump-version.py            # patch: 0.3.0 -> 0.3.1
-  python scripts/bump-version.py minor      #        0.3.0 -> 0.4.0
-  python scripts/bump-version.py major      #        0.3.0 -> 1.0.0
-  python scripts/bump-version.py 0.5.2      # 设为具体版本
+  python3 scripts/bump-version.py            # patch: 0.3.0 -> 0.3.1
+  python3 scripts/bump-version.py minor      #        0.3.0 -> 0.4.0
+  python3 scripts/bump-version.py major      #        0.3.0 -> 1.0.0
+  python3 scripts/bump-version.py 0.5.2      # 设为具体版本
 
-bump 后记得跑 `cargo check`(更新 Cargo.lock)+ `pnpm install`(更新 pnpm-lock)再提交。
+bump 后记得跑 `(cd src-tauri && cargo check)`(更新 Cargo.lock)再提交。
 打 tag 发版: git tag vX.Y.Z && git push origin vX.Y.Z
 """
 import json
@@ -62,11 +62,27 @@ def set_json_version(rel: str, new: str) -> None:
 def set_cargo_version(new: str) -> None:
     p = ROOT / CARGO_TOML
     s = p.read_text(encoding="utf-8")
-    # 只改行首 `version = "x.y.z"`(= [workspace.package] 的版本),
-    # 不碰依赖的 `tauri = { version = "2" }` / 多行依赖里的 `version = "6"`
-    s2, n = re.subn(r'(?m)^version = "[^"]*"', f'version = "{new}"', s, count=1)
+
+    # 仅在 [workspace.package] 段内替换 version = "..."，不误改其他段
+    def repl(m: re.Match[str]) -> str:
+        body, replaced = re.subn(
+            r'(?m)^(version\s*=\s*)"[^"]*"',
+            rf'\1"{new}"',
+            m.group(2),
+            count=1,
+        )
+        if replaced == 0:
+            raise SystemExit(f"✗ 没在 {CARGO_TOML} 的 [workspace.package] 找到 version 字段")
+        return m.group(1) + body
+
+    s2, n = re.subn(
+        r'(?ms)^(\[workspace\.package\]\r?\n)(.*?)(?=^\[|\Z)',
+        repl,
+        s,
+        count=1,
+    )
     if n == 0:
-        raise SystemExit(f"✗ 没在 {CARGO_TOML} 找到 workspace version")
+        raise SystemExit(f"✗ 没在 {CARGO_TOML} 找到 [workspace.package] 段")
     p.write_text(s2, encoding="utf-8")
 
 
@@ -81,11 +97,12 @@ def main() -> None:
     site_ts = ROOT / "site/src/lib/site.ts"
     sts = site_ts.read_text(encoding="utf-8")
     sts2, n = re.subn(r"(export const VERSION = ')[^']*(')", rf"\g<1>{new}\g<2>", sts)
-    if n:
-        site_ts.write_text(sts2, encoding="utf-8")
+    if n == 0:
+        raise SystemExit("✗ 没在 site/src/lib/site.ts 找到 VERSION 常量")
+    site_ts.write_text(sts2, encoding="utf-8")
     print(f"version: {cur} -> {new}")
     print("已同步:", ", ".join(JSON_FILES + [CARGO_TOML, "site/src/lib/site.ts"]))
-    print("下一步: cargo check(更新 Cargo.lock) + pnpm install(更新 pnpm-lock),然后提交。")
+    print("下一步: (cd src-tauri && cargo check)(更新 Cargo.lock),然后提交。")
 
 
 if __name__ == "__main__":

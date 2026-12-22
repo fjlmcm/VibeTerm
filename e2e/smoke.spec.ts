@@ -1,51 +1,223 @@
-// P0 smoke flows(architecture §I4)
+// P0 smoke flows & regression tests (architecture §I4)
 //
 // 假定:VibeTerm dev server 已启动在 http://localhost:1420
 // 这些测试在 vanilla browser 跑 Web 层(Tauri runtime 由 mock 替代) —
-// 主要看 UI 装配、键盘路径、组件可见性。
+// 主要看 UI 装配、键盘路径、组件可见性、IPC 契约一致性与无未捕获异常。
 
 import { test, expect, type Page } from "@playwright/test";
 
-/** Tauri runtime mock —— 必须 stub event channel,否则 onMount 中第一个 listen() 卡死。
- * 同时给 invoke 一些合理的默认返回,避免组件解构 undefined 报错。 */
+const MAC_UA =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+interface MockWindow extends Window {
+  __TAURI_INTERNALS__?: {
+    invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+    transformCallback: (cb: (...args: unknown[]) => unknown, once?: boolean) => number;
+    unregisterCallback?: (id: number) => void;
+    metadata: {
+      currentWindow: { label: string };
+      currentWebview: { label: string; windowLabel: string };
+    };
+  };
+  __TAURI_EVENT_PLUGIN_INTERNALS__?: {
+    unregisterListener: (event: string, eventId: number) => void;
+  };
+  __emitTauriEvent__?: (event: string, payload: unknown) => void;
+  __ptyWrites__?: number[][];
+  __ptyResizes__?: [number, number][];
+  __resizeInflight__?: boolean;
+  __resizeOverlaps__?: number;
+  __clipboardWrites__?: string[];
+  __pasteCalls__?: number;
+  __webglLoseContextCalls__?: number;
+}
+
+const pageErrors = new WeakMap<Page, string[]>();
+
+function attachErrorCollectors(page: Page) {
+  const errors: string[] = [];
+  pageErrors.set(page, errors);
+  page.on("pageerror", (err) => {
+    errors.push(`pageerror: ${err.stack ?? err.message}`);
+  });
+  page.on("console", (msg) => {
+    if (msg.type() === "error") {
+      errors.push(`console.error: ${msg.text()}`);
+    }
+  });
+}
+
+/** Tauri runtime mock —— 严格匹配 @vibeterm/ipc-types 生成契约，并模拟事件总线与 unlisten。 */
 async function installTauriMock(page: Page) {
   await page.addInitScript(() => {
-    let nextId = 1;
+    let nextEventId = 1;
+    let nextCallbackId = 1;
+    let nextTermId = 1;
+    const callbacks = new Map<number, (...args: unknown[]) => unknown>();
+    const listeners = new Map<number, { event: string; cb: (...args: unknown[]) => unknown }>();
+
     const fakeTheme = {
+      schema_version: 1,
       id: "vibe",
       name: "Vibe",
-      app: { bg: "#000", text: "#fff", border: "#333", surface: "#111" },
-      terminal: { background: "#000", foreground: "#fff", cursor: "#fff" },
-      status: { running: "#5a5", waiting: "#fa0", idle: "#888" },
-    };
-    const defaults: Record<string, unknown> = {
-      get_config: { active_theme: "vibe", language: "zh-CN" },
-      get_theme: fakeTheme,
-      list_tasks: [],
-      detect_ai_clis: [
-        { name: "claude", installed: false },
-        { name: "codex", installed: false },
-        { name: "aider", installed: false },
-      ],
-      list_themes: [fakeTheme],
-      // 真实 IPC 返回 KeybindingsFile{bindings},不是裸数组 —— 裸数组会让
-      // dispatcher 的 kb.bindings 不可迭代,键盘路径全灭。只 stub 用到的两条。
-      get_keybindings: {
-        bindings: [
-          { command: "command_palette", keys: "Mod+K" },
-          { command: "open_settings", keys: "Mod+," },
-        ],
+      appearance: "dark",
+      author: "VibeTerm",
+      shell: {
+        background: "#0d0e14",
+        surface: "#161821",
+        border: "#252836",
+        text_primary: "#e6e8ed",
+        text_secondary: "#8b91a3",
+        accent: "#7c9cff",
+        accent_subtle: "#3e4a7a",
+        status_running: "#7cb3ff",
+        status_waiting: "#ffb86c",
+        status_idle: "#525569",
       },
-      get_env: {},
-      get_prompts: [],
+      terminal: {
+        background: "#0d0e14",
+        foreground: "#e6e8ed",
+        cursor: "#7c9cff",
+        selection_bg: "#2a3050",
+        black: "#1a1c25",
+        red: "#ff6b81",
+        green: "#9eea6a",
+        yellow: "#ffd866",
+        blue: "#7c9cff",
+        magenta: "#c792ea",
+        cyan: "#62d6e8",
+        white: "#cfd2da",
+        bright_black: "#3a3d4a",
+        bright_red: "#ff7b91",
+        bright_green: "#aeea7a",
+        bright_yellow: "#ffe276",
+        bright_blue: "#8cacff",
+        bright_magenta: "#d7a2fa",
+        bright_cyan: "#72e6f8",
+        bright_white: "#e6e8ed",
+      },
     };
-    (window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {
-      invoke: (cmd: string) => {
-        if (cmd && cmd.startsWith("plugin:event|")) return Promise.resolve(nextId++);
+
+    const defaultKeybindings = {
+      schema_version: 1,
+      bindings: [
+        { command: "command_palette", keys: "Mod+K", when: null },
+        { command: "open_settings", keys: "Mod+,", when: null },
+        { command: "new_task", keys: "Mod+N", when: null },
+        { command: "prompt_picker", keys: "DoubleTap+Mod", when: null },
+      ],
+    };
+
+    const defaults: Record<string, unknown> = {
+      get_config: {
+        schema_version: 1,
+        active_theme: "vibe",
+        shell_integration: true,
+        auto_check_updates: false,
+      },
+      get_theme: fakeTheme,
+      list_themes: [fakeTheme],
+      list_tasks: [],
+      get_active_task: null,
+      detect_ai_clis: [
+        { name: "claude", installed: false, path: null },
+        { name: "codex", installed: false, path: null },
+        { name: "aider", installed: false, path: null },
+      ],
+      get_keybindings: defaultKeybindings,
+      get_default_keybindings: defaultKeybindings,
+      get_env_file: {
+        schema_version: 1,
+        env: {},
+        proxy: null,
+        clipboard_images: null,
+      },
+      get_prompts: { schema_version: 1, prompts: [] },
+      get_actions: { schema_version: 1, actions: [] },
+      list_layouts: [],
+      load_scrollback: {},
+      save_scrollback: null,
+      notify_permission: "granted",
+      request_notify_permission: "granted",
+      get_notify_prefs: {
+        schema_version: 1,
+        enabled: true,
+        events: {
+          waiting_input: { enabled: true, sound: null },
+          done: { enabled: true, sound: null },
+        },
+        quiet_hours: { enabled: false, start: "22:00", end: "08:00" },
+        notify_focused_other_task: true,
+        dock_badge_unseen: true,
+        persistent_unseen_sound: false,
+        persistent_remind_secs: 30,
+      },
+      get_statusline_config: {
+        schema_version: 2,
+        use_theme_colors: true,
+        profiles: {
+          default: {
+            display_name: "Terminal",
+            items: ["current-dir", "git-branch"],
+          },
+        },
+      },
+      list_builtin_sounds: [],
+      get_clipboard_images_dir: "/tmp/vibeterm-clipboard-images",
+      terminal_size: [24, 80],
+      get_terminal_cwd: null,
+      detect_agent_for_terminal: null,
+      get_claude_usage_cache: null,
+      get_claude_session: null,
+      get_codex_session: null,
+      get_claude_plan: null,
+      get_claude_tokens_today: 0,
+      git_diff: { source: "unstaged", base: null, raw: "", truncated: false },
+    };
+
+    const w = window as MockWindow;
+    w.__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+      unregisterListener: (_event: string, eventId: number) => {
+        listeners.delete(eventId);
+      },
+    };
+    w.__emitTauriEvent__ = (event: string, payload: unknown) => {
+      for (const [id, entry] of listeners.entries()) {
+        if (entry.event === event) {
+          entry.cb({ event, id, payload });
+        }
+      }
+    };
+    w.__TAURI_INTERNALS__ = {
+      invoke: (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === "plugin:event|listen") {
+          const eventId = nextEventId++;
+          const event = String(args?.event ?? "");
+          const handlerId = args?.handler;
+          const cb = typeof handlerId === "number" ? callbacks.get(handlerId) : undefined;
+          if (cb) listeners.set(eventId, { event, cb });
+          return Promise.resolve(eventId);
+        }
+        if (cmd === "plugin:event|unlisten") {
+          const eventId = Number(args?.eventId ?? 0);
+          listeners.delete(eventId);
+          return Promise.resolve(null);
+        }
+        if (cmd && cmd.startsWith("plugin:event|")) return Promise.resolve(nextEventId++);
+        if (cmd === "spawn_terminal_in_task") {
+          return Promise.resolve({ terminal_id: nextTermId++, sink_id: null });
+        }
         if (cmd in defaults) return Promise.resolve(defaults[cmd]);
         return Promise.resolve(null);
       },
-      transformCallback: (cb: unknown) => cb,
+      transformCallback: (cb: (...args: unknown[]) => unknown) => {
+        const cid = nextCallbackId++;
+        callbacks.set(cid, cb);
+        return cid;
+      },
+      unregisterCallback: (id: number) => {
+        callbacks.delete(id);
+      },
       // @tauri-apps/api 2.11+ 的 getCurrentWindow/getCurrentWebview 同步读这里,
       // 缺了会在 Titlebar mount 时直接抛 TypeError 整页白屏。
       metadata: {
@@ -56,84 +228,20 @@ async function installTauriMock(page: Page) {
   });
 }
 
-test.describe("VibeTerm Web Smoke", () => {
-  test.beforeEach(async ({ page }) => {
-    await installTauriMock(page);
-  });
-
-  test("main 窗口加载 + header 显示 VibeTerm", async ({ page }) => {
-    await page.goto("/");
-    await expect(page.locator("strong", { hasText: "VibeTerm" })).toBeVisible({
-      timeout: 5000,
-    });
-  });
-
-  test("Cmd+K 打开命令面板,Esc 关闭", async ({ page }) => {
-    await page.goto("/");
-    await expect(page.locator("strong", { hasText: "VibeTerm" })).toBeVisible();
-    const input = page.locator('[data-testid="palette-input"]');
-    // header 可见 ≠ 全局 keydown 监听已注册(onMount 里一串 await 之后才 addEventListener),
-    // 单次按键会与启动竞态 → 按键+断言整体重试,直到监听就位。
-    await expect(async () => {
-      await page.keyboard.press("Control+k");
-      await expect(input).toBeVisible({ timeout: 300 });
-    }).toPass({ timeout: 5000 });
-    await expect(input).toBeFocused();
-    await expect(page.getByTestId("palette-item-cmd:open-stats")).toHaveCount(0);
-    await page.keyboard.press("Escape");
-    await expect(input).toBeHidden({ timeout: 2000 });
-  });
-
-  test("Cmd+, 打开设置面板", async ({ page }) => {
-    await page.goto("/");
-    await expect(page.locator("strong", { hasText: "VibeTerm" })).toBeVisible();
-    // Settings 组件应该出现 — 用一个能区分的稳定 marker
-    // (Settings 顶部有标题 link / 主题选择网格)
-    const settingsRoot = page.locator('[data-testid="settings-panel"]');
-    // 同上:与全局 keydown 监听注册竞态,按键+断言整体重试
-    await expect(async () => {
-      await page.keyboard.press("Control+,");
-      await expect(settingsRoot).toBeVisible({ timeout: 300 });
-    }).toPass({ timeout: 5000 });
-  });
-
-  test("空任务态:显示 'create a task' 提示", async ({ page }) => {
-    await page.goto("/");
-    // empty state 文案(中英文都接受)
-    await expect(page.locator("main")).toContainText(/create a task|创建任务|新建任务/i, {
-      timeout: 5000,
-    });
-  });
-
-  test("浮窗 entry 加载 + header 显示任务名", async ({ page }) => {
-    await page.goto("/floating.html?taskId=0");
-    await expect(page.locator("header")).toBeVisible({ timeout: 5000 });
-  });
-
-  test("AI CLI banner:全部未装时出现", async ({ page }) => {
-    await page.goto("/");
-    // 三个 CLI 全 not installed,banner 应该出现
-    // 文案含 "CLI" 或 "AI"(中英日都有)
-    const banner = page.locator('[data-testid="cli-banner"]');
-    await expect(banner).toBeVisible({ timeout: 3000 });
-  });
-
-  // ===== IME / resize 路径(终端)=====
-  // 需要一个 spawn 成功的终端:stub list_tasks + spawn_terminal_in_task,
-  // 把 write_pty 的字节捕获到 window.__ptyWrites__、resize_pty 捕获到
-  // window.__ptyResizes__ 供断言。resize_pty 人为延迟 30ms resolve 并记录
-  // in-flight 重叠次数(__resizeOverlaps__):前端串行化正确时恒为 0。
-  const installTerminalWithPtyCapture = async (page: Page) => {
-    await page.addInitScript(() => {
-      const w = window as Window & {
-        __TAURI_INTERNALS__?: {
-          invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
-        };
-        __ptyWrites__?: number[][];
-        __ptyResizes__?: [number, number][];
-        __resizeInflight__?: boolean;
-        __resizeOverlaps__?: number;
-      };
+// ===== 终端 PTY / 剪贴板捕获辅助 =====
+// stub list_tasks + spawn_terminal_in_task,
+// 把 write_pty 的字节捕获到 window.__ptyWrites__、resize_pty 捕获到
+// window.__ptyResizes__ 供断言。resize_pty 人为延迟 30ms resolve 并记录
+// in-flight 重叠次数(__resizeOverlaps__):前端串行化正确时恒为 0。
+async function installTerminalWithPtyCapture(
+  page: Page,
+  opts?: { taskName?: string; cwd?: string | null },
+) {
+  const taskName = opts?.taskName ?? "ime";
+  const cwd = opts?.cwd ?? null;
+  await page.addInitScript(
+    ({ name, taskCwd }) => {
+      const w = window as MockWindow;
       w.__ptyWrites__ = [];
       w.__ptyResizes__ = [];
       w.__resizeInflight__ = false;
@@ -145,9 +253,8 @@ test.describe("VibeTerm Web Smoke", () => {
           return Promise.resolve([
             {
               id: 1,
-              name: "ime",
-              cwd: null,
-              pinned: false,
+              name,
+              cwd: taskCwd,
               status: "idle",
               terminal_ids: [],
               location: { kind: "MainWorkspace" },
@@ -176,30 +283,151 @@ test.describe("VibeTerm Web Smoke", () => {
         }
         return orig(cmd, args);
       };
-    });
-  };
+    },
+    { name: taskName, taskCwd: cwd },
+  );
+}
 
-  const decodedPtyWrites = (page: Page) =>
-    page.evaluate(() => {
-      const writes = (window as Window & { __ptyWrites__?: number[][] }).__ptyWrites__ ?? [];
-      return writes.map((w) => new TextDecoder().decode(Uint8Array.from(w))).join("");
+async function installClipboardMock(page: Page, pasteText = "pasted-from-clipboard") {
+  await page.addInitScript((text) => {
+    const w = window as MockWindow;
+    w.__clipboardWrites__ = [];
+    w.__pasteCalls__ = 0;
+    const orig = w.__TAURI_INTERNALS__!.invoke;
+    w.__TAURI_INTERNALS__!.invoke = (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "write_clipboard_text") {
+        w.__clipboardWrites__!.push(args!.text as string);
+        return Promise.resolve(null);
+      }
+      if (cmd === "paste_clipboard") {
+        w.__pasteCalls__ = (w.__pasteCalls__ ?? 0) + 1;
+        return Promise.resolve({ kind: "text", text });
+      }
+      return orig(cmd, args);
+    };
+  }, pasteText);
+}
+
+const decodedPtyWrites = (page: Page) =>
+  page.evaluate(() => {
+    const writes = (window as MockWindow).__ptyWrites__ ?? [];
+    return writes.map((w) => new TextDecoder().decode(Uint8Array.from(w))).join("");
+  });
+
+test.describe("VibeTerm Web Smoke", () => {
+  test.beforeEach(async ({ page }) => {
+    attachErrorCollectors(page);
+    await installTauriMock(page);
+  });
+
+  test.afterEach(async ({ page }) => {
+    expect(pageErrors.get(page) ?? [], "unexpected pageerror or console.error").toEqual([]);
+  });
+
+  test("main 窗口加载 + header 显示 VibeTerm", async ({ page }) => {
+    await page.goto("/");
+    await expect(page.locator("strong", { hasText: "VibeTerm" })).toBeVisible({
+      timeout: 5000,
     });
+  });
+
+  test("Cmd+K 打开命令面板,Esc 关闭", async ({ page }) => {
+    await page.goto("/");
+    await expect(page.locator("strong", { hasText: "VibeTerm" })).toBeVisible();
+    const input = page.locator('[data-testid="palette-input"]');
+    // header 可见 ≠ 全局 keydown 监听已注册(onMount 里一串 await 之后才 addEventListener),
+    // 单次按键会与启动竞态 → 按键+断言整体重试,直到监听就位。
+    await expect(async () => {
+      await page.keyboard.press("Control+k");
+      await expect(input).toBeVisible({ timeout: 300 });
+    }).toPass({ timeout: 5000 });
+    await expect(input).toBeFocused();
+    await expect(page.getByTestId("palette-item-cmd:open-stats")).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await expect(input).toBeHidden({ timeout: 2000 });
+  });
+
+  test("Cmd+, 打开设置面板", async ({ page }) => {
+    await page.goto("/");
+    await expect(page.locator("strong", { hasText: "VibeTerm" })).toBeVisible();
+    const settingsRoot = page.locator('[data-testid="settings-panel"]');
+    await expect(async () => {
+      await page.keyboard.press("Control+,");
+      await expect(settingsRoot).toBeVisible({ timeout: 300 });
+    }).toPass({ timeout: 5000 });
+  });
+
+  test("空任务态:显示 'create a task' 提示", async ({ page }) => {
+    await page.goto("/");
+    await expect(page.locator("main")).toContainText(/create a task|创建任务|新建任务/i, {
+      timeout: 5000,
+    });
+  });
+
+  test("浮窗 entry 加载 + header 显示任务名与挂载终端", async ({ page }) => {
+    await page.addInitScript(() => {
+      const internals = (window as MockWindow).__TAURI_INTERNALS__!;
+      const orig = internals.invoke;
+      internals.invoke = (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === "list_tasks") {
+          return Promise.resolve([
+            {
+              id: 1,
+              name: "float-task",
+              cwd: "/tmp/float",
+              status: "running",
+              terminal_ids: [1],
+              location: { kind: "Floating", label: "floating-1" },
+              split_tree: { kind: "leaf", slot_id: 0 },
+              notify_muted: false,
+            },
+          ]);
+        }
+        if (cmd === "spawn_terminal_in_task") {
+          return Promise.resolve({ terminal_id: 1, sink_id: 42 });
+        }
+        return orig(cmd, args);
+      };
+    });
+    await page.goto("/floating.html?taskId=1");
+    const header = page.locator('[data-testid="floating-header"]');
+    await expect(header).toBeVisible({ timeout: 5000 });
+    await expect(header).toContainText("float-task");
+    await page.locator('[data-terminal-id="1"]').waitFor({ state: "attached", timeout: 10_000 });
+  });
+
+  test("AI CLI banner:全部未装时出现", async ({ page }) => {
+    await page.goto("/");
+    const banner = page.locator('[data-testid="cli-banner"]');
+    await expect(banner).toBeVisible({ timeout: 3000 });
+  });
+
+  test("普通键盘输入:page.keyboard.type('Hello World') 单次到达 PTY(无空格或大写双发)", async ({
+    page,
+  }) => {
+    // P0-2 回归:非 IME 普通按键也会触发 input(insertText)。onHostInputCapture 若未限定
+    // 仅处理 IME keyCode 229 直提交路径,会把普通空格与大写字母双发到 PTY。
+    await installTerminalWithPtyCapture(page);
+    await page.goto("/");
+    await page.locator('[data-terminal-id="1"]').waitFor({ state: "attached", timeout: 10_000 });
+    await page.locator(".xterm-helper-textarea").focus();
+    await page.keyboard.type("Hello World");
+    await expect(async () => {
+      expect(await decodedPtyWrites(page)).toBe("Hello World");
+    }).toPass({ timeout: 3000 });
+    await page.waitForTimeout(200);
+    expect(await decodedPtyWrites(page)).toBe("Hello World");
+  });
 
   test("IME:全角标点直提交(keydown 229 + insertText,无 composition)一次到达 PTY", async ({
     page,
   }) => {
-    // 回归:macOS 中文输入法 shift+标点(《》?:等)WebKit 只派发 keydown(keyCode=229)
-    // + input(insertText),没有 composition 事件。customKeyEventHandler 若无条件拦 229,
-    // xterm CompositionHelper._handleAnyTextareaChanges 的 textarea 差分路径被切断,
-    // 字符滞留 textarea → 表现为"要连按两次才出一个"。上游同族:xtermjs #3070/#5374。
     await installTerminalWithPtyCapture(page);
     await page.goto("/");
-    // data-terminal-id 由 spawn 成功后 setHostAttrs 设置 = onData 已绑定
     await page.locator('[data-terminal-id="1"]').waitFor({ state: "attached", timeout: 10_000 });
     await page.evaluate(() => {
       const ta = document.querySelector(".xterm-helper-textarea") as HTMLTextAreaElement;
       ta.focus();
-      // WebKit 序列:IME 吞键 → keydown keyCode=229(isComposing=false) → insertText
       const kd = new KeyboardEvent("keydown", { key: "Process", bubbles: true, cancelable: true });
       Object.defineProperty(kd, "keyCode", { get: () => 229 });
       ta.dispatchEvent(kd);
@@ -214,17 +442,11 @@ test.describe("VibeTerm Web Smoke", () => {
     await expect(async () => {
       expect(await decodedPtyWrites(page)).toContain("《");
     }).toPass({ timeout: 3000 });
-    // 恰好一次 —— 组件直送与 xterm 原生路径不得双发
     const once = await decodedPtyWrites(page);
     expect(once.split("《").length - 1).toBe(1);
   });
 
   test("IME:第三方输入法异步 insertText(keydown 后延迟落值)不丢字符", async ({ page }) => {
-    // 回归:微信/豆包/搜狗等 IME 对每个键报 keyCode 229,insertText 经输入法进程
-    // IPC **异步**落进 textarea,晚于 xterm CompositionHelper 在 keydown 时安排的
-    // setTimeout(0) 差分窗口 → 差分扑空,字符滞后一拍,总被下一次按键带出,
-    // 表现为"连按两次出一个"(上游同族:xtermjs #5887)。v1.1.4 的差分方案对此无效;
-    // 现实现改为 input 事件驱动直送,与落值时机无关。
     await installTerminalWithPtyCapture(page);
     await page.goto("/");
     await page.locator('[data-terminal-id="1"]').waitFor({ state: "attached", timeout: 10_000 });
@@ -234,7 +456,6 @@ test.describe("VibeTerm Web Smoke", () => {
       const kd = new KeyboardEvent("keydown", { key: "Process", bubbles: true, cancelable: true });
       Object.defineProperty(kd, "keyCode", { get: () => 229 });
       ta.dispatchEvent(kd);
-      // 模拟 IME 进程往返:字符在 keydown 同步链与 setTimeout(0) 差分窗口之后才落值
       await new Promise((r) => setTimeout(r, 30));
       ta.value += "！";
       ta.dispatchEvent(
@@ -252,13 +473,6 @@ test.describe("VibeTerm Web Smoke", () => {
   });
 
   test("IME:insertText 落在 keyup 之后(快速连敲)不双发", async ({ page }) => {
-    // 回归(v1.1.5 双发实锤):连续快敲时 IME 进程 IPC 延迟超过按键持续时间,
-    // insertText 落 textarea 时 keyup 已发生 → xterm._keyUp 已把 _keyDownSeen 清 false
-    // → xterm 原生 _inputEvent(textarea capture 监听)条件 `!_keyDownSeen` 命中,
-    // 它 triggerDataEvent 发一次;其后的 cancel(ev) 因 cancelEvents 默认 false
-    // **并不 preventDefault** → 组件的直送监听 defaultPrevented 防线扑空,再发一次
-    // → 敲一次出两个(，。/ 空格 全中招)。修法:hostEl capture 抢在 xterm 之前
-    // 截走非合成 insertText 并 stopPropagation,路径唯一化。
     await installTerminalWithPtyCapture(page);
     await page.goto("/");
     await page.locator('[data-terminal-id="1"]').waitFor({ state: "attached", timeout: 10_000 });
@@ -271,7 +485,6 @@ test.describe("VibeTerm Web Smoke", () => {
       const ku = new KeyboardEvent("keyup", { key: "Process", bubbles: true, cancelable: true });
       Object.defineProperty(ku, "keyCode", { get: () => 229 });
       ta.dispatchEvent(ku);
-      // IME IPC 往返晚于 keyup —— 快速连敲的真实时序
       await new Promise((r) => setTimeout(r, 30));
       ta.value += "。";
       ta.dispatchEvent(
@@ -281,15 +494,12 @@ test.describe("VibeTerm Web Smoke", () => {
     await expect(async () => {
       expect(await decodedPtyWrites(page)).toContain("。");
     }).toPass({ timeout: 3000 });
-    // 静置片刻确认没有第二份迟到的重复
     await page.waitForTimeout(300);
     const once = await decodedPtyWrites(page);
     expect(once.split("。").length - 1).toBe(1);
   });
 
   test("IME:composition 期间 Enter 不漏进 PTY,选词文本原子上屏", async ({ page }) => {
-    // 守护既有修复:WKWebView 合成期间 Enter/选词键的 keydown 常不带 isComposing/229
-    // 标记,靠组件自维护的 composing 标志拦截(claude-code#1547 同症)。
     await installTerminalWithPtyCapture(page);
     await page.goto("/");
     await page.locator('[data-terminal-id="1"]').waitFor({ state: "attached", timeout: 10_000 });
@@ -297,11 +507,9 @@ test.describe("VibeTerm Web Smoke", () => {
       const ta = document.querySelector(".xterm-helper-textarea") as HTMLTextAreaElement;
       ta.focus();
       ta.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
-      // 合成期间的 Enter:WKWebView 可能不带 isComposing 标记 → 只能靠 composing 标志拦
       const kd = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
       Object.defineProperty(kd, "keyCode", { get: () => 13 });
       ta.dispatchEvent(kd);
-      // IME 提交 "你好"
       ta.value += "你好";
       ta.dispatchEvent(new CompositionEvent("compositionend", { data: "你好", bubbles: true }));
       ta.dispatchEvent(
@@ -322,12 +530,6 @@ test.describe("VibeTerm Web Smoke", () => {
   test("IME:标点键提交合成(compositionend 同一拍紧跟 insertText)中文与标点各到达一次", async ({
     page,
   }) => {
-    // 拼音 "zhongwen," —— 逗号键既提交 "中文" 又输入 ","。WebKit 在同一事件链里派发
-    // compositionend + insertFromComposition + keydown 229 + insertText ","。
-    // xterm CompositionHelper 要到 setTimeout(0) 才读 textarea.value.substring(start) 提交
-    // 合成文本,并且**设计上**会把合成后追加的字符一起带出("pick up any characters after
-    // the composition")。组件在这一拍里若直送 "," 并清空 value → 中文丢;若直送但不清空 →
-    // "," 被 xterm 再带出一次 → 双发。正确做法是这一拍内完全交给 xterm 的 timer。
     await installTerminalWithPtyCapture(page);
     await page.goto("/");
     await page.locator('[data-terminal-id="1"]').waitFor({ state: "attached", timeout: 10_000 });
@@ -346,7 +548,6 @@ test.describe("VibeTerm Web Smoke", () => {
           composed: true,
         }),
       );
-      // 同一拍:提交键本身的 229 keydown + 直提交标点
       const kd = new KeyboardEvent("keydown", { key: "Process", bubbles: true, cancelable: true });
       Object.defineProperty(kd, "keyCode", { get: () => 229 });
       ta.dispatchEvent(kd);
@@ -368,7 +569,9 @@ test.describe("VibeTerm Web Smoke", () => {
     expect(all).toContain("中文,");
   });
 
-  test("Shift+Enter:普通模式发 ESC+CR (\\x1b\\r),Kitty 协议开启后原生发 CSI 13;2u", async ({ page }) => {
+  test("Shift+Enter:普通模式发 ESC+CR (\\x1b\\r),Kitty 协议开启后原生发 CSI 13;2u", async ({
+    page,
+  }) => {
     await installTerminalWithPtyCapture(page);
     await page.goto("/");
     await page.locator('[data-terminal-id="1"]').waitFor({ state: "attached", timeout: 10_000 });
@@ -377,21 +580,31 @@ test.describe("VibeTerm Web Smoke", () => {
         const ta = document.querySelector(".xterm-helper-textarea") as HTMLTextAreaElement;
         ta.focus();
         ta.dispatchEvent(
-          new KeyboardEvent("keydown", { key: "Enter", code: "Enter", shiftKey: true, bubbles: true, cancelable: true }),
+          new KeyboardEvent("keydown", {
+            key: "Enter",
+            code: "Enter",
+            shiftKey: true,
+            bubbles: true,
+            cancelable: true,
+          }),
         );
         ta.dispatchEvent(
-          new KeyboardEvent("keyup", { key: "Enter", code: "Enter", shiftKey: true, bubbles: true, cancelable: true }),
+          new KeyboardEvent("keyup", {
+            key: "Enter",
+            code: "Enter",
+            shiftKey: true,
+            bubbles: true,
+            cancelable: true,
+          }),
         );
       });
-    // 1. 普通模式 → \x1b\r
     await pressShiftEnter();
     await expect(async () => {
       expect(await decodedPtyWrites(page)).toBe("\x1b\r");
     }).toPass({ timeout: 3000 });
 
-    // 2. TUI 开启 Kitty Keyboard Protocol (CSI > 1 u) → xterm 6.1 原生发送 \x1b[13;2u
     await page.evaluate(async () => {
-      const w = window as Window & { __ptyWrites__?: number[][] };
+      const w = window as MockWindow;
       w.__ptyWrites__!.length = 0;
       const host = document.querySelector('[data-terminal-id="1"]') as HTMLElement & {
         __vibeterm_term__: { write: (s: string, cb?: () => void) => void };
@@ -403,9 +616,8 @@ test.describe("VibeTerm Web Smoke", () => {
       expect(await decodedPtyWrites(page)).toBe("\x1b[13;2u");
     }).toPass({ timeout: 3000 });
 
-    // 3. TUI 退出 Kitty 协议 (CSI < u) → 恢复发 \x1b\r
     await page.evaluate(async () => {
-      const w = window as Window & { __ptyWrites__?: number[][] };
+      const w = window as MockWindow;
       w.__ptyWrites__!.length = 0;
       const host = document.querySelector('[data-terminal-id="1"]') as HTMLElement & {
         __vibeterm_term__: { write: (s: string, cb?: () => void) => void };
@@ -418,23 +630,11 @@ test.describe("VibeTerm Web Smoke", () => {
     }).toPass({ timeout: 3000 });
   });
 
-  test("终端选区复制:Ctrl+Shift+C(非 macOS)写入剪贴板,普通 Ctrl+C 仍发 SIGINT", async ({ page }) => {
+  test("终端选区复制:Ctrl+Shift+C(非 macOS)写入剪贴板,普通 Ctrl+C 仍发 SIGINT", async ({
+    page,
+  }) => {
     await installTerminalWithPtyCapture(page);
-    await page.addInitScript(() => {
-      const w = window as Window & {
-        __TAURI_INTERNALS__?: { invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown> };
-        __clipboardWrites__?: string[];
-      };
-      w.__clipboardWrites__ = [];
-      const orig = w.__TAURI_INTERNALS__!.invoke;
-      w.__TAURI_INTERNALS__!.invoke = (cmd: string, args?: Record<string, unknown>) => {
-        if (cmd === "write_clipboard_text") {
-          w.__clipboardWrites__!.push(args!.text as string);
-          return Promise.resolve(null);
-        }
-        return orig(cmd, args);
-      };
-    });
+    await installClipboardMock(page);
     await page.goto("/");
     await page.locator('[data-terminal-id="1"]').waitFor({ state: "attached", timeout: 10_000 });
     await page.evaluate(async () => {
@@ -445,7 +645,6 @@ test.describe("VibeTerm Web Smoke", () => {
       host.__vibeterm_term__.selectAll();
       const ta = document.querySelector(".xterm-helper-textarea") as HTMLTextAreaElement;
       ta.focus();
-      // Playwright Desktop Chrome UA 为 Windows → Ctrl+Shift+C 触发复制
       ta.dispatchEvent(
         new KeyboardEvent("keydown", {
           key: "C",
@@ -458,13 +657,10 @@ test.describe("VibeTerm Web Smoke", () => {
       );
     });
     await expect(async () => {
-      const copied = await page.evaluate(
-        () => (window as Window & { __clipboardWrites__?: string[] }).__clipboardWrites__ ?? [],
-      );
+      const copied = await page.evaluate(() => (window as MockWindow).__clipboardWrites__ ?? []);
       expect(copied.length).toBe(1);
       expect(copied[0]).toContain("hello 你好世界");
     }).toPass({ timeout: 3000 });
-    // 普通 Ctrl+C 不应被复制拦截,必须把 \x03 (SIGINT) 送到 PTY
     await page.locator(".xterm-helper-textarea").focus();
     await page.keyboard.press("Control+c");
     await expect(async () => {
@@ -473,34 +669,24 @@ test.describe("VibeTerm Web Smoke", () => {
   });
 
   test("PTY resize:聚焦对账触发尺寸断言,且 in-flight 全程串行", async ({ page }) => {
-    // 回归:偶发排版错乱(PTY 与 xterm 列数失同步,过去要开关分屏才恢复)。
-    // 两道防线:1) focusin 对账 —— 点进终端即 fit + 断言 PTY 尺寸;
-    // 2) resize 串行化 —— 背靠靠连发时后端 async 执行顺序无保证,PTY 可能停在
-    // 旧尺寸;串行化后任意时刻最多一个 in-flight(mock 延迟 30ms 检测重叠)。
     await installTerminalWithPtyCapture(page);
     await page.goto("/");
     await page.locator('[data-terminal-id="1"]').waitFor({ state: "attached", timeout: 10_000 });
-    // 等 mount 期兜底 fit(0/50/200/600/1500ms)消停,再清零计数
     await page.waitForTimeout(1800);
     await page.evaluate(() => {
-      const w = window as Window & { __ptyResizes__?: [number, number][]; __resizeOverlaps__?: number };
+      const w = window as MockWindow;
       w.__ptyResizes__!.length = 0;
       w.__resizeOverlaps__ = 0;
     });
-    // 连续两次 focusin → 两次对账背靠背同步连发:无串行化必与 30ms 延迟重叠
     await page.evaluate(() => {
       const host = document.querySelector('[data-terminal-id="1"]')!;
       host.dispatchEvent(new Event("focusin", { bubbles: true }));
       host.dispatchEvent(new Event("focusin", { bubbles: true }));
     });
-    // 再走一次真实布局路径:改窗口尺寸 → ResizeObserver → fit → onResize
     await page.setViewportSize({ width: 900, height: 500 });
     await expect(async () => {
-      const resizes = await page.evaluate(
-        () => (window as Window & { __ptyResizes__?: [number, number][] }).__ptyResizes__!,
-      );
+      const resizes = await page.evaluate(() => (window as MockWindow).__ptyResizes__!);
       expect(resizes.length).toBeGreaterThan(0);
-      // 最终落地尺寸 = xterm 当前尺寸(对账收敛)
       const [rows, cols] = await page.evaluate(() => {
         const host = document.querySelector('[data-terminal-id="1"]') as HTMLElement & {
           __vibeterm_term__: { rows: number; cols: number };
@@ -509,28 +695,21 @@ test.describe("VibeTerm Web Smoke", () => {
       });
       expect(resizes[resizes.length - 1]).toEqual([rows, cols]);
     }).toPass({ timeout: 5000 });
-    const overlaps = await page.evaluate(
-      () => (window as Window & { __resizeOverlaps__?: number }).__resizeOverlaps__!,
-    );
+    const overlaps = await page.evaluate(() => (window as MockWindow).__resizeOverlaps__!);
     expect(overlaps).toBe(0);
   });
 
   test("任务右键菜单:Portal 到 body 且整体留在视口内", async ({ page }) => {
-    // 回归:菜单曾是裸 fixed 定位 — 贴边右键伸出窗口被裁切,canvas 模式还会陷进
-    // transform/stacking context 被遮挡。修复 = Portal 到 body + 实测尺寸视口夹取。
     await page.addInitScript(() => {
-      const internals = (window as Window & {
-        __TAURI_INTERNALS__?: { invoke: (cmd: string) => Promise<unknown> };
-      }).__TAURI_INTERNALS__!;
+      const internals = (window as MockWindow).__TAURI_INTERNALS__!;
       const orig = internals.invoke;
-      internals.invoke = (cmd: string) => {
+      internals.invoke = (cmd: string, args?: Record<string, unknown>) => {
         if (cmd === "list_tasks") {
           return Promise.resolve([
             {
               id: 1,
               name: "demo",
               cwd: null,
-              pinned: false,
               status: "idle",
               terminal_ids: [],
               location: { kind: "MainWorkspace" },
@@ -539,10 +718,9 @@ test.describe("VibeTerm Web Smoke", () => {
             },
           ]);
         }
-        return orig(cmd);
+        return orig(cmd, args);
       };
     });
-    // 故意压扁窗口:任务行下方放不下菜单,夹取逻辑必须把菜单收回视口
     await page.setViewportSize({ width: 600, height: 220 });
     await page.goto("/");
     const row = page.locator(".task-row");
@@ -550,12 +728,10 @@ test.describe("VibeTerm Web Smoke", () => {
     await row.click({ button: "right" });
     const menu = page.locator('[data-testid="task-ctx-menu"]');
     await expect(menu).toBeVisible({ timeout: 2000 });
-    // Portal 生效:菜单已逃出侧栏子树(Solid Portal 在 body 下挂容器 div)
     const escaped = await menu.evaluate(
       (el) => !el.closest('[data-testid="task-list"]') && el.parentElement?.parentElement === document.body,
     );
     expect(escaped).toBe(true);
-    // 整体留在视口内(含 8px margin 的余量判断放宽到 0/视口边)
     const box = (await menu.boundingBox())!;
     const vp = page.viewportSize()!;
     expect(box.x).toBeGreaterThanOrEqual(0);
@@ -563,13 +739,12 @@ test.describe("VibeTerm Web Smoke", () => {
     expect(box.x + box.width).toBeLessThanOrEqual(vp.width);
     expect(box.y + box.height).toBeLessThanOrEqual(vp.height);
   });
+
   test("任务列表:窗口高度不够时侧栏不撑破视口,列表自身可滚动", async ({ page }) => {
     await page.addInitScript(() => {
-      const internals = (window as Window & {
-        __TAURI_INTERNALS__?: { invoke: (cmd: string) => Promise<unknown> };
-      }).__TAURI_INTERNALS__!;
+      const internals = (window as MockWindow).__TAURI_INTERNALS__!;
       const orig = internals.invoke;
-      internals.invoke = (cmd: string) => {
+      internals.invoke = (cmd: string, args?: Record<string, unknown>) => {
         if (cmd === "list_tasks") {
           return Promise.resolve(
             Array.from({ length: 40 }, (_, i) => ({
@@ -584,19 +759,17 @@ test.describe("VibeTerm Web Smoke", () => {
             })),
           );
         }
-        return orig(cmd);
+        return orig(cmd, args);
       };
     });
     await page.setViewportSize({ width: 800, height: 300 });
     await page.goto("/");
     await expect(page.locator(".task-row").first()).toBeVisible({ timeout: 5000 });
     const list = page.locator('[data-testid="task-list"]');
-    // 侧栏必须被视口约束(而不是随内容长高把页面撑出去)
     const listBox = (await list.boundingBox())!;
     expect(listBox.y + listBox.height).toBeLessThanOrEqual(300);
-    // 溢出的行由列表自己滚动
     const scrolled = await list.evaluate((el) => {
-      const sc = el.firstElementChild?.nextElementSibling as HTMLElement; // <style> 之后的列表容器
+      const sc = el.firstElementChild?.nextElementSibling as HTMLElement;
       if (!sc || sc.scrollHeight <= sc.clientHeight) return -1;
       sc.scrollTop = 10_000;
       return sc.scrollTop;
@@ -604,9 +777,10 @@ test.describe("VibeTerm Web Smoke", () => {
     expect(scrolled).toBeGreaterThan(0);
     await expect(page.locator(".task-row").last()).toBeInViewport();
   });
-  test("壳层 HTML 不含内联 <style>(Tauri 会为其注入 CSP nonce,令 'unsafe-inline' 失效)", async ({ page }) => {
-    // 回归:xterm DOM 渲染器运行时注入 <style>;style-src 一旦带 nonce 就被拦截 →
-    // 终端退化成 16px 比例字体、空格塌陷(2026-09-28 用户 23 终端超出 WebGL 配额后暴露)。
+
+  test("壳层 HTML 不含内联 <style>(Tauri 会为其注入 CSP nonce,令 'unsafe-inline' 失效)", async ({
+    page,
+  }) => {
     for (const path of ["/", "/floating.html"]) {
       const html = await (await page.request.get(path)).text();
       expect(html, path).not.toMatch(/<style[\s>]/);
@@ -615,8 +789,7 @@ test.describe("VibeTerm Web Smoke", () => {
 
   test("WebGL 只挂在可见终端:切换任务时前者释放(含 loseContext)、后者挂载", async ({ page }) => {
     await page.addInitScript(() => {
-      // 观测 WEBGL_lose_context.loseContext() 调用次数(防 xterm 6.0 dispose 遗留僵尸 GL context)
-      const w = window as Window & { __webglLoseContextCalls__?: number };
+      const w = window as MockWindow;
       w.__webglLoseContextCalls__ = 0;
       const proto = WebGL2RenderingContext?.prototype;
       if (proto && typeof proto.getExtension === "function") {
@@ -642,11 +815,9 @@ test.describe("VibeTerm Web Smoke", () => {
         };
       }
       let nextTerm = 1;
-      const internals = (window as Window & {
-        __TAURI_INTERNALS__?: { invoke: (cmd: string) => Promise<unknown> };
-      }).__TAURI_INTERNALS__!;
+      const internals = w.__TAURI_INTERNALS__!;
       const orig = internals.invoke;
-      internals.invoke = (cmd: string) => {
+      internals.invoke = (cmd: string, args?: Record<string, unknown>) => {
         if (cmd === "list_tasks") {
           return Promise.resolve(
             [1, 2, 3].map((id) => ({
@@ -664,7 +835,7 @@ test.describe("VibeTerm Web Smoke", () => {
         if (cmd === "spawn_terminal_in_task") {
           return Promise.resolve({ terminal_id: nextTerm++, sink_id: null });
         }
-        return orig(cmd);
+        return orig(cmd, args);
       };
     });
     await page.goto("/");
@@ -675,14 +846,12 @@ test.describe("VibeTerm Web Smoke", () => {
           canvases: h.querySelectorAll("canvas").length,
         })),
       );
-    // 初始:仅激活任务的终端持有 WebGL canvas,隐藏终端为 0
     await expect.poll(canvasCounts, { timeout: 15000 }).toEqual([
       { visible: true, canvases: expect.any(Number) },
       { visible: false, canvases: 0 },
       { visible: false, canvases: 0 },
     ]);
     expect((await canvasCounts())[0].canvases).toBeGreaterThan(0);
-    // 切到 task-3:task-1 释放(并主动 loseContext 归还 GL 上下文),task-3 挂载
     await page.locator(".task-row", { hasText: "task-3" }).click();
     await expect.poll(canvasCounts, { timeout: 15000 }).toEqual([
       { visible: false, canvases: 0 },
@@ -691,8 +860,209 @@ test.describe("VibeTerm Web Smoke", () => {
     ]);
     expect((await canvasCounts())[2].canvases).toBeGreaterThan(0);
     const loseCalls = await page.evaluate(
-      () => (window as Window & { __webglLoseContextCalls__?: number }).__webglLoseContextCalls__ ?? 0,
+      () => (window as MockWindow).__webglLoseContextCalls__ ?? 0,
     );
     expect(loseCalls).toBeGreaterThanOrEqual(1);
+  });
+
+  test("NewTaskDialog 与模态框复制:编辑框复制写剪贴板且不向后台终端泄漏", async ({ page }) => {
+    await installTerminalWithPtyCapture(page, { taskName: "bg-term" });
+    await installClipboardMock(page);
+    await page.goto("/");
+    await page.locator('[data-terminal-id="1"]').waitFor({ state: "attached", timeout: 10_000 });
+    // 在后台终端制造选区,确认模态框里的 edit_copy 优先复制输入框而非后台终端
+    await page.evaluate(async () => {
+      const host = document.querySelector('[data-terminal-id="1"]') as HTMLElement & {
+        __vibeterm_term__: { write: (s: string, cb?: () => void) => void; selectAll: () => void };
+      };
+      await new Promise<void>((r) => host.__vibeterm_term__.write("terminal-only-text", r));
+      host.__vibeterm_term__.selectAll();
+    });
+
+    await page.locator('[data-testid="task-create-btn"]').click();
+    const dialog = page.locator('[data-testid="new-task-dialog"]');
+    await expect(dialog).toBeVisible({ timeout: 3000 });
+
+    const nameInput = page.locator('[data-testid="new-task-name"]');
+    await nameInput.fill("modal-task-name");
+    await nameInput.focus();
+    await nameInput.evaluate((el) => {
+      const inp = el as HTMLInputElement;
+      inp.setSelectionRange(0, inp.value.length);
+    });
+
+    // 触发窗口级 edit_copy(等同 macOS 菜单 Cmd+C),应复制到模态输入框选区
+    await page.evaluate(() => {
+      (window as MockWindow).__emitTauriEvent__?.("window_action", "edit_copy");
+    });
+    await expect(async () => {
+      const copied = await page.evaluate(() => (window as MockWindow).__clipboardWrites__ ?? []);
+      expect(copied).toEqual(["modal-task-name"]);
+    }).toPass({ timeout: 3000 });
+
+    // 在模态输入框内按 Ctrl+C 不得把 SIGINT 泄漏到后台 PTY
+    await page.keyboard.press("Control+c");
+    await page.waitForTimeout(150);
+    expect(await decodedPtyWrites(page)).toBe("");
+
+    await page.keyboard.press("Escape");
+    await expect(dialog).toBeHidden({ timeout: 2000 });
+  });
+
+  test("DiffViewer 与 PromptPicker 面板:挂载、渲染与关闭无报错", async ({ page }) => {
+    await installTerminalWithPtyCapture(page, { taskName: "repo-task", cwd: "/tmp/demo-repo" });
+    await page.addInitScript(() => {
+      const internals = (window as MockWindow).__TAURI_INTERNALS__!;
+      const orig = internals.invoke;
+      internals.invoke = (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === "git_diff") {
+          return Promise.resolve({
+            source: String(args?.source ?? "unstaged"),
+            base: "main",
+            raw: "diff --git a/src/demo.rs b/src/demo.rs\n--- a/src/demo.rs\n+++ b/src/demo.rs\n@@ -1 +1 @@\n-old\n+new\n",
+            truncated: false,
+          });
+        }
+        if (cmd === "get_prompts") {
+          return Promise.resolve({
+            schema_version: 1,
+            prompts: [
+              {
+                id: "demo-prompt",
+                name: "Demo Shell Prompt",
+                content: "echo hello",
+                kind: "terminal",
+                shortcut: null,
+              },
+            ],
+          });
+        }
+        return orig(cmd, args);
+      };
+    });
+
+    await page.goto("/");
+    await page.locator('[data-terminal-id="1"]').waitFor({ state: "attached", timeout: 10_000 });
+
+    // 1. 通过命令面板打开 DiffViewer
+    const paletteInput = page.locator('[data-testid="palette-input"]');
+    await expect(async () => {
+      await page.keyboard.press("Control+k");
+      await expect(paletteInput).toBeVisible({ timeout: 300 });
+    }).toPass({ timeout: 5000 });
+    await page.locator('[data-testid="palette-item-cmd:open-diff"]').click();
+    await expect(page.locator('[data-testid="diff-tab-unstaged"]')).toBeVisible({ timeout: 3000 });
+    await expect(page.locator('[data-testid="diff-tab-staged"]')).toBeVisible();
+    await expect(page.locator('[data-testid="diff-tab-base"]')).toBeVisible();
+    await expect(page.getByText("src/demo.rs", { exact: true })).toBeVisible({ timeout: 3000 });
+    await page.locator('[data-testid="diff-close"]').click();
+    await expect(page.locator('[data-testid="diff-tab-unstaged"]')).toBeHidden({ timeout: 2000 });
+
+    // 2. 双击 Control 打开 PromptPicker(DoubleTap+Mod)
+    const picker = page.locator('[data-testid="prompt-picker"]');
+    await expect(async () => {
+      await page.keyboard.press("Control");
+      await page.keyboard.press("Control");
+      await expect(picker).toBeVisible({ timeout: 400 });
+    }).toPass({ timeout: 5000 });
+    await expect(page.locator('[data-testid="prompt-picker-input"]')).toBeVisible();
+    await expect(picker).toContainText("Demo Shell Prompt");
+    await page.keyboard.press("Escape");
+    await expect(picker).toBeHidden({ timeout: 2000 });
+  });
+});
+
+test.describe("macOS UA 快捷键与剪贴板", () => {
+  test.use({ userAgent: MAC_UA });
+
+  test.beforeEach(async ({ page }) => {
+    attachErrorCollectors(page);
+    await installTauriMock(page);
+  });
+
+  test.afterEach(async ({ page }) => {
+    expect(pageErrors.get(page) ?? [], "unexpected pageerror or console.error").toEqual([]);
+  });
+
+  test("macOS UA:Meta+K 命令面板、Meta+C 复制选区、Meta+V 粘贴且 Control+V 不触发粘贴", async ({
+    page,
+  }) => {
+    await installTerminalWithPtyCapture(page);
+    await installClipboardMock(page, "mac-pasted-text");
+    await page.goto("/");
+    await page.locator('[data-terminal-id="1"]').waitFor({ state: "attached", timeout: 10_000 });
+
+    // 1. Meta+K 打开命令面板,Esc 关闭
+    const paletteInput = page.locator('[data-testid="palette-input"]');
+    await expect(async () => {
+      await page.keyboard.press("Meta+k");
+      await expect(paletteInput).toBeVisible({ timeout: 300 });
+    }).toPass({ timeout: 5000 });
+    await page.keyboard.press("Escape");
+    await expect(paletteInput).toBeHidden({ timeout: 2000 });
+
+    // 2. Meta+C 复制终端选区
+    await page.evaluate(async () => {
+      const host = document.querySelector('[data-terminal-id="1"]') as HTMLElement & {
+        __vibeterm_term__: { write: (s: string, cb?: () => void) => void; selectAll: () => void };
+      };
+      await new Promise<void>((r) => host.__vibeterm_term__.write("macos 选区文本", r));
+      host.__vibeterm_term__.selectAll();
+      const ta = document.querySelector(".xterm-helper-textarea") as HTMLTextAreaElement;
+      ta.focus();
+      ta.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "c",
+          code: "KeyC",
+          metaKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    await expect(async () => {
+      const copied = await page.evaluate(() => (window as MockWindow).__clipboardWrites__ ?? []);
+      expect(copied.length).toBe(1);
+      expect(copied[0]).toContain("macos 选区文本");
+    }).toPass({ timeout: 3000 });
+
+    // 3. Meta+V 走 paste_clipboard 写入 PTY,Control+V 不触发 paste_clipboard
+    await page.evaluate(() => {
+      (window as MockWindow).__ptyWrites__!.length = 0;
+      const ta = document.querySelector(".xterm-helper-textarea") as HTMLTextAreaElement;
+      ta.focus();
+      ta.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "v",
+          code: "KeyV",
+          metaKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    await expect(async () => {
+      expect(await decodedPtyWrites(page)).toContain("mac-pasted-text");
+    }).toPass({ timeout: 3000 });
+    const callsAfterMetaV = await page.evaluate(() => (window as MockWindow).__pasteCalls__ ?? 0);
+    expect(callsAfterMetaV).toBe(1);
+
+    // Control+V 在 macOS 下不是粘贴快捷键,不应再次调用 paste_clipboard
+    await page.evaluate(() => {
+      const ta = document.querySelector(".xterm-helper-textarea") as HTMLTextAreaElement;
+      ta.focus();
+      ta.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "v",
+          code: "KeyV",
+          ctrlKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    await page.waitForTimeout(200);
+    const callsAfterCtrlV = await page.evaluate(() => (window as MockWindow).__pasteCalls__ ?? 0);
+    expect(callsAfterCtrlV).toBe(1);
   });
 });
