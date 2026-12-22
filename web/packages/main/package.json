@@ -15,12 +15,12 @@
     "@thisbeyond/solid-dnd": "^0.7.5",
     "@vibeterm/ipc-types": "workspace:*",
     "@vibeterm/ui-core": "workspace:*",
-    "lucide-solid": "^0.475.0",
-    "solid-js": "^1.9.21"
+    "lucide-solid": "^1.94.0",
+    "solid-js": "^2.0.5"
   },
   "devDependencies": {
-    "typescript": "^5.9.3",
-    "vite": "^6.4.6",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.4",
     "vite-plugin-solid": "^2.11.17"
   }
 }
