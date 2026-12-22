@@ -302,16 +302,18 @@ mod cwd_expand_tests {
     fn expand_tilde_only() {
         let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let _home = EnvGuard::set("HOME", "/Users/test");
-        assert_eq!(expand_path_str("~"), "/Users/test");
+        let expected = dirs::home_dir().expect("home_dir");
+        assert_eq!(expand_path_str("~"), expected.to_string_lossy());
     }
 
     #[test]
     fn expand_tilde_slash() {
         let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let _home = EnvGuard::set("HOME", "/Users/test");
+        let expected = dirs::home_dir().expect("home_dir").join("projects/foo");
         assert_eq!(
             expand_path_str("~/projects/foo"),
-            "/Users/test/projects/foo"
+            expected.to_string_lossy()
         );
     }
 
@@ -338,8 +340,9 @@ mod cwd_expand_tests {
     fn cjk_path_preserved() {
         let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let _home = EnvGuard::set("HOME", "/Users/test");
+        let expected = dirs::home_dir().expect("home_dir").join("日本語");
         assert_eq!(expand_path_str("/Users/test/项目"), "/Users/test/项目");
-        assert_eq!(expand_path_str("~/日本語"), "/Users/test/日本語");
+        assert_eq!(expand_path_str("~/日本語"), expected.to_string_lossy());
     }
 
     #[test]

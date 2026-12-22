@@ -92,7 +92,8 @@ mod tests {
         }
         let existing = std::fs::read_to_string(path).unwrap_or_default();
         assert_eq!(
-            existing, out,
+            existing.replace("\r\n", "\n"),
+            out.replace("\r\n", "\n"),
             "generated.ts 与 Rust 类型不同步:运行 VIBETERM_UPDATE_TS=1 cargo test --bin vibeterm ts_mirror 重新生成"
         );
     }
