@@ -37,7 +37,7 @@ export function pctColor(pct: number): string {
   return "var(--color-text-2)";
 }
 
-export function formatReset(iso: string | null): string {
+export function formatReset(iso: string | null | undefined): string {
   if (!iso) return "";
   const t = new Date(iso).getTime();
   if (!Number.isFinite(t)) return "";
@@ -92,28 +92,40 @@ export function shortenCodexModel(model: string | null): string {
   return model.replace(/^gpt-/i, "gpt ");
 }
 
+const WIN_HOME_PREFIX_RE = /^[A-Za-z]:[\\/]Users[\\/]/i;
+
+function resolveMaxWidth(maxWidth: number | null | undefined, fallback: number): number {
+  return maxWidth != null && Number.isFinite(maxWidth) && maxWidth > 0 ? maxWidth : fallback;
+}
+
 export function shortenCwd(cwd: string, max: number = 200): string {
-  // 各平台 home 根前缀 (macOS / Linux / Windows). 命中后把 "<前缀><user>" 段缩成 "~".
-  const HOME_PREFIXES = ["/Users/", "/home/", "C:\\Users\\"];
+  // 各平台 home 根前缀 (macOS / Linux / Windows 任意盘符大小写无关). 命中后把 "<前缀><user>" 段缩成 "~".
   let out = cwd;
-  for (const prefix of HOME_PREFIXES) {
-    if (cwd.startsWith(prefix)) {
-      const rest = cwd.slice(prefix.length);
-      // 同时认 "/" 与 "\" 作为 user 段之后的分隔符 (Windows 用反斜杠).
-      const slashIdx = rest.indexOf("/");
-      const backslashIdx = rest.indexOf("\\");
-      const sep =
-        slashIdx < 0
-          ? backslashIdx
-          : backslashIdx < 0
-            ? slashIdx
-            : Math.min(slashIdx, backslashIdx);
-      if (sep > 0) out = "~" + rest.slice(sep);
-      break;
-    }
+  let prefixLen = 0;
+  if (cwd.startsWith("/Users/")) {
+    prefixLen = 7;
+  } else if (cwd.startsWith("/home/")) {
+    prefixLen = 6;
+  } else {
+    const m = WIN_HOME_PREFIX_RE.exec(cwd);
+    if (m) prefixLen = m[0].length;
   }
-  if (truncateGraphemes(out, max, { fromEnd: true }) !== out) {
-    out = `…${truncateGraphemes(out, max - 1, { fromEnd: true })}`;
+  if (prefixLen > 0) {
+    const rest = cwd.slice(prefixLen);
+    // 同时认 "/" 与 "\" 作为 user 段之后的分隔符 (Windows 用反斜杠).
+    const slashIdx = rest.indexOf("/");
+    const backslashIdx = rest.indexOf("\\");
+    const sep =
+      slashIdx < 0
+        ? backslashIdx
+        : backslashIdx < 0
+          ? slashIdx
+          : Math.min(slashIdx, backslashIdx);
+    if (sep > 0) out = "~" + rest.slice(sep);
+    else if (rest.length > 0 && sep < 0) out = "~";
+  }
+  if (max > 0 && truncateGraphemes(out, max, { fromEnd: true }) !== out) {
+    out = max > 1 ? `…${truncateGraphemes(out, max - 1, { fromEnd: true })}` : "…";
   }
   return out;
 }
@@ -236,7 +248,7 @@ function styleMode(item: StatusLineItemDetail): "text" | "bar" | "gauge" {
 const cwdWidget: WidgetRenderer = (item, ctx) => {
   const v = ctx.cwd();
   if (!v) return null;
-  const max = item.max_width ?? 200;
+  const max = resolveMaxWidth(item.max_width, 200);
   return (
     <span
       title={v}
@@ -925,7 +937,7 @@ const taskStatusWidget: WidgetRenderer = (item, ctx) => {
 const taskNameWidget: WidgetRenderer = (item, ctx) => {
   const t = ctx.task();
   if (!t) return null;
-  const max = item.max_width ?? 160;
+  const max = resolveMaxWidth(item.max_width, 160);
   return (
     <span
       title={t.name}
@@ -947,7 +959,7 @@ const worktreeNameWidget: WidgetRenderer = (item, ctx) => {
   const t = ctx.task();
   const wt = t?.worktree;
   if (!wt) return null;
-  const max = item.max_width ?? 160;
+  const max = resolveMaxWidth(item.max_width, 160);
   // worktree.worktree_path 最后一段(分隔符兼容 Windows 反斜杠)
   const path = wt.worktree_path ?? "";
   const name = path.split(/[/\\]/).filter(Boolean).pop() ?? path;

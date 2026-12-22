@@ -12,7 +12,7 @@
 
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount, untrack, type Component } from "solid-js";
 import { Bell, BellOff, AlertCircle, Play, FolderOpen, X } from "lucide-solid";
-import { ipc, t, playNotifySound, stopNotifySound, isMacPlatform } from "@vibeterm/ui-core";
+import { ipc, t, playNotifySound, stopNotifySound, isMacPlatform, isWindowsPlatform } from "@vibeterm/ui-core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import type {
   NotifyFile,
@@ -52,7 +52,7 @@ const WIN_SOUNDS = [
 ] as const;
 const BUILTIN_SOUNDS: readonly string[] = isMacPlatform()
   ? MAC_SOUNDS
-  : /Win/.test(typeof navigator !== "undefined" ? navigator.userAgent : "")
+  : isWindowsPlatform()
     ? WIN_SOUNDS
     : ["default"];
 
@@ -241,6 +241,7 @@ export const NotifyTab: Component = () => {
                   label={eventLabel(key)}
                   hint={eventHint(key)}
                   prefs={p().events[key]}
+                  defaultSound={key === "waiting_input" ? "tone20" : "ringtone2"}
                   disabled={!p().enabled}
                   bundledSounds={bundledGrouped()}
                   bundledIds={bundledIds()}
@@ -397,6 +398,7 @@ const EventRow: Component<{
   label: string;
   hint: string;
   prefs: EventNotifyPrefs;
+  defaultSound: string;
   disabled: boolean;
   bundledSounds: { cat: string; items: BuiltinSound[] }[];
   bundledIds: Set<string>;
@@ -428,7 +430,8 @@ const EventRow: Component<{
   };
 
   const preview = async () => {
-    const s = currentSound() || "default";
+    const raw = currentSound().trim();
+    const s = !raw || raw === "default" ? p.defaultSound : raw;
     setPreviewing(true);
     setPreviewFail(false);
     try {

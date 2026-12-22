@@ -6,9 +6,9 @@
 //   - 快捷键(Keys):只读列表(加录入)
 //   - AI CLI:detect + 状态 + PATH 修复一键复制
 
-import { For, Index, Show, createEffect, createSignal, createMemo, onMount, untrack, type Component } from "solid-js";
+import { For, Index, Show, createEffect, createSignal, createMemo, onCleanup, onMount, untrack, type Component } from "solid-js";
 import { ArrowLeft, Check, Eye, EyeOff, RotateCcw, RefreshCw, Trash2, Plus } from "lucide-solid";
-import { ipc, t, Titlebar, promptDisplayName, isMacPlatform, truncateGraphemes } from "@vibeterm/ui-core";
+import { ipc, t, Titlebar, promptDisplayName, isMacPlatform, setKeybindingRecording, truncateGraphemes } from "@vibeterm/ui-core";
 import type { Theme, EnvFile, KeybindingsFile, CliStatus, PromptsFile, PromptEntry, PromptKind } from "@vibeterm/ipc-types";
 import { ConfirmDialog, PromptDialog } from "./dialogs";
 import { StatuslineTab } from "./settings-statusline";
@@ -456,6 +456,10 @@ const KeysTab: Component = () => {
   const DOUBLE_TAP_MS = 300;
   let lastModTap: { key: string; t: number } | null = null;
 
+  // 录入期间屏蔽全局快捷键与原生菜单动作,卸载时必清理
+  createEffect(() => setKeybindingRecording(recording() !== null));
+  onCleanup(() => setKeybindingRecording(false));
+
   onMount(async () => {
     setFile(await ipc.getKeybindings().catch(() => null));
   });
@@ -478,13 +482,16 @@ const KeysTab: Component = () => {
     if (e.isComposing || e.keyCode === 229) return;
     e.preventDefault();
     e.stopPropagation();
+    e.stopImmediatePropagation();
     if (e.key === "Escape") {
       setRecording(null);
+      lastModTap = null;
       return;
     }
     const isMac = isMacPlatform();
     // 双击修饰键识别 (DoubleTap+Mod / +Control / +Shift / +Alt)
-    if (["Meta", "Control", "Shift", "Alt"].includes(e.key) && !e.repeat) {
+    if (["Meta", "Control", "Shift", "Alt"].includes(e.key)) {
+      if (e.repeat) return;
       const now = Date.now();
       if (lastModTap && lastModTap.key === e.key && now - lastModTap.t < DOUBLE_TAP_MS) {
         const tag =
@@ -496,6 +503,14 @@ const KeysTab: Component = () => {
         return;
       }
       lastModTap = { key: e.key, t: now };
+      return;
+    }
+    lastModTap = null;
+    // 至少包含主修饰键(Mod/Ctrl/Alt/Meta),或 Shift+非打印键,或 F1-F12;拒绝裸字母/Enter/Space
+    const isFnKey = /^F([1-9]|1[0-2])$/.test(e.key);
+    const hasPrimaryMod = e.metaKey || e.ctrlKey || e.altKey;
+    const isNonPrintable = e.key.length > 1 && e.key !== " ";
+    if (!hasPrimaryMod && !isFnKey && !(e.shiftKey && isNonPrintable)) {
       return;
     }
     // 组装 "Mod+Shift+K" 风格 chord,区分 Mod 与平台次修饰键(Mac: Control / 非Mac: Meta)
@@ -510,21 +525,31 @@ const KeysTab: Component = () => {
     if (e.shiftKey) parts.push("Shift");
     if (e.altKey) parts.push("Alt");
     let key = e.key;
-    if (key.length === 1) key = key.toUpperCase();
+    if (isMac && e.altKey && /^Key[A-Z]$/.test(e.code)) {
+      key = e.code.slice(3);
+    } else if (e.shiftKey && e.code === "BracketLeft") {
+      key = "[";
+    } else if (e.shiftKey && e.code === "BracketRight") {
+      key = "]";
+    } else if (key.length === 1) {
+      key = key.toUpperCase();
+    }
     parts.push(key);
     writeKeys(i, parts.join("+"));
   };
 
-  const reset = async (i: number) => {
-    // 简单 reset:重新加载,丢未保存改动
+  const reset = async (cmd: string) => {
     setRecording(null);
     try {
-      const f = await ipc.getKeybindings();
-      setFile((fresh) => {
-        if (!fresh) return fresh;
-        const bindings = [...fresh.bindings];
-        bindings[i] = f.bindings[i] ?? bindings[i];
-        return { ...fresh, bindings };
+      const defaults = await ipc.getDefaultKeybindings();
+      const def = defaults.bindings.find((b) => b.command === cmd);
+      if (!def) return;
+      setFile((cur) => {
+        if (!cur) return cur;
+        return {
+          ...cur,
+          bindings: cur.bindings.map((b) => (b.command === cmd ? { ...b, keys: def.keys } : b)),
+        };
       });
     } catch (e) {
       console.error("[settings] reset keybinding failed", e);
@@ -628,7 +653,7 @@ const KeysTab: Component = () => {
                 <button data-testid={`keys-record-${b.command}`} onClick={() => startRecord(i())} style={btnStyle()} title={t("settings.keys.record")}>
                   {t("settings.keys.record")}
                 </button>
-                <button data-testid={`keys-reset-${b.command}`} onClick={() => void reset(i())} style={btnStyle()} title={t("settings.keys.reset")}>
+                <button data-testid={`keys-reset-${b.command}`} onClick={() => void reset(b.command)} style={btnStyle()} title={t("settings.keys.reset")}>
                   <RotateCcw size={11} />
                 </button>
               </div>
@@ -663,6 +688,7 @@ const PromptsTab: Component = () => {
   const [file, setFile] = createSignal<PromptsFile | null>(null);
   const [activeKind, setActiveKind] = createSignal<PromptKind>("agent");
   const [draft, setDraft] = createSignal<PromptDraft | null>(null);
+  const [dupIdErr, setDupIdErr] = createSignal<string | null>(null);
   const [savedAt, setSavedAt] = createSignal(0);
   const [saveErr, setSaveErr] = createSignal(false);
   const [pendingDelete, setPendingDelete] = createSignal<PromptEntry | null>(null);
@@ -678,10 +704,23 @@ const PromptsTab: Component = () => {
   });
 
   const startEdit = (p: PromptEntry) => {
+    setDupIdErr(null);
     setDraft({ origId: p.id, id: p.id, name: p.name, content: p.content });
   };
 
-  const applyDraftToFile = (f: PromptsFile, d: PromptDraft): PromptsFile => {
+  const findDuplicateId = (f: PromptsFile, d: PromptDraft): string | null => {
+    const nextId = d.id.trim() || d.origId;
+    if (nextId !== d.origId && f.prompts.some((p) => p.id === nextId)) return nextId;
+    return null;
+  };
+
+  const applyDraftToFile = (f: PromptsFile, d: PromptDraft): PromptsFile | null => {
+    const dup = findDuplicateId(f, d);
+    if (dup) {
+      setDupIdErr(dup);
+      return null;
+    }
+    setDupIdErr(null);
     const nextId = d.id.trim() || d.origId;
     return {
       ...f,
@@ -695,16 +734,20 @@ const PromptsTab: Component = () => {
     const d = draft();
     const f = file();
     if (d && f) {
-      setFile(applyDraftToFile(f, d));
+      const next = applyDraftToFile(f, d);
+      if (!next) return;
+      setFile(next);
     }
     setDraft(null);
   };
 
   const cancelDraft = () => {
+    setDupIdErr(null);
     setDraft(null);
   };
 
   const patchDraft = (patch: Partial<Pick<PromptDraft, "id" | "name" | "content">>) => {
+    if ("id" in patch) setDupIdErr(null);
     setDraft((cur) => (cur ? { ...cur, ...patch } : cur));
   };
 
@@ -712,7 +755,12 @@ const PromptsTab: Component = () => {
     const base = file();
     if (!base) return;
     const curDraft = draft();
-    const f = curDraft ? applyDraftToFile(base, curDraft) : base;
+    let f: PromptsFile = base;
+    if (curDraft) {
+      const applied = applyDraftToFile(base, curDraft);
+      if (!applied) return;
+      f = applied;
+    }
     // 生成唯一 id
     let i = 1;
     while (f.prompts.find((p) => p.id === `new-${i}`)) i++;
@@ -734,7 +782,10 @@ const PromptsTab: Component = () => {
     if (!target) return;
     const f = file();
     if (!f) return;
-    if (draft()?.origId === target.id) setDraft(null);
+    if (draft()?.origId === target.id) {
+      setDupIdErr(null);
+      setDraft(null);
+    }
     setFile({ ...f, prompts: f.prompts.filter((x) => x.id !== target.id) });
   };
 
@@ -742,8 +793,11 @@ const PromptsTab: Component = () => {
     const base = file();
     if (!base) return;
     const curDraft = draft();
-    const f = curDraft ? applyDraftToFile(base, curDraft) : base;
+    let f: PromptsFile = base;
     if (curDraft) {
+      const applied = applyDraftToFile(base, curDraft);
+      if (!applied) return;
+      f = applied;
       setFile(f);
       setDraft(null);
     }
@@ -806,6 +860,7 @@ const PromptsTab: Component = () => {
             <PromptRow
               prompt={p()}
               draft={draft()?.origId === p().id ? draft()! : null}
+              dupIdErr={draft()?.origId === p().id ? dupIdErr() : null}
               onEdit={() => startEdit(p())}
               onPatchDraft={patchDraft}
               onDelete={() => setPendingDelete(p())}
@@ -884,6 +939,7 @@ const KindToggle: Component<{ kind: PromptKind; active: PromptKind; onSelect: (k
 const PromptRow: Component<{
   prompt: PromptEntry;
   draft: PromptDraft | null;
+  dupIdErr: string | null;
   onEdit: () => void;
   onPatchDraft: (patch: Partial<Pick<PromptDraft, "id" | "name" | "content">>) => void;
   onDelete: () => void;
@@ -921,7 +977,16 @@ const PromptRow: Component<{
         }
       >
         {(d) => (
-          <>
+          <div
+            onKeyDown={(e) => {
+              if (e.isComposing || e.keyCode === 229) return;
+              if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+                p.onCancelEdit();
+              }
+            }}
+          >
             <div style={{ display: "grid", "grid-template-columns": "80px 1fr", gap: "6px", "align-items": "center" }}>
               <label style={{ "font-size": "11px", color: "var(--color-text-2)" }}>{t("prompts.id")}</label>
               <input
@@ -934,8 +999,20 @@ const PromptRow: Component<{
                     p.onCommitEdit();
                   }
                 }}
-                style={inputStyle()}
+                style={{
+                  ...inputStyle(),
+                  "border-color": p.dupIdErr ? "var(--color-danger, #e5484d)" : "var(--color-border)",
+                }}
               />
+              <Show when={p.dupIdErr}>
+                <div />
+                <div
+                  data-testid="prompt-dup-id-error"
+                  style={{ "font-size": "11px", color: "var(--color-danger, #e5484d)" }}
+                >
+                  {t("statusbar.profile_exists", { key: p.dupIdErr! })}
+                </div>
+              </Show>
               <label style={{ "font-size": "11px", color: "var(--color-text-2)" }}>{t("prompts.name")}</label>
               <input
                 value={d().name}
@@ -967,7 +1044,7 @@ const PromptRow: Component<{
                 {t("prompts.save")}
               </button>
             </div>
-          </>
+          </div>
         )}
       </Show>
     </div>
@@ -1039,6 +1116,7 @@ const PrivacyTab: Component = () => {
   const [cleared, setCleared] = createSignal<number | null>(null);
   const [resolved, setResolved] = createSignal<string>("");
   const [confirmClearOpen, setConfirmClearOpen] = createSignal(false);
+  const [error, setError] = createSignal<string | null>(null);
 
   const refresh = async () => {
     try {
@@ -1050,11 +1128,13 @@ const PrivacyTab: Component = () => {
       setDir(sec?.dir ?? "");
     } catch (e) {
       console.error("load env failed", e);
+      setError(ipc.formatIpcError(e));
     }
     try {
       setResolved(await ipc.getClipboardImagesDir());
     } catch (e) {
       console.error("getClipboardImagesDir failed", e);
+      setError(ipc.formatIpcError(e));
     }
   };
 
@@ -1063,6 +1143,7 @@ const PrivacyTab: Component = () => {
   const save = async () => {
     setSaving(true);
     setCleared(null);
+    setError(null);
     try {
       const f = await ipc.getEnvFile();
       const trimmed = draftDir().trim();
@@ -1080,6 +1161,7 @@ const PrivacyTab: Component = () => {
       await refresh();
     } catch (e) {
       console.error("saveEnvFile failed", e);
+      setError(`${t("settings.save_failed")}: ${ipc.formatIpcError(e)}`);
     } finally {
       setSaving(false);
     }
@@ -1117,7 +1199,13 @@ const PrivacyTab: Component = () => {
           <button
             data-testid="privacy-open-dir"
             style={btnStyle()}
-            onClick={() => ipc.openClipboardImagesDir().catch(console.error)}
+            onClick={() => {
+              setError(null);
+              void ipc.openClipboardImagesDir().catch((e) => {
+                console.error("openClipboardImagesDir failed", e);
+                setError(ipc.formatIpcError(e));
+              });
+            }}
             title={t("settings.privacy.open_hint")}
           >
             {t("settings.privacy.open_dir")}
@@ -1179,12 +1267,29 @@ const PrivacyTab: Component = () => {
             onCancel={() => setConfirmClearOpen(false)}
             onConfirm={() => {
               setConfirmClearOpen(false);
+              setError(null);
               void ipc
                 .clearClipboardImages()
                 .then((n) => setCleared(n))
-                .catch((e) => console.error("clearClipboardImages failed", e));
+                .catch((e) => {
+                  console.error("clearClipboardImages failed", e);
+                  setError(ipc.formatIpcError(e));
+                });
             }}
           />
+        </Show>
+        <Show when={error()}>
+          <div
+            data-testid="privacy-error"
+            style={{
+              "font-size": "11px",
+              color: "var(--color-danger, #e5484d)",
+              "margin-top": "8px",
+              "word-break": "break-word",
+            }}
+          >
+            {error()}
+          </div>
         </Show>
         <Show when={cleared() !== null}>
           <div

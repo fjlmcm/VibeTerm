@@ -374,7 +374,7 @@
   "about.principle.multi_agent": "Komandoi banyak agent alih-alih tenggelam di antaranya — bukan sekadar menjalankan agent, tapi melihat satu layar penuh sekilas, menurut status dan urgensi.",
   "about.principle.terminal": "Terminal adalah terminal — pengalaman terminal inti yang diasah; tak pernah merebut sorotan menjadi meja kerja agent yang gembung.",
   "about.principle.cjk": "Dukungan CJK asli — grapheme Unicode 15, karakter lebar Asia Timur, masukan IME, dan salinan yang tak pernah memecah pasangan surrogate / urutan ZWJ.",
-  "about.principle.privacy": "Lokal dulu · privasi dulu — tanpa akun, tanpa telemetri, tidak mengunggah apa pun. Secara default memeriksa pembaruan sekali saat mulai (matikan di Pengaturan); selain itu offline.",
+  "about.principle.privacy": "Lokal dulu · privasi dulu — tanpa akun, tanpa telemetri, tidak mengunggah apa pun. Pemeriksaan pembaruan otomatis mati secara default (hanya berjalan saat diklik manual atau diaktifkan di Pengaturan); sepenuhnya offline sejak awal.",
   "about.principle.oss": "Sumber terbuka MIT — sepenuhnya publik, tinjauan dan kontribusi disambut.",
   "features.title": "Fitur inti",
   "features.group.agent": "Kesadaran agent",

@@ -374,7 +374,7 @@
   "about.principle.multi_agent": "Điều khiển cả đàn agent thay vì chìm trong chúng — không chỉ chạy agent, mà còn nhìn cả màn hình agent trong một cái liếc, theo trạng thái và độ cấp bách.",
   "about.principle.terminal": "Terminal là terminal — chăm chút phần lõi terminal cho ra hồn; không lấn sân thành một bàn làm việc agent phình to.",
   "about.principle.cjk": "Hỗ trợ CJK bản địa — grapheme Unicode 15, ký tự rộng Đông Á, nhập liệu IME, và sao chép không bao giờ xé đôi cặp surrogate / chuỗi ZWJ.",
-  "about.principle.privacy": "Ưu tiên cục bộ · ưu tiên riêng tư — không tài khoản, không telemetry, không tải lên gì. Mặc định kiểm tra cập nhật một lần khi khởi động (tắt trong Cài đặt); ngoài ra luôn ngoại tuyến.",
+  "about.principle.privacy": "Ưu tiên cục bộ · ưu tiên riêng tư — không tài khoản, không telemetry, không tải lên gì. Tự động kiểm tra cập nhật tắt theo mặc định (chỉ chạy khi bấm thủ công hoặc bật trong Cài đặt); mặc định hoàn toàn ngoại tuyến.",
   "about.principle.oss": "Mã nguồn mở MIT — công khai hoàn toàn, hoan nghênh soát code và đóng góp.",
   "features.title": "Tính năng cốt lõi",
   "features.group.agent": "Nắm bắt agent",

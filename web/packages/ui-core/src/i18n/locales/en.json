@@ -374,7 +374,7 @@
   "about.principle.multi_agent": "Command many agents instead of drowning in them — not just running agents, but seeing a whole screen of them at a glance, by state and urgency.",
   "about.principle.terminal": "A terminal is a terminal — the core terminal experience, polished; never upstaging itself into a bloated agent workbench.",
   "about.principle.cjk": "Native CJK support — Unicode 15 graphemes, East-Asian wide chars, IME input, and copy that never splits surrogate pairs / ZWJ sequences.",
-  "about.principle.privacy": "Local-first · privacy-first — no account, no telemetry, uploads nothing. Checks for updates once on launch by default (toggle off in Settings); otherwise it stays offline.",
+  "about.principle.privacy": "Local-first · privacy-first — no account, no telemetry, uploads nothing. Auto-update check is off by default (only runs when manually clicked or enabled in Settings); completely offline out of the box.",
   "about.principle.oss": "MIT open source — fully public, review and contributions welcome.",
   "features.title": "Core features",
   "features.group.agent": "Agent awareness",

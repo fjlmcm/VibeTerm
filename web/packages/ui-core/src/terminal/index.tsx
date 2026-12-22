@@ -3,7 +3,7 @@
 // 在指定 taskId 的任务下 spawn;(taskId, slotId) 为后端 spawn/attach 幂等键
 // 支持 theme prop(xterm options 立即应用)
 
-import { onCleanup, onMount, createEffect, createSignal, Show } from "solid-js";
+import { For, onCleanup, onMount, createEffect, createSignal, Show } from "solid-js";
 import { Portal } from "solid-js/web";
 
 import { Terminal as XTerm } from "@xterm/xterm";
@@ -43,9 +43,14 @@ import {
   writeClipboardText,
   openExternal,
 } from "../ipc";
-import { createKeybindingDispatcher as kbCreateDispatcher, isMacPlatform, isWindowsPlatform, registerTerminalFocus } from "../keybindings";
+import {
+  createKeybindingDispatcher as kbCreateDispatcher,
+  isMacPlatform,
+  isWindowsPlatform,
+  registerTerminalFocus,
+  resetDoubleTap,
+} from "../keybindings";
 import { shellQuotePaths } from "./shell-quote";
-import { graphemes } from "../text";
 import {
   terminalFontFamily,
   terminalLineHeight,
@@ -69,18 +74,14 @@ const FONT_KEY = "vibeterm.terminal.fontSize";
 
 const [fontSize, setFontSize] = createSignal<number>(readNum(FONT_KEY, FONT_DEFAULT, FONT_MIN, FONT_MAX));
 
-const isLoneSurrogate = (s: string) => s.length === 1 && s >= "\uD800" && s <= "\uDFFF";
-
 /**
  * CJK 复制守门: xterm.js 选区在极端 case 切在代理对 / ZWJ 序列中间时的兜底 ——
- * 丢弃孤立的 lone surrogate(Segmenter 下即长度为 1 且落在 D800–DFFF 的段),
- * 并去掉整串尾部悬空的 U+200D(半截 emoji ZWJ sequence)。
+ * 先剥离所有孤立的 UTF-16 unpaired surrogate, 再去掉每行首尾悬空的 U+200D(半截 emoji ZWJ sequence)。
  */
 function normalizeGraphemes(input: string): string {
-  return graphemes(input)
-    .filter((g) => !isLoneSurrogate(g))
-    .join("")
-    .replace(/\u200D+$/, "");
+  return input
+    .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "")
+    .replace(/^\u200D+|\u200D+$/gm, "");
 }
 
 export function getTerminalFontSize(): number {
@@ -107,10 +108,11 @@ if (typeof window !== "undefined") {
 // CJK 一等公民:路径主体用 Unicode 属性转义 \p{L}\p{M}\p{N} + /u flag,
 // 以匹配中/日/韩等目录名(含组合标记);\w 在非 Unicode 模式下只命中 ASCII,会截断 CJK 路径。
 const FILE_PATH_REGEX =
-  /(?:^|[\s'"`(])(~?\/[\p{L}\p{M}\p{N}._\-/]+(?::\d+(?::\d+)?)?)/gu;
+  /(?:^|[\s'"`(])(~?\/(?!\/)[\p{L}\p{M}\p{N}._\-/]+(?::\d+(?::\d+)?)?)/gu;
 
 // 窗口级终端动作路由(供 macOS 原生菜单 Cmd+C / Cmd+A / Cmd+F 调用)。
-// 优先级:① 普通输入框(排除 xterm 隐藏 textarea)→ ② 当前聚焦终端 → ③ 任一可见终端 → ④ 页面原生 DOM。
+// 优先级:① 普通输入框(排除 xterm 隐藏 textarea)→ ② 当前聚焦终端 → ③ 页面 DOM 选区(Copy) →
+// ④ 无模态对话框时的任一可见终端 → ⑤ 页面原生 DOM。
 type TerminalWindowHandlers = {
   copy: (requireFocus: boolean) => boolean;
   selectAll: (requireFocus: boolean) => boolean;
@@ -125,6 +127,10 @@ function isEditableInput(el: Element | null): el is HTMLInputElement | HTMLTextA
   );
 }
 
+function activeModalDialog(): Element | null {
+  return document.querySelector('[role="dialog"][aria-modal="true"]');
+}
+
 export function performEditCopy(): boolean {
   const active = document.activeElement;
   if (isEditableInput(active)) {
@@ -137,11 +143,13 @@ export function performEditCopy(): boolean {
     return false;
   }
   for (const h of windowHandlers) if (h.copy(true)) return true;
-  for (const h of windowHandlers) if (h.copy(false)) return true;
   const domSel = window.getSelection()?.toString() ?? "";
   if (domSel) {
     writeClipboardText(domSel).catch(console.error);
     return true;
+  }
+  if (!activeModalDialog()) {
+    for (const h of windowHandlers) if (h.copy(false)) return true;
   }
   return false;
 }
@@ -153,10 +161,14 @@ export function performSelectAll(): boolean {
     return true;
   }
   for (const h of windowHandlers) if (h.selectAll(true)) return true;
-  for (const h of windowHandlers) if (h.selectAll(false)) return true;
+  const modal = activeModalDialog();
+  if (!modal) {
+    for (const h of windowHandlers) if (h.selectAll(false)) return true;
+  }
   const sel = window.getSelection();
-  if (sel && document.body) {
-    sel.selectAllChildren(document.body);
+  const container = modal ?? document.body;
+  if (sel && container) {
+    sel.selectAllChildren(container);
     return true;
   }
   return false;
@@ -164,7 +176,9 @@ export function performSelectAll(): boolean {
 
 export function performFindInTerminal(): boolean {
   for (const h of windowHandlers) if (h.find(true)) return true;
-  for (const h of windowHandlers) if (h.find(false)) return true;
+  if (!activeModalDialog()) {
+    for (const h of windowHandlers) if (h.find(false)) return true;
+  }
   return false;
 }
 
@@ -224,6 +238,8 @@ export interface TerminalProps {
   /** 主题(改变时立即重新 apply xterm.options.theme) */
   theme?: Theme;
   onReady?: (id: number) => void;
+  /** 附加到终端右键菜单底部的扩展项(如浮窗的命令面板 / 返回主窗口) */
+  extraMenuItems?: Array<{ label: string; onClick: () => void; testid?: string }>;
 }
 
 export function Terminal(props: TerminalProps) {
@@ -459,7 +475,7 @@ export function Terminal(props: TerminalProps) {
       const webgl = new WebglAddon();
       webgl.onContextLoss(() => {
         console.warn("[terminal] WebGL context lost — DOM until next visible");
-        disposeRenderer();
+        if (renderer === webgl) disposeRenderer();
       });
       renderer = webgl;
       term.loadAddon(webgl);
@@ -498,6 +514,7 @@ export function Terminal(props: TerminalProps) {
   // 与下面的 terminalSize() 读取无顺序保证;读到旧尺寸会误判污染、多清一次屏。后果只是
   // TUI 多重绘一帧(普通 shell 可能丢可见区几行),概率低且收 SIGWINCH 后即恢复,不加锁串行化。
   const onBecameVisible = async () => {
+    if (disposed || !isVisible) return;
     const xt = term;
     if (!xt) return;
     if (!renderer) attachRenderer();
@@ -505,18 +522,19 @@ export function Terminal(props: TerminalProps) {
     tryFit();
     try {
       const [ptyRows, ptyCols] = await terminalSize(terminalId);
+      if (disposed || !isVisible || term !== xt) return;
       const contaminated =
         ptyRows > 0 &&
         ptyCols > 0 &&
         (ptyRows !== xt.rows || ptyCols !== xt.cols);
-      if (!disposed && term === xt && contaminated) {
+      if (contaminated) {
         // 清可见屏 + 光标归位;不动 scrollback、不 reset 模式
         xt.write("\x1b[2J\x1b[H");
       }
     } catch (e) {
       console.warn("[terminal] visible-resync size check failed", e);
     }
-    if (disposed || term !== xt) return;
+    if (disposed || !isVisible || term !== xt) return;
     queuePtyResize();
     resyncScroll();
   };
@@ -546,19 +564,15 @@ export function Terminal(props: TerminalProps) {
       hostEl.contains(document.activeElement));
 
   const doPaste = async (source: string) => {
-    const t0 = performance.now();
+    resetDoubleTap();
     try {
       const r = await pasteClipboard();
       // await 期间组件可能已卸载(onCleanup 置 term=null、关 PTY)——
       // 不守门会向已关闭的 PTY 写入 / 在 null 上调 paste。
       if (disposed || !term || terminalId === null) return;
-      const ms = (performance.now() - t0).toFixed(1);
-      console.debug(`[terminal:${source}] paste_clipboard →`, r.kind, `${ms}ms`);
       if (r.kind === "files") {
-        await writePty(
-          terminalId,
-          ENCODER.encode(shellQuotePaths(r.paths) + " "),
-        );
+        // 走 term.paste 让 bracketed paste 包裹注入路径,防止异常字节直接触发 shell 执行
+        term.paste(shellQuotePaths(r.paths) + " ");
       } else if (r.kind === "image") {
         // claude code 只把 bracketed paste(粘贴/拖拽)里的图片路径转成图片附件,裸键入的路径
         // 当普通文本;且路径【加引号会阻止转图片】。故走 term.paste 注入【裸路径】—— xterm 会按
@@ -617,6 +631,9 @@ export function Terminal(props: TerminalProps) {
       finalizingTimer = null;
     }, 0);
   };
+  const onCompositionReset = () => {
+    composing = false;
+  };
 
   // IME 直提交字符的事件驱动直送(v1.1.4 的 textarea 差分方案对第三方 IME 无效,复盘):
   //   微信/豆包/搜狗等第三方输入法让系统对**每个键**都报 keyCode 229(xterm#5887),
@@ -646,6 +663,15 @@ export function Terminal(props: TerminalProps) {
     // compositionend 后的 finalizing 一拍:字符已在 textarea.value 里排在合成文本之后,
     // xterm 的 timer 会连同合成文本一次性送出 —— 这里不直送、不清空,否则丢字或双发。
     if (finalizing) return;
+    // xterm 6.1 对大写字母 / 空格 / Option / 死键走 _keyPress(或无障碍模式 _keyDown)发送并置位标志,
+    // 随后浏览器仍派发 insertText input —— 若不守门会重复送一次(双输入)。
+    const core = (
+      term as (XTerm & { _core?: { _keyPressHandled?: boolean; _keyDownHandled?: boolean } }) | null
+    )?._core;
+    if (core?._keyPressHandled || core?._keyDownHandled) {
+      (ie.target as HTMLTextAreaElement).value = "";
+      return;
+    }
     term?.input(ie.data, true);
     // 字符已直送 PTY,清掉 textarea 里的副本 —— 留着会被 composition 差分类路径
     // 当作新增重复计入。非合成态清空无副作用(xterm 仅在合成/读屏时依赖 value)。
@@ -680,19 +706,22 @@ export function Terminal(props: TerminalProps) {
       return;
     }
 
-    // Cmd+A (macOS) 全选终端缓冲(兜底非菜单场景 / E2E)
-    if (isMacPlatform() && e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && (e.key === "a" || e.key === "A")) {
+    // Cmd+A (macOS) / Ctrl+Shift+A (Windows/Linux) 全选终端缓冲
+    const isSelectAllShortcut = isMacPlatform()
+      ? e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && (e.key === "a" || e.key === "A")
+      : e.ctrlKey && e.shiftKey && !e.metaKey && !e.altKey && (e.key === "a" || e.key === "A");
+    if (isSelectAllShortcut) {
       e.preventDefault();
       e.stopImmediatePropagation();
       term.selectAll();
       return;
     }
 
-    const mod = e.metaKey || e.ctrlKey;
-    if (!mod) return;
-
-    // Cmd+V 粘贴 — 不走 keybindings 因为浏览器 paste 事件本身需要处理
-    if (e.key === "v" || e.key === "V") {
+    // Cmd+V (macOS) / Ctrl+Shift+V (Windows/Linux) 粘贴 — 保留原始 Ctrl+V 给 Vim Visual Block / readline quoted-insert
+    const isPasteShortcut = isMacPlatform()
+      ? e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && (e.key === "v" || e.key === "V")
+      : e.ctrlKey && e.shiftKey && !e.metaKey && !e.altKey && (e.key === "v" || e.key === "V");
+    if (isPasteShortcut) {
       e.preventDefault();
       e.stopImmediatePropagation();
       void doPaste("keydown");
@@ -705,7 +734,6 @@ export function Terminal(props: TerminalProps) {
       // 也尝试看 target 是否在我们 hostEl 子树里(右键菜单可能让 activeElement 漂)
       const tgt = e.target as Node | null;
       if (!tgt || !hostEl.contains(tgt)) return;
-      console.debug("[terminal:paste] focus drifted, but target in host — proceed");
     }
     e.preventDefault();
     e.stopImmediatePropagation();
@@ -785,6 +813,13 @@ export function Terminal(props: TerminalProps) {
       cursorStyle: terminalCursorStyle(),
       cursorBlink: terminalCursorBlink(),
       allowProposedApi: true,
+      linkHandler: {
+        activate(event, uri) {
+          if (event.metaKey || event.ctrlKey) {
+            openExternal(uri).catch((err) => console.warn("[terminal] openExternal failed", err));
+          }
+        },
+      },
       vtExtensions: {
         // 原生 Kitty Keyboard Protocol (CSI =|?|>|< u):Claude Code / Codex / Neovim 自动协商增强键码
         kittyKeyboard: true,
@@ -899,9 +934,10 @@ export function Terminal(props: TerminalProps) {
         const xt = term as (XTerm & {
           _core?: { coreService?: { kittyKeyboard?: { flags?: number } } };
         }) | null;
-        const enhancedKeys =
-          Boolean(xt?.modes.win32InputMode) ||
-          ((xt?._core?.coreService?.kittyKeyboard?.flags ?? 0) !== 0);
+        const kittyFlags = xt?._core?.coreService?.kittyKeyboard?.flags ?? 0;
+        // Kitty 仅在 disambiguate(bit0) / report_event_types(bit1) / report_all_keys(bit3)
+        // 之一开启时才把 Shift+Enter 编码为 CSI 13;2u;仅开 bit2(alternate keys) 不编码
+        const enhancedKeys = Boolean(xt?.modes.win32InputMode) || (kittyFlags & 0b1011) !== 0;
         if (enhancedKeys) return true;
         if (e.type === "keydown") {
           e.preventDefault();
@@ -916,6 +952,8 @@ export function Terminal(props: TerminalProps) {
     if (ta) {
       ta.addEventListener("compositionstart", onCompositionStart);
       ta.addEventListener("compositionend", onCompositionEnd);
+      ta.addEventListener("compositioncancel", onCompositionReset);
+      ta.addEventListener("blur", onCompositionReset);
     }
     // 直送监听挂 hostEl capture(不挂 textarea):见 onHostInputCapture 注释。
     // 附带的好处:renderer 整层重建(repairTick)不触碰 hostEl,监听天然存活。
@@ -1020,11 +1058,14 @@ export function Terminal(props: TerminalProps) {
         try {
           dragDropUnlisten = await getCurrentWebview().onDragDropEvent((event) => {
             if (event.payload.type !== "drop") return;
-            if (terminalId === null) return;
+            if (disposed || !term || terminalId === null) return;
             const paths = event.payload.paths ?? [];
             if (paths.length === 0) return;
             const r = hostEl.getBoundingClientRect();
-            const { x, y } = event.payload.position;
+            // Windows WebView2 drag-drop 回调给物理像素坐标,需除以 devicePixelRatio 对齐 CSS 像素
+            const scale = isWindowsPlatform() ? window.devicePixelRatio || 1 : 1;
+            const x = event.payload.position.x / scale;
+            const y = event.payload.position.y / scale;
             if (x < r.left || x > r.right || y < r.top || y > r.bottom) return;
             // 命中点最顶层的 terminal host 才接收,避免被遮挡的终端误收路径文本。
             const topHost = document
@@ -1032,7 +1073,7 @@ export function Terminal(props: TerminalProps) {
               .find((el) => el.hasAttribute("data-terminal-id"));
             if (topHost && topHost !== hostEl) return;
             const text = shellQuotePaths(paths);
-            writePty(terminalId, ENCODER.encode(text)).catch(console.error);
+            term.paste(text);
           });
           // 订阅返回前组件可能已卸载:onCleanup 调过的 dragDropUnlisten?.() 此时还是 null,
           // 监听器永不释放 — 这里立即注销并退出,不再注册 window 监听器。
@@ -1196,6 +1237,8 @@ export function Terminal(props: TerminalProps) {
     hostEl?.removeEventListener("focusin", reconcileSize);
     term?.textarea?.removeEventListener("compositionstart", onCompositionStart);
     term?.textarea?.removeEventListener("compositionend", onCompositionEnd);
+    term?.textarea?.removeEventListener("compositioncancel", onCompositionReset);
+    term?.textarea?.removeEventListener("blur", onCompositionReset);
     if (finalizingTimer !== null) clearTimeout(finalizingTimer);
     hostEl?.removeEventListener("input", onHostInputCapture, true);
     resizeObserver?.disconnect();
@@ -1408,6 +1451,21 @@ export function Terminal(props: TerminalProps) {
                   closeCtxMenu();
                 }}
               />
+              <Show when={props.extraMenuItems && props.extraMenuItems.length > 0}>
+                <CtxSep />
+                <For each={props.extraMenuItems}>
+                  {(item) => (
+                    <CtxItem
+                      testid={item.testid}
+                      label={item.label}
+                      onClick={() => {
+                        closeCtxMenu();
+                        item.onClick();
+                      }}
+                    />
+                  )}
+                </For>
+              </Show>
             </div>
           </Portal>
         )}
@@ -1416,9 +1474,10 @@ export function Terminal(props: TerminalProps) {
   );
 }
 
-function CtxItem(props: { label: string; onClick: () => void; disabled?: boolean }) {
+function CtxItem(props: { label: string; onClick: () => void; disabled?: boolean; testid?: string }) {
   return (
     <div
+      data-testid={props.testid}
       onClick={() => {
         if (props.disabled) return;
         props.onClick();

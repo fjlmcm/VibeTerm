@@ -374,7 +374,7 @@
   "about.principle.multi_agent": "Çok sayıda ajanda boğulmak yerine onları yönet — yalnızca ajan çalıştırmak değil, tüm bir ekran dolusunu duruma ve aciliyete göre bir bakışta görmek.",
   "about.principle.terminal": "Terminal terminaldir — çekirdek terminal deneyimi, cilalı; kendini şişkin bir ajan çalışma tezgâhına dönüştürüp öne geçmez.",
   "about.principle.cjk": "Doğal CJK desteği — Unicode 15 grapheme'leri, Doğu Asya geniş karakterleri, IME girdisi ve vekil çiftlerini / ZWJ dizilerini asla bölmeyen kopyalama.",
-  "about.principle.privacy": "Önce yerel · önce gizlilik — hesap yok, telemetri yok, hiçbir şey göndermez. Varsayılan olarak başlangıçta bir kez güncelleme denetler (Ayarlar'dan kapatılabilir); aksi halde çevrimdışı.",
+  "about.principle.privacy": "Önce yerel · önce gizlilik — hesap yok, telemetri yok, hiçbir şey göndermez. Otomatik güncelleme denetimi varsayılan olarak kapalıdır (yalnızca elle tıklandığında veya Ayarlar'dan açıldığında çalışır); varsayılan olarak tamamen çevrimdışıdır.",
   "about.principle.oss": "MIT açık kaynak — tamamen herkese açık, inceleme ve katkılar memnuniyetle karşılanır.",
   "features.title": "Çekirdek özellikler",
   "features.group.agent": "Ajan farkındalığı",

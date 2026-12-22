@@ -28,9 +28,9 @@ export interface NewTaskDialogProps {
   onClose: () => void;
   /**
    * L1:如果用户勾了 worktree,会先 `git worktree add` 再 createTask({name, cwd: null, worktree})。
-   * 失败时通过 onError 上抛(对话框不关)。
+   * 失败时抛出异常(对话框不关,在表单内展示错误)。
    */
-  onSubmit: (name: string, cwd: string | null, worktree: WorktreeRef | null) => void;
+  onSubmit: (name: string, cwd: string | null, worktree: WorktreeRef | null) => void | Promise<void>;
 }
 
 export const NewTaskDialog: Component<NewTaskDialogProps> = (props) => {
@@ -53,8 +53,22 @@ export const NewTaskDialog: Component<NewTaskDialogProps> = (props) => {
     onCleanup(() => clearTimeout(timer));
   });
 
-  // repoPath 失焦或变化时 → 校验 + 拉分支
+  const onWindowKey = (e: KeyboardEvent) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+      if (!submitting()) props.onClose();
+    }
+  };
+  window.addEventListener("keydown", onWindowKey, true);
+  onCleanup(() => window.removeEventListener("keydown", onWindowKey, true));
+
+  // repoPath 失焦或变化时 → 校验 + 拉分支(validateGen 防并发竞态覆写最新结果)
+  let validateGen = 0;
   const validateRepo = async () => {
+    const gen = ++validateGen;
     const p = repoPath().trim();
     if (!p) {
       setRepoValid(null);
@@ -63,23 +77,32 @@ export const NewTaskDialog: Component<NewTaskDialogProps> = (props) => {
     }
     try {
       const ok = await ipc.gitIsRepo(p);
+      if (gen !== validateGen) return;
       setRepoValid(ok);
       if (ok) {
+        let effectivePath = p;
         try {
           const root = await ipc.gitRepoRoot(p);
-          if (root && root !== p) setRepoPath(root);
+          if (gen !== validateGen) return;
+          if (root && root !== p) {
+            setRepoPath(root);
+            effectivePath = root;
+          }
         } catch {
           // 忽略,继续用用户输入的 path
         }
         try {
-          setBranches(await ipc.gitListBranches(repoPath()));
+          const br = await ipc.gitListBranches(effectivePath);
+          if (gen !== validateGen) return;
+          setBranches(br);
         } catch {
-          setBranches([]);
+          if (gen === validateGen) setBranches([]);
         }
       } else {
         setBranches([]);
       }
     } catch {
+      if (gen !== validateGen) return;
       setRepoValid(false);
       setBranches([]);
     }
@@ -92,38 +115,38 @@ export const NewTaskDialog: Component<NewTaskDialogProps> = (props) => {
     const r = repoPath().trim();
     const b = branch().trim();
     if (r && b && repoValid() === true) {
-      setWorktreePath(`${r.replace(/\/+$/, "")}/.worktrees/${b}`);
+      setWorktreePath(`${r.replace(/[/\\]+$/, "")}/.worktrees/${b}`);
     } else {
       setWorktreePath("");
     }
   });
 
   const canSubmit = () => {
+    if (submitting()) return false;
     if (!name().trim()) return false;
     if (!attachWt()) return true;
     if (repoValid() !== true) return false;
     if (!branch().trim()) return false;
     if (!worktreePath().trim()) return false;
-    return !submitting();
+    return true;
   };
 
   const submit = async () => {
     if (!canSubmit()) return;
     const n = name().trim();
-    if (!attachWt()) {
-      props.onSubmit(n, cwd().trim() || null, null);
-      return;
-    }
-    // 挂 worktree:先 git_add_worktree,拿到 WorktreeRef 再交给上层 createTask
     setSubmitting(true);
     setError(null);
     try {
-      const spec: BranchSpec =
-        branchMode() === "existing"
-          ? { mode: "existing", branch: branch().trim() }
-          : { mode: "new_from_head", branch: branch().trim() };
-      const wt = await ipc.gitAddWorktree(repoPath().trim(), worktreePath().trim(), spec);
-      props.onSubmit(n, null, wt);
+      let wt: WorktreeRef | null = null;
+      if (attachWt()) {
+        // 挂 worktree:先 git_add_worktree,拿到 WorktreeRef 再交给上层 createTask
+        const spec: BranchSpec =
+          branchMode() === "existing"
+            ? { mode: "existing", branch: branch().trim() }
+            : { mode: "new_from_head", branch: branch().trim() };
+        wt = await ipc.gitAddWorktree(repoPath().trim(), worktreePath().trim(), spec);
+      }
+      await props.onSubmit(n, attachWt() ? null : cwd().trim() || null, wt);
     } catch (e) {
       setError(ipc.formatIpcError(e));
       setSubmitting(false);
@@ -141,10 +164,13 @@ export const NewTaskDialog: Component<NewTaskDialogProps> = (props) => {
           // 🔴 红线4:IME 组合态下,回车=确认候选词、Esc=取消候选,都不应触发对话框提交/关闭。
           // 否则中文/日文等用户敲回车选词时会被误当"提交"而直接建任务。
           if (e.isComposing || e.keyCode === 229) return;
-          if (e.key === "Escape" && !submitting()) props.onClose();
-          // L1:勾了 worktree 用 Cmd+Enter 提交,避免误触发
-          if (e.key === "Enter") {
-            if (!attachWt() || e.metaKey || e.ctrlKey) submit();
+          // 按钮持焦时 Enter 走按钮自身的点击行为(如取消/浏览目录),不劫持成提交
+          if (e.key === "Enter" && !(e.target instanceof HTMLButtonElement)) {
+            // L1:勾了 worktree 用 Cmd+Enter 提交,避免误触发
+            if (!attachWt() || e.metaKey || e.ctrlKey) {
+              e.preventDefault();
+              void submit();
+            }
           }
         }}
         style={{
@@ -318,20 +344,20 @@ export const NewTaskDialog: Component<NewTaskDialogProps> = (props) => {
                 />
               </div>
             </label>
+          </div>
+        </Show>
 
-            <Show when={error()}>
-              <div
-                data-testid="new-task-wt-error"
-                style={{
-                  "font-size": "12px",
-                  color: "var(--color-status-waiting)",
-                  "white-space": "pre-wrap",
-                  "word-break": "break-all",
-                }}
-              >
-                {error()}
-              </div>
-            </Show>
+        <Show when={error()}>
+          <div
+            data-testid="new-task-wt-error"
+            style={{
+              "font-size": "12px",
+              color: "var(--color-status-waiting)",
+              "white-space": "pre-wrap",
+              "word-break": "break-all",
+            }}
+          >
+            {error()}
           </div>
         </Show>
 

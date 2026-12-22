@@ -374,7 +374,7 @@
   "about.principle.multi_agent": "駕馭眾多 agent,而非被它們淹沒 —— 不只是把 agent 跑起來,更讓你一眼看清整片 agent,依狀態與紧迫度盡收眼底。",
   "about.principle.terminal": "終端機就是終端機 —— 把終端機的本職體驗打磨到位,絕不喧賓奪主、臃腫成 agent 工作台。",
   "about.principle.cjk": "CJK 原生支援 —— Unicode 15 grapheme、東亞寬字元、IME 輸入,以及絕不撕裂代理對／ZWJ 序列的複製。",
-  "about.principle.privacy": "本地優先 · 隱私至上 —— 零帳號、零遙測、不上傳任何資料。預設僅啟動時檢查一次更新(可在設定關閉);除此之外不主動聯網,唯讀不上傳。",
+  "about.principle.privacy": "本地優先 · 隱私至上 —— 零帳號、零遙測、不上傳任何資料。自動檢查更新預設關閉(僅手動點擊或在設定中開啟時檢查);開箱完全不主動聯網。",
   "about.principle.oss": "MIT 開源 —— 完全公開,歡迎審閱與貢獻。",
   "features.title": "核心功能",
   "features.group.agent": "Agent 感知",

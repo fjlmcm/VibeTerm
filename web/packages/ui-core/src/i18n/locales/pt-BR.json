@@ -374,7 +374,7 @@
   "about.principle.multi_agent": "Comande muitos agents em vez de se afogar neles — não só rodar agents, mas ver uma tela inteira deles num relance, por estado e urgência.",
   "about.principle.terminal": "Um terminal é um terminal — a experiência central de terminal, refinada; nunca se transformando num inchado workbench de agent.",
   "about.principle.cjk": "Suporte nativo a CJK — grafemas do Unicode 15, caracteres largos do leste asiático, entrada por IME e cópia que nunca quebra pares substitutos / sequências ZWJ.",
-  "about.principle.privacy": "Local primeiro · privacidade primeiro — sem conta, sem telemetria, não envia nada. Por padrão verifica atualizações uma vez ao iniciar (desativável nas Configurações); fora isso, offline.",
+  "about.principle.privacy": "Local primeiro · privacidade primeiro — sem conta, sem telemetria, não envia nada. A verificação automática de atualizações vem desativada por padrão (só roda ao clicar manualmente ou ativar nas Configurações); totalmente offline por padrão.",
   "about.principle.oss": "Código aberto MIT — totalmente público, revisões e contribuições bem-vindas.",
   "features.title": "Recursos principais",
   "features.group.agent": "Percepção de agents",

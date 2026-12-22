@@ -243,11 +243,30 @@ export interface StatuslineTabProps {
 
 const PROFILE_ORDER_HINT = ["default", "claude", "codex"];
 
+// 每条状态栏 item 的稳定客户端唯一 ID,保证增删/重排/多个重复 separator 不会错位
+interface KeyedStatusItem {
+  uid: string;
+  item: StatusLineItem;
+}
+
+let itemUidSeq = 0;
+const nextItemUid = () => `sli-${++itemUidSeq}`;
+
+function buildEntriesMap(cfg: StatusLineFile): Record<string, KeyedStatusItem[]> {
+  const out: Record<string, KeyedStatusItem[]> = {};
+  for (const [k, prof] of Object.entries(cfg.profiles)) {
+    if (!prof) continue;
+    out[k] = prof.items.map((item) => ({ uid: nextItemUid(), item }));
+  }
+  return out;
+}
+
 // ---- 主组件 ----
 
 export const StatuslineTab: Component<StatuslineTabProps> = (props) => {
   const [config, setConfig] = createSignal<StatusLineFile | null>(null);
-  const [selected, setSelected] = createSignal<{ profile: string; idx: number } | null>(null);
+  const [entriesByProfile, setEntriesByProfile] = createSignal<Record<string, KeyedStatusItem[]>>({});
+  const [selected, setSelected] = createSignal<{ profile: string; uid: string } | null>(null);
   const [currentAgent, setCurrentAgent] = createSignal<string | null>(null);
   const [addProfileOpen, setAddProfileOpen] = createSignal(false);
   const [alertMessage, setAlertMessage] = createSignal<string | null>(null);
@@ -256,7 +275,9 @@ export const StatuslineTab: Component<StatuslineTabProps> = (props) => {
 
   const reload = async () => {
     try {
-      setConfig(await ipc.getStatusLineConfig());
+      const cfg = await ipc.getStatusLineConfig();
+      setConfig(cfg);
+      setEntriesByProfile(buildEntriesMap(cfg));
     } catch (e) {
       console.warn("[statusline] load failed", e);
     }
@@ -308,53 +329,60 @@ export const StatuslineTab: Component<StatuslineTabProps> = (props) => {
     { equals: strArrayEq },
   );
 
-  const updateProfile = (key: string, profile: ProfileConfig) => {
+  const updateProfileEntries = (key: string, entries: KeyedStatusItem[]) => {
     const cfg = config();
     if (!cfg) return;
-    const next = { ...cfg, profiles: { ...cfg.profiles, [key]: profile } };
+    const profile = cfg.profiles[key] ?? { items: [] };
+    setEntriesByProfile((prev) => ({ ...prev, [key]: entries }));
+    const next = {
+      ...cfg,
+      profiles: {
+        ...cfg.profiles,
+        [key]: { ...profile, items: entries.map((e) => e.item) },
+      },
+    };
     void save(next);
   };
 
   const addItem = (profileKey: string, type: string) => {
-    const cfg = config();
-    if (!cfg) return;
-    const profile = cfg.profiles[profileKey] ?? { items: [] };
-    const items = [...profile.items, type as StatusLineItem];
-    updateProfile(profileKey, { ...profile, items });
+    const cur = entriesByProfile()[profileKey] ?? [];
+    updateProfileEntries(profileKey, [...cur, { uid: nextItemUid(), item: type as StatusLineItem }]);
   };
 
-  const removeItem = (profileKey: string, idx: number) => {
-    const cfg = config();
-    if (!cfg) return;
-    const profile = cfg.profiles[profileKey];
-    if (!profile) return;
-    const items = profile.items.filter((_, i) => i !== idx);
-    updateProfile(profileKey, { ...profile, items });
-    setSelected(null);
+  const removeItem = (profileKey: string, uid: string) => {
+    const cur = entriesByProfile()[profileKey];
+    if (!cur) return;
+    updateProfileEntries(
+      profileKey,
+      cur.filter((e) => e.uid !== uid),
+    );
+    if (selected()?.profile === profileKey && selected()?.uid === uid) {
+      setSelected(null);
+    }
   };
 
-  const reorderItem = (profileKey: string, fromIdx: number, toIdx: number) => {
-    const cfg = config();
-    if (!cfg) return;
-    const profile = cfg.profiles[profileKey];
-    if (!profile || fromIdx === toIdx) return;
-    const items = [...profile.items];
-    const [moved] = items.splice(fromIdx, 1);
-    items.splice(toIdx, 0, moved);
-    updateProfile(profileKey, { ...profile, items });
-    setSelected({ profile: profileKey, idx: toIdx });
+  const reorderItem = (profileKey: string, fromUid: string, toUid: string) => {
+    const cur = entriesByProfile()[profileKey];
+    if (!cur || fromUid === toUid) return;
+    const fromIdx = cur.findIndex((e) => e.uid === fromUid);
+    const toIdx = cur.findIndex((e) => e.uid === toUid);
+    if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return;
+    const next = [...cur];
+    const [moved] = next.splice(fromIdx, 1);
+    next.splice(toIdx, 0, moved);
+    updateProfileEntries(profileKey, next);
+    setSelected({ profile: profileKey, uid: moved.uid });
   };
 
-  const updateItemDetail = (profileKey: string, idx: number, patch: Partial<StatusLineItemDetail>) => {
-    const cfg = config();
-    if (!cfg) return;
-    const profile = cfg.profiles[profileKey];
-    if (!profile) return;
-    const cur = normalizeItem(profile.items[idx]);
-    const next: StatusLineItemDetail = { ...cur, ...patch };
-    const items = [...profile.items];
-    items[idx] = next;
-    updateProfile(profileKey, { ...profile, items });
+  const updateItemDetail = (profileKey: string, uid: string, patch: Partial<StatusLineItemDetail>) => {
+    const cur = entriesByProfile()[profileKey];
+    if (!cur) return;
+    const idx = cur.findIndex((e) => e.uid === uid);
+    if (idx < 0) return;
+    const nextDetail: StatusLineItemDetail = { ...normalizeItem(cur[idx].item), ...patch };
+    const next = [...cur];
+    next[idx] = { uid, item: nextDetail };
+    updateProfileEntries(profileKey, next);
   };
 
   const submitCustomProfile = (rawKey: string) => {
@@ -367,11 +395,16 @@ export const StatuslineTab: Component<StatuslineTabProps> = (props) => {
       setAlertMessage(t("statusbar.profile_exists", { key }));
       return;
     }
+    const items: StatusLineItem[] = ["current-dir", "git-branch"];
+    setEntriesByProfile((prev) => ({
+      ...prev,
+      [key]: items.map((item) => ({ uid: nextItemUid(), item })),
+    }));
     const next = {
       ...cfg,
       profiles: {
         ...cfg.profiles,
-        [key]: { display_name: key, items: ["current-dir", "git-branch"] as StatusLineItem[] },
+        [key]: { display_name: key, items },
       },
     };
     void save(next);
@@ -393,6 +426,12 @@ export const StatuslineTab: Component<StatuslineTabProps> = (props) => {
     if (!cfg) return;
     const nextProfiles = { ...cfg.profiles };
     delete nextProfiles[key];
+    setEntriesByProfile((prev) => {
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+    if (selected()?.profile === key) setSelected(null);
     void save({ ...cfg, profiles: nextProfiles });
   };
 
@@ -410,7 +449,6 @@ export const StatuslineTab: Component<StatuslineTabProps> = (props) => {
               "worktree-name",
               "git-branch",
               "git-stash-count",
-              "pr-status",
             ],
           },
           claude: {
@@ -452,11 +490,9 @@ export const StatuslineTab: Component<StatuslineTabProps> = (props) => {
 
   const selectedDetail = createMemo<StatusLineItemDetail | null>(() => {
     const s = selected();
-    const cfg = config();
-    if (!s || !cfg) return null;
-    const profile = cfg.profiles[s.profile];
-    if (!profile || s.idx >= profile.items.length) return null;
-    return normalizeItem(profile.items[s.idx]);
+    if (!s) return null;
+    const entry = entriesByProfile()[s.profile]?.find((e) => e.uid === s.uid);
+    return entry ? normalizeItem(entry.item) : null;
   });
 
   const selectedMeta = (): WidgetMeta | undefined => {
@@ -490,14 +526,15 @@ export const StatuslineTab: Component<StatuslineTabProps> = (props) => {
             <ProfileCard
               profileKey={key}
               profile={config()?.profiles[key] ?? { items: [] }}
+              entries={entriesByProfile()[key] ?? []}
               isCurrentTerminal={
                 currentAgent() === key || (!currentAgent() && key === "default")
               }
               onDelete={key === "default" ? undefined : () => requestDeleteProfile(key)}
-              selectedIdx={selected()?.profile === key ? selected()!.idx : null}
-              onSelect={(idx) => setSelected({ profile: key, idx })}
-              onReorder={(from, to) => reorderItem(key, from, to)}
-              onRemove={(idx) => removeItem(key, idx)}
+              selectedUid={selected()?.profile === key ? selected()!.uid : null}
+              onSelect={(uid) => setSelected({ profile: key, uid })}
+              onReorder={(fromUid, toUid) => reorderItem(key, fromUid, toUid)}
+              onRemove={(uid) => removeItem(key, uid)}
               onAddWidget={(type) => addItem(key, type)}
             />
           )}
@@ -526,7 +563,7 @@ export const StatuslineTab: Component<StatuslineTabProps> = (props) => {
               meta={selectedMeta()}
               profileKey={selected()!.profile}
               onClose={() => setSelected(null)}
-              onChange={(patch) => updateItemDetail(selected()!.profile, selected()!.idx, patch)}
+              onChange={(patch) => updateItemDetail(selected()!.profile, selected()!.uid, patch)}
             />
           </div>
         </Show>
@@ -585,29 +622,32 @@ export const StatuslineTab: Component<StatuslineTabProps> = (props) => {
 const ProfileCard: Component<{
   profileKey: string;
   profile: ProfileConfig;
+  entries: KeyedStatusItem[];
   isCurrentTerminal: boolean;
   onDelete?: () => void;
-  selectedIdx: number | null;
-  onSelect: (idx: number) => void;
-  onReorder: (from: number, to: number) => void;
-  onRemove: (idx: number) => void;
+  selectedUid: string | null;
+  onSelect: (uid: string) => void;
+  onReorder: (fromUid: string, toUid: string) => void;
+  onRemove: (uid: string) => void;
   onAddWidget: (type: string) => void;
 }> = (props) => {
   const [addOpen, setAddOpen] = createSignal(false);
 
   const mockCtx = createMemo(() => mockCtxFor(props.profileKey));
 
-  // 给每个 item 分配稳定 id (index based — 拖动期间数组不变, drop 时一次性 reorder)
-  const ids = () => props.profile.items.map((_, i) => `chip-${i}`);
+  // 稳定唯一 uid 列表:编辑字段时不重挂载 chip,增删/重排/重复 separator 与 SortableProvider 精确对齐
+  const entryUids = createMemo<string[]>(
+    () => props.entries.map((e) => e.uid),
+    [],
+    { equals: strArrayEq },
+  );
+  const itemByUid = (uid: string): StatusLineItem | undefined =>
+    props.entries.find((e) => e.uid === uid)?.item;
 
   const handleDragEnd = (event: { draggable: Draggable | null; droppable?: Droppable | null }) => {
     const { draggable, droppable } = event;
     if (!draggable || !droppable || draggable.id === droppable.id) return;
-    const from = parseInt(String(draggable.id).split("-")[1], 10);
-    const to = parseInt(String(droppable.id).split("-")[1], 10);
-    if (Number.isFinite(from) && Number.isFinite(to)) {
-      props.onReorder(from, to);
-    }
+    props.onReorder(String(draggable.id), String(droppable.id));
   };
 
   const renderedPreview = () => {
@@ -704,16 +744,20 @@ const ProfileCard: Component<{
         <div style={{ display: "flex", "flex-wrap": "wrap", gap: "4px", "align-items": "center" }}>
           <DragDropProvider onDragEnd={handleDragEnd} collisionDetector={closestCenter}>
             <DragDropSensors />
-            <SortableProvider ids={ids()}>
-              <For each={props.profile.items}>
-                {(raw, i) => (
-                  <SortableChip
-                    id={`chip-${i()}`}
-                    raw={raw}
-                    isSelected={props.selectedIdx === i()}
-                    onClick={() => props.onSelect(i())}
-                    onRemove={() => props.onRemove(i())}
-                  />
+            <SortableProvider ids={entryUids()}>
+              <For each={entryUids()}>
+                {(uid) => (
+                  <Show when={itemByUid(uid)}>
+                    {(raw) => (
+                      <SortableChip
+                        id={uid}
+                        raw={raw()}
+                        isSelected={props.selectedUid === uid}
+                        onClick={() => props.onSelect(uid)}
+                        onRemove={() => props.onRemove(uid)}
+                      />
+                    )}
+                  </Show>
                 )}
               </For>
             </SortableProvider>
@@ -1123,11 +1167,12 @@ const ItemEditor: Component<{
         <Field label={t("statusbar.max_width")}>
           <input
             type="number"
+            min="1"
             value={props.item.max_width ?? ""}
             placeholder={t("statusbar.unlimited")}
             onInput={(e) => {
               const n = parseInt(e.currentTarget.value, 10);
-              props.onChange({ max_width: Number.isFinite(n) ? n : undefined });
+              props.onChange({ max_width: Number.isFinite(n) && n > 0 ? n : undefined });
             }}
             style={{ ...inputStyle(), width: "80px" }}
           />

@@ -25,31 +25,110 @@ interface DiffFile {
   lines: DiffLine[];
 }
 
+const UTF8_ENCODER = new TextEncoder();
+const UTF8_DECODER = new TextDecoder("utf-8");
+
+/** 还原 git C-style 引号转义路径(含 CJK 的八进制 UTF-8 字节序列如 \346\265\213)。 */
+function unescapeGitQuoted(s: string): string {
+  const bytes: number[] = [];
+  const pushUtf8 = (ch: string) => {
+    for (const b of UTF8_ENCODER.encode(ch)) bytes.push(b);
+  };
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === "\\" && i + 1 < s.length) {
+      const next = s[i + 1];
+      if (next >= "0" && next <= "7" && i + 3 < s.length && /^[0-7]{3}$/.test(s.slice(i + 1, i + 4))) {
+        bytes.push(parseInt(s.slice(i + 1, i + 4), 8));
+        i += 3;
+        continue;
+      }
+      i++;
+      switch (next) {
+        case "n": bytes.push(0x0a); break;
+        case "r": bytes.push(0x0d); break;
+        case "t": bytes.push(0x09); break;
+        case "\\": bytes.push(0x5c); break;
+        case '"': bytes.push(0x22); break;
+        default: pushUtf8(next); break;
+      }
+    } else {
+      pushUtf8(s[i]);
+    }
+  }
+  return UTF8_DECODER.decode(new Uint8Array(bytes));
+}
+
+function parseDiffGitPath(line: string): string {
+  const rest = line.slice("diff --git ".length);
+  // 1) 右侧被双引号包裹: `diff --git ... "b/..."`(CJK / 特殊字符 / 空格)
+  if (rest.endsWith('"')) {
+    for (let i = rest.length - 2; i >= 0; i--) {
+      if (rest[i] === '"' && (i === 0 || rest[i - 1] === " ")) {
+        let bs = 0;
+        for (let j = i - 1; j >= 0 && rest[j] === "\\"; j--) bs++;
+        if (bs % 2 === 0) {
+          const unquoted = unescapeGitQuoted(rest.slice(i + 1, -1));
+          return unquoted.startsWith("b/") ? unquoted.slice(2) : unquoted;
+        }
+      }
+    }
+  }
+  // 2) 仅左侧被双引号包裹(重命名场景):跳过左侧引号串后取右侧
+  if (rest.startsWith('"')) {
+    let i = 1;
+    while (i < rest.length) {
+      if (rest[i] === "\\") {
+        i += 2;
+        continue;
+      }
+      if (rest[i] === '"') {
+        i++;
+        break;
+      }
+      i++;
+    }
+    const tail = rest.slice(i).trimStart();
+    return tail.startsWith("b/") ? tail.slice(2) : tail;
+  }
+  // 3) 两侧未加引号:先找对称 `a/<p> b/<p>`(含空格路径精准切分),再回退最后一个 ` b/`
+  const sep = " b/";
+  if (rest.startsWith("a/")) {
+    let pos = rest.indexOf(sep);
+    while (pos > 0) {
+      const left = rest.slice(2, pos);
+      const right = rest.slice(pos + sep.length);
+      if (left === right) return right;
+      pos = rest.indexOf(sep, pos + 1);
+    }
+    const lastIdx = rest.lastIndexOf(sep);
+    if (lastIdx > 0) return rest.slice(lastIdx + sep.length);
+  }
+  return rest;
+}
+
 // 把 unified diff 原文解析为 文件 → 行。简单稳健,不依赖外部库。
 function parseUnifiedDiff(raw: string): DiffFile[] {
   const files: DiffFile[] = [];
   let cur: DiffFile | null = null;
+  let inHunk = false;
   for (const line of raw.split("\n")) {
     if (line.startsWith("diff --git ")) {
-      // 形如 "diff --git a/src/foo.rs b/src/foo.rs"
-      const m = line.match(/ b\/(.+)$/);
-      cur = { path: m ? m[1] : line.slice("diff --git ".length), lines: [] };
+      cur = { path: parseDiffGitPath(line), lines: [] };
       files.push(cur);
+      inHunk = false;
       continue;
     }
     if (!cur) continue;
-    if (
-      line.startsWith("index ") ||
-      line.startsWith("--- ") ||
-      line.startsWith("+++ ") ||
-      line.startsWith("new file") ||
-      line.startsWith("deleted file") ||
-      line.startsWith("rename ") ||
-      line.startsWith("similarity ") ||
-      line.startsWith("@@")
-    ) {
+    if (line.startsWith("@@")) {
+      inHunk = true;
       cur.lines.push({ kind: "meta", text: line });
-    } else if (line.startsWith("+")) {
+      continue;
+    }
+    if (!inHunk) {
+      cur.lines.push({ kind: "meta", text: line });
+      continue;
+    }
+    if (line.startsWith("+")) {
       cur.lines.push({ kind: "add", text: line });
     } else if (line.startsWith("-")) {
       cur.lines.push({ kind: "del", text: line });
@@ -85,14 +164,17 @@ export interface DiffViewerProps {
 export const DiffViewer: Component<DiffViewerProps> = (props) => {
   const [source, setSource] = createSignal<Source>("unstaged");
 
-  const [data] = createResource(source, async (s) => {
-    try {
-      return await ipc.gitDiff(props.cwd, s);
-    } catch (e) {
-      console.error("[diff] gitDiff failed", e);
-      return null;
-    }
-  });
+  const [data] = createResource(
+    () => ({ cwd: props.cwd, source: source() }),
+    async ({ cwd, source: s }) => {
+      try {
+        return await ipc.gitDiff(cwd, s);
+      } catch (e) {
+        console.error("[diff] gitDiff failed", e);
+        return null;
+      }
+    },
+  );
 
   const files = createMemo(() => {
     const d = data();
@@ -104,11 +186,12 @@ export const DiffViewer: Component<DiffViewerProps> = (props) => {
     if (e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();
+      e.stopImmediatePropagation();
       props.onClose();
     }
   };
-  onMount(() => window.addEventListener("keydown", onKey));
-  onCleanup(() => window.removeEventListener("keydown", onKey));
+  onMount(() => window.addEventListener("keydown", onKey, true));
+  onCleanup(() => window.removeEventListener("keydown", onKey, true));
 
   const tab = (s: Source, label: string) => (
     <button

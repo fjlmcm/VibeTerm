@@ -74,7 +74,6 @@ function defaultConfig(): StatusLineFile {
           "worktree-name",
           "git-branch",
           "git-stash-count",
-          "pr-status",
         ],
       },
       claude: {
@@ -144,6 +143,25 @@ export const StatusBar: Component<StatusBarProps> = (props) => {
   // 每次发起新一轮刷新自增; refreshAll 捕获当时的 gen, await 恢复后比对,
   // 不一致说明已被更新的刷新 (切终端 / 下一轮轮询 / 事件) 取代, 直接放弃, 防竞态覆盖.
   let currentGen = 0;
+
+  // 按当前 agentKind 选 profile (没匹配 → default)
+  const activeProfile = createMemo(() => {
+    const cfg = config();
+    const kind = agentKind() ?? "default";
+    return cfg?.profiles?.[kind] ?? cfg?.profiles?.default ?? { items: [] };
+  });
+
+  // 仅随 profile / config 变化更新 item 列表;每个 widget 在独立 <WidgetSlot> 内细粒度订阅自身信号,
+  // 避免任意高频信号变更导致整条状态栏所有 widget DOM 节点被销毁重建。
+  const activeItems = createMemo<StatusLineItemDetail[]>(() =>
+    (activeProfile().items ?? [])
+      .map(statusLineItemDetail)
+      .filter((item) => !item.hide && Boolean(WIDGETS[item.type])),
+  );
+
+  // 仅当当前激活 profile 显式启用(且未 hide)指定 widget 时才触发昂贵/联网 IPC(如 ghPrStatus)
+  const activeProfileHasItem = (type: string): boolean =>
+    activeItems().some((item) => item.type === type);
 
   // ---- 数据拉取 (分档) ----
   // gen 仅在切换终端时自增 (见 createEffect); 各档/事件共享当前 gen, 写的是
@@ -223,7 +241,7 @@ export const StatusBar: Component<StatusBarProps> = (props) => {
       // tokens-today 跨 cwd 累计, 跟 cwd 无关
       setTokensToday(tokensToday);
       const c = cwd();
-      if (c) {
+      if (c && activeProfileHasItem("pr-status")) {
         const pr = await ghPrStatus(c);
         if (gen !== currentGen) return;
         setPrStatus(pr);
@@ -305,7 +323,14 @@ export const StatusBar: Component<StatusBarProps> = (props) => {
       setCache(initialCache);
       const initialCfg = await getStatusLineConfig();
       if (disposed) return;
-      if (initialCfg) setConfig(initialCfg);
+      if (initialCfg) {
+        setConfig(initialCfg);
+        if (activeProfileHasItem("pr-status") && props.activeTerminalId != null) {
+          void refreshSlow(props.activeTerminalId, currentGen);
+        } else if (!activeProfileHasItem("pr-status")) {
+          setPrStatus(null);
+        }
+      }
     } catch (e) {
       console.warn("[status-bar] initial fetch failed", e);
     }
@@ -342,7 +367,14 @@ export const StatusBar: Component<StatusBarProps> = (props) => {
       const u4 = await onStatusLineConfigChanged(async () => {
         try {
           const cfg = await getStatusLineConfig();
-          if (!disposed && cfg) setConfig(cfg);
+          if (!disposed && cfg) {
+            setConfig(cfg);
+            if (!activeProfileHasItem("pr-status")) {
+              setPrStatus(null);
+            } else if (props.activeTerminalId != null) {
+              void refreshSlow(props.activeTerminalId, currentGen);
+            }
+          }
         } catch (e) {
           console.warn("[status-bar] reload config failed", e);
         }
@@ -388,21 +420,6 @@ export const StatusBar: Component<StatusBarProps> = (props) => {
     codexBlock,
     task: () => props.activeTask ?? null,
   };
-
-  // 按当前 agentKind 选 profile (没匹配 → default)
-  const activeProfile = createMemo(() => {
-    const cfg = config();
-    const kind = agentKind() ?? "default";
-    return cfg?.profiles?.[kind] ?? cfg?.profiles?.default ?? { items: [] };
-  });
-
-  // 仅随 profile / config 变化更新 item 列表;每个 widget 在独立 <WidgetSlot> 内细粒度订阅自身信号,
-  // 避免任意高频信号变更导致整条状态栏所有 widget DOM 节点被销毁重建。
-  const activeItems = createMemo<StatusLineItemDetail[]>(() =>
-    (activeProfile().items ?? [])
-      .map(statusLineItemDetail)
-      .filter((item) => !item.hide && Boolean(WIDGETS[item.type])),
-  );
 
   const hasAnyData = createMemo(() => {
     const items = activeItems();

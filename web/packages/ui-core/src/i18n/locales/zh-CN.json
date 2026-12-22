@@ -374,7 +374,7 @@
   "about.principle.multi_agent": "驾驭多 agent,而非被它们淹没 —— 不只是跑 agent,更让你一眼看清满屏 agent 的状态与紧迫度,从容编排。",
   "about.principle.terminal": "终端是终端 —— 把终端本职打磨到极致,不喧宾夺主、不臃肿成 agent 工作台。",
   "about.principle.cjk": "CJK 原生支持 —— Unicode 15 grapheme、东亚宽字符、IME 输入、不撕裂代理对 / ZWJ 的复制,中日韩全程照顾。",
-  "about.principle.privacy": "本地优先 · 隐私至上 —— 零账号、零遥测、不上传任何数据。默认仅启动时检查一次更新(可在设置关闭);除此之外不主动联网,只读不上传。",
+  "about.principle.privacy": "本地优先 · 隐私至上 —— 零账号、零遥测、不上传任何数据。自动检查更新默认关闭(仅手动点击或在设置中开启时检查);开箱完全不主动联网。",
   "about.principle.oss": "MIT 开源 —— 代码完全公开,欢迎审阅与贡献。",
   "features.title": "核心特性",
   "features.group.agent": "Agent 感知",

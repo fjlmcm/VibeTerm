@@ -374,7 +374,7 @@
   "about.principle.multi_agent": "Piloter une foule d'agents au lieu de s'y noyer — pas seulement les faire tourner, mais voir tout un écran d'agents d'un coup d'œil, par état et par urgence.",
   "about.principle.terminal": "Un terminal est un terminal — l'expérience terminale au cœur, peaufinée ; sans jamais déborder en atelier d'agents pléthorique.",
   "about.principle.cjk": "Prise en charge native du CJK — graphèmes Unicode 15, caractères larges d'Asie de l'Est, saisie IME, et une copie qui ne casse jamais les paires de substitution / les séquences ZWJ.",
-  "about.principle.privacy": "Local d'abord · vie privée d'abord — pas de compte, pas de télémétrie, rien n'est envoyé. Vérifie les mises à jour une fois au démarrage par défaut (désactivable dans les Réglages) ; sinon hors ligne.",
+  "about.principle.privacy": "Local d'abord · vie privée d'abord — pas de compte, pas de télémétrie, rien n'est envoyé. La vérification automatique des mises à jour est désactivée par défaut (uniquement au clic manuel ou si activée dans les Réglages) ; entièrement hors ligne par défaut.",
   "about.principle.oss": "Open source MIT — entièrement public, revues et contributions bienvenues.",
   "features.title": "Fonctionnalités clés",
   "features.group.agent": "Conscience des agents",

@@ -105,7 +105,7 @@ export function collectClaudeData(ctx: RenderContext): AgentPanelData {
     model: s?.model ?? null,
     provider: null,
     plan,
-    effort: null,
+    effort: s?.effort ?? ctx.task()?.effort ?? null,
     sessionId: s?.session_id ?? null,
     contextTokens: s?.context_tokens ?? null,
     contextWindow: s?.context_window ?? null,

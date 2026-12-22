@@ -6,7 +6,42 @@
 import { For, Show, createEffect, createMemo, createSignal, onMount, onCleanup } from "solid-js";
 import { render } from "solid-js/web";
 
-import { Terminal, TaskList, Titlebar, theme as themeMod, ipc, t, SplitView, singleLeaf, splitLeaf, removeLeaf, newSlotId, bumpSlotIdAtLeast, collectSlots, setRatiosAt, initKeybindings, createKeybindingDispatcher, focusTerminal, rightmostBottomSlot, StatusBar, playNotifySound, shouldConfirmCloseTask, loadSavedScrollback, startScrollbackAutosave, modKeyLabel, isMacPlatform, isWindowsPlatform, performEditCopy, performSelectAll, performFindInTerminal, type SplitNode } from "@vibeterm/ui-core";
+import {
+  Terminal,
+  TaskList,
+  Titlebar,
+  theme as themeMod,
+  ipc,
+  t,
+  SplitView,
+  singleLeaf,
+  splitLeaf,
+  removeLeaf,
+  newSlotId,
+  bumpSlotIdAtLeast,
+  collectSlots,
+  setRatiosAt,
+  initKeybindings,
+  createKeybindingDispatcher,
+  matchChord,
+  resetDoubleTap,
+  isKeybindingRecording,
+  focusTerminal,
+  rightmostBottomSlot,
+  StatusBar,
+  playNotifySound,
+  disposeNotifyAudio,
+  shouldConfirmCloseTask,
+  loadSavedScrollback,
+  startScrollbackAutosave,
+  modKeyLabel,
+  isMacPlatform,
+  shellQuoteOne,
+  performEditCopy,
+  performSelectAll,
+  performFindInTerminal,
+  type SplitNode,
+} from "@vibeterm/ui-core";
 import { Plus, X, Settings as SettingsIcon, SplitSquareHorizontal, SplitSquareVertical } from "lucide-solid";
 import { check as checkUpdate } from "@tauri-apps/plugin-updater";
 import type { TaskDto, Theme, LayoutTemplate } from "@vibeterm/ipc-types";
@@ -75,21 +110,28 @@ function App() {
       // private mode / quota — 忽略
     }
   };
+  let stopSidebarDrag: (() => void) | null = null;
+  onCleanup(() => stopSidebarDrag?.());
   const startSidebarDrag = (e: MouseEvent) => {
     e.preventDefault();
+    stopSidebarDrag?.();
     const startX = e.clientX;
     const initialWidth = sidebarWidth();
     const onMove = (mv: MouseEvent) => {
       const next = Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, initialWidth + (mv.clientX - startX)));
       setSidebarWidth(next);
     };
-    const onUp = () => {
+    const finish = () => {
       window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("mouseup", finish);
+      window.removeEventListener("blur", finish);
+      if (stopSidebarDrag === finish) stopSidebarDrag = null;
       persistSidebarWidth(sidebarWidth());
     };
+    stopSidebarDrag = finish;
     window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
+    window.addEventListener("mouseup", finish);
+    window.addEventListener("blur", finish);
   };
   // (taskId, slotId) → terminal_id 映射(Terminal 组件 spawn 完成时回填)。
   // 注意 slot_id 是 per-task 命名空间(不同 task 都有 slot 0),所以必须复合 key。
@@ -114,8 +156,23 @@ function App() {
   onCleanup(() => {
     for (const t of pendingTimers) clearTimeout(t);
     pendingTimers.clear();
+    disposeNotifyAudio();
   });
   const [activeTerminalId, setActiveTerminalId] = createSignal<number | null>(null);
+
+  // 单点同步后端 active_main:只要激活的是非浮窗任务即通知后端(memo 去重,避免 tasks_changed 高频重发)。
+  const activeMainTaskId = createMemo<number | null>(() => {
+    const tid = activeTaskId();
+    if (tid === null) return null;
+    const tk = tasks().find((t) => t.id === tid);
+    if (!tk || tk.location.kind === "Floating") return null;
+    return tid;
+  });
+  createEffect(() => {
+    const tid = activeMainTaskId();
+    if (tid === null) return;
+    ipc.setActiveTask(tid).catch((e) => console.warn("[main] setActiveTask failed", e));
+  });
 
   // "离开期间某 agent 终端刚完成" 的待消费记录:taskId → terminalId(最近一次完成覆盖)。
   // agent_terminal_completed 事件在该 task 非当前激活时写入;切回该 task 时一次性消费,
@@ -236,48 +293,102 @@ function App() {
     prev_task: () => cycleTask(-1),
   });
 
+  const scheduleWriteCommand = (termId: number, cmd: string) => {
+    const timer = setTimeout(() => {
+      pendingTimers.delete(timer);
+      ipc.writePty(termId, PTY_ENCODER.encode(cmd + "\r")).catch((e) =>
+        console.error("[main] command send failed", e),
+      );
+    }, 150);
+    pendingTimers.add(timer);
+  };
+
+  const queueOrWriteSlotCommand = (taskId: number, slotId: number, cmd: string) => {
+    const key = slotKey(taskId, slotId);
+    const existing = slotToTerm().get(key);
+    if (existing !== undefined) {
+      scheduleWriteCommand(existing, cmd);
+      return;
+    }
+    setPendingCommands((m) => {
+      const nx = new Map(m);
+      nx.set(key, cmd);
+      return nx;
+    });
+    const ready = slotToTerm().get(key);
+    if (ready !== undefined) {
+      consumePendingCommand(taskId, slotId, ready);
+    }
+  };
+
+  // A4 Custom Actions 统一执行入口(快捷键 + 命令面板共用),完整处理 new_task 返回值。
+  const runCustomAction = async (actionId: string) => {
+    try {
+      const res = await ipc.executeAction(actionId, activeTerminalId() ?? null);
+      if (res.kind === "new_task") {
+        if (res.command) {
+          queueOrWriteSlotCommand(res.task_id, 0, res.command);
+        }
+        setActiveTaskId(res.task_id);
+      }
+    } catch (err) {
+      console.error(`[main] executeAction(${actionId}) failed`, err);
+    }
+  };
+
   const onKey = (e: KeyboardEvent) => {
+    // 快捷键录入期间完全放行,让录入框捕获按键且不触发任何全局动作
+    if (isKeybindingRecording()) return;
     // 🔴 红线4:IME 组合态(中文/日文候选)下任何按键交给输入法,不驱动全局快捷键——
     // 子组件(palette 等)各自守门后事件仍会冒泡到 window,Esc 取消候选若不在这拦,
     // 会把整个面板关掉、输入全丢(7daf710 修的症状漏了这条冒泡路径)。
     if (e.isComposing || e.keyCode === 229) return;
-    // custom action (A4 自定义快捷键):焦点在可编辑控件(任务重命名/对话框输入)时跳过,
-    // 防止 Shift+字母 这类宽松 shortcut 把用户正常打字劫持成命令注入终端。
+    // custom action (A4 自定义快捷键):焦点在普通可编辑控件(任务重命名/对话框输入)时跳过,
+    // 但放行终端的 xterm-helper-textarea,使自定义快捷键在终端聚焦时同样可用。
     const target = e.target as HTMLElement | null;
     const inEditable =
       !!target &&
       (target.tagName === "INPUT" ||
-        target.tagName === "TEXTAREA" ||
+        (target.tagName === "TEXTAREA" && !target.classList.contains("xterm-helper-textarea")) ||
         target.isContentEditable);
-    const norm = normalizeShortcut(e);
-    if (norm && !inEditable) {
-      const a = actionsList().find((x) => x.shortcut && normalizeShortcutStr(x.shortcut) === norm);
+    if (!inEditable && !e.repeat) {
+      const a = actionsList().find((x) => x.shortcut && matchChord(e, x.shortcut));
       if (a) {
         e.preventDefault();
-        ipc.executeAction(a.id, activeTerminalId() ?? null).catch((err) =>
-          console.error(`[main] executeAction(${a.id}) failed`, err),
-        );
+        e.stopImmediatePropagation();
+        void runCustomAction(a.id);
         return;
       }
     }
     // keybindings.toml 命令
     if (globalDispatcher(e)) return;
-    // Cmd+1..9 (macOS) / Ctrl+1..9 (非 macOS) 跳第 N 个任务 — 不劫持 macOS Ctrl+1..9
-    const isPrimaryMod = isMacPlatform()
-      ? e.metaKey && !e.ctrlKey
-      : e.ctrlKey && !e.metaKey;
-    if (isPrimaryMod && !e.shiftKey && !e.altKey && /^[1-9]$/.test(e.key)) {
+    // Cmd+1..9 (macOS) / Ctrl+Alt+1..9 (Windows/Linux) 跳第 N 个任务:
+    // 非 macOS 不用 Ctrl+1..9(避免拦截 Ctrl+3..7 PTY 控制字节)也不用 Alt+1..9(保留 readline)
+    const isTaskSwitchMod = isMacPlatform()
+      ? e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey
+      : e.ctrlKey && e.altKey && !e.metaKey && !e.shiftKey;
+    if (isTaskSwitchMod && !e.repeat && /^[1-9]$/.test(e.key)) {
       e.preventDefault();
+      e.stopImmediatePropagation();
       const idx = parseInt(e.key, 10) - 1;
       const list = tasks();
       if (list[idx]) setActiveTaskId(list[idx].id);
-    } else if (e.key === "Escape") {
+    }
+  };
+  // Escape 兜底留冒泡阶段,让嵌套对话框 / PromptRow / CatalogPopover 优先消费而不误关设置面板
+  const onEscapeFallback = (e: KeyboardEvent) => {
+    if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || isKeybindingRecording()) return;
+    if (e.key === "Escape") {
       setPaletteOpen(false);
       setSettingsOpen(false);
     }
   };
-  window.addEventListener("keydown", onKey);
-  onCleanup(() => window.removeEventListener("keydown", onKey));
+  window.addEventListener("keydown", onKey, true);
+  window.addEventListener("keydown", onEscapeFallback);
+  onCleanup(() => {
+    window.removeEventListener("keydown", onKey, true);
+    window.removeEventListener("keydown", onEscapeFallback);
+  });
 
   const handleTasksChanged = (list: TaskDto[]) => {
     const prev = tasks();
@@ -331,6 +442,8 @@ function App() {
   };
 
   const handleWindowAction = (action: string) => {
+    resetDoubleTap();
+    if (isKeybindingRecording()) return;
     switch (action) {
       case "edit_copy": performEditCopy(); break;
       case "edit_select_all": performSelectAll(); break;
@@ -345,6 +458,8 @@ function App() {
   };
 
   const handleGlobalAction = (action: string) => {
+    resetDoubleTap();
+    if (isKeybindingRecording()) return;
     switch (action) {
       case "command_palette": setPaletteOpen((v) => !v); break;
       case "new_task": handleCreateTask(); break;
@@ -466,7 +581,10 @@ function App() {
       // 不上传、零遥测、不自动下载安装。发现新版只在设置按钮显示角标;安装永远是用户手动点。
       if (cfg.auto_check_updates) {
         checkUpdate()
-          .then((u) => setUpdateAvailable(u !== null))
+          .then((u) => {
+            setUpdateAvailable(u !== null);
+            if (u) void u.close().catch(() => {});
+          })
           .catch((e) => console.error("[main] auto update check failed", e));
       }
     } catch (e) {
@@ -532,34 +650,25 @@ function App() {
     cwd: string | null,
     worktree: import("@vibeterm/ipc-types").WorktreeRef | null,
   ) => {
+    const task = await ipc.createTask({ name, cwd, worktree });
+    setActiveTaskId(task.id);
     setNewTaskOpen(false);
-    try {
-      const task = await ipc.createTask({ name, cwd, worktree });
-      setActiveTaskId(task.id);
-      // 后端 create_task 已带 split_tree=Leaf(0) 默认;不需要再 ensure
-    } catch (e) {
-      console.error("[main] create_task failed", e);
-    }
+    // 后端 create_task 已带 split_tree=Leaf(0) 默认;不需要再 ensure
   };
 
   // G6:应用布局模板 —— 创建任务 + 按 panes 构建分屏树 + 登记各 pane 启动命令(onReady 消费)。
   // 链式模型:pane[0]=根 leaf(slot 0,复用 create_task 默认),后续每个把上一个按其方向劈开。
   const applyLayout = async (tpl: LayoutTemplate) => {
     const buildCmd = (p: { command?: string | null; cwd?: string | null }): string | null => {
-      if (!p.command) return null;
-      if (!p.cwd) return p.command;
-      if (isWindowsPlatform()) {
-        // 双引号 + `;`:pwsh 7 与 powershell 5 都认(`&&` 仅 pwsh 7、单引号 cmd 不认)。
-        // 转义 PowerShell 双引号元字符(` / $ / "),防路径注入或变量展开。
-        const escaped = p.cwd.replace(/([`$"])/g, "`$1");
-        return `cd "${escaped}"; ${p.command}`;
-      }
-      // 单引号包裹 cwd 防空格/特殊字符;内部单引号转义
-      return `cd '${p.cwd.replace(/'/g, "'\\''")}' && ${p.command}`;
+      const cwd = p.cwd?.trim() || null;
+      const cmd = p.command?.trim() || null;
+      if (!cwd && !cmd) return null;
+      if (!cwd) return cmd;
+      const cdCmd = `cd ${shellQuoteOne(cwd)}`;
+      return cmd ? `${cdCmd} && ${cmd}` : cdCmd;
     };
     try {
       const task = await ipc.createTask({ name: tpl.name, cwd: tpl.cwd ?? null, worktree: null });
-      setActiveTaskId(task.id);
       const panes = tpl.panes.length > 0 ? tpl.panes : [{ command: null }];
       let tree: SplitNode = singleLeaf(0);
       const cmdBySlot = new Map<string, string>();
@@ -579,9 +688,29 @@ function App() {
         for (const [k, v] of cmdBySlot) nx.set(k, v);
         return nx;
       });
+      // 若 slot 0 的 Terminal 在 createTask → pendingCommands 窗口内已就绪,直接补发
+      const existingTerm0 = slotToTerm().get(slotKey(task.id, 0));
+      if (existingTerm0 !== undefined) {
+        consumePendingCommand(task.id, 0, existingTerm0);
+      }
+      setActiveTaskId(task.id);
       writeSplitTree(task.id, tree);
     } catch (e) {
       console.error("[main] applyLayout failed", e);
+    }
+  };
+
+  // 解析当前任务/终端的工作目录:task.cwd 为空时回退查当前活跃终端的实时 cwd
+  const resolveActiveCwd = async (): Promise<string | null> => {
+    const tkCwd = activeTask()?.cwd;
+    if (tkCwd) return tkCwd;
+    const tid = activeTerminalId();
+    if (tid === null) return null;
+    try {
+      return await ipc.getTerminalCwd(tid);
+    } catch (e) {
+      console.warn("[main] getTerminalCwd failed", e);
+      return null;
     }
   };
 
@@ -601,15 +730,23 @@ function App() {
     setActiveSlotFor(taskId, newSlot);
   };
 
+  const openDiff = async () => {
+    setPaletteOpen(false);
+    const cwd = await resolveActiveCwd();
+    if (!disposed && cwd) setDiffCwd(cwd);
+  };
+
   // Y1–Y3:恢复当前任务的 agent 会话 —— 只读嗅探 session_id 构造 resume 命令,
   // 开一个新 pane 跑它。用户手动触发,无 hook、无自动执行。
   const resumeAgent = async () => {
     const tk = activeTask();
-    if (!tk || !tk.cwd) return;
+    if (!tk) return;
+    const cwd = await resolveActiveCwd();
+    if (!cwd) return;
     try {
-      const info = await ipc.agentResumeCommand(tk.cwd, tk.agent_kind ?? null);
+      const info = await ipc.agentResumeCommand(cwd, tk.agent_kind ?? null);
       if (info) spawnPaneWithCommand(tk.id, info.command);
-      else console.warn("[main] no resumable agent session for", tk.cwd);
+      else console.warn("[main] no resumable agent session for", cwd);
     } catch (e) {
       console.error("[main] resumeAgent failed", e);
     }
@@ -625,13 +762,7 @@ function App() {
       nx.delete(key);
       return nx;
     });
-    const timer = setTimeout(() => {
-      pendingTimers.delete(timer);
-      ipc.writePty(termId, PTY_ENCODER.encode(cmd + "\r")).catch((e) =>
-        console.error("[main] layout command send failed", e),
-      );
-    }, 150);
-    pendingTimers.add(timer);
+    scheduleWriteCommand(termId, cmd);
   };
 
   // 关闭确认 — 可选同时 git worktree remove(+ force 若 dirty)
@@ -1133,11 +1264,8 @@ function App() {
             setPaletteOpen(false);
             setSettingsOpen(true);
           }}
-          onOpenDiff={() => {
-            const cwd = activeTask()?.cwd ?? null;
-            setPaletteOpen(false);
-            if (cwd) setDiffCwd(cwd);
-          }}
+          onOpenDiff={openDiff}
+          onExecuteAction={runCustomAction}
           onApplyLayout={applyLayout}
           onResumeAgent={resumeAgent}
         />
@@ -1246,37 +1374,6 @@ function tabBtnStyle(active: boolean) {
     "min-width": "28px",
     "min-height": "24px",
   };
-}
-
-// A4 Custom Actions shortcut 解析:
-//   - 把 KeyboardEvent 标准化成 "MOD+SHIFT+R" 等规范字符串
-//   - 把 actions.toml 里写的 "Mod+Shift+R" 标准化成相同形式
-//   - 比较时大小写不敏感 / Mod ≡ Cmd/Ctrl
-function normalizeShortcut(e: KeyboardEvent): string | null {
-  const parts: string[] = [];
-  if (e.metaKey || e.ctrlKey) parts.push("MOD");
-  if (e.altKey) parts.push("ALT");
-  if (e.shiftKey) parts.push("SHIFT");
-  const k = e.key;
-  if (!k || k === "Meta" || k === "Control" || k === "Alt" || k === "Shift") return null;
-  parts.push(k.length === 1 ? k.toUpperCase() : k);
-  // 至少要有修饰键,否则任意字母都可能命中,误触
-  if (parts.length === 1) return null;
-  return parts.join("+");
-}
-
-function normalizeShortcutStr(s: string): string {
-  return s
-    .split("+")
-    .map((p) => p.trim())
-    .map((p) => {
-      const u = p.toUpperCase();
-      if (u === "CMD" || u === "CTRL" || u === "CONTROL" || u === "MOD" || u === "META") return "MOD";
-      if (u === "OPTION" || u === "OPT" || u === "ALT") return "ALT";
-      if (u === "SHIFT") return "SHIFT";
-      return p.length === 1 ? p.toUpperCase() : p;
-    })
-    .join("+");
 }
 
 const root = document.getElementById("root");

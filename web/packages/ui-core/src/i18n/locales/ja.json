@@ -374,7 +374,7 @@
   "about.principle.multi_agent": "多数の agent に飲まれず、使いこなす —— ただ agent を動かすだけでなく、画面いっぱいの agent を状態と緊急度で一目把握。",
   "about.principle.terminal": "ターミナルはターミナル —— 本分を磨き抜き、肥大化した agent ワークベンチに成り下がりません。",
   "about.principle.cjk": "CJK ネイティブ対応 —— Unicode 15 grapheme、東アジアの全角、IME 入力、サロゲートペア / ZWJ を壊さないコピー。",
-  "about.principle.privacy": "ローカル優先・プライバシー優先 —— アカウントなし、テレメトリなし、何もアップロードしません。既定では起動時に一度だけ更新を確認(設定で無効化可)。それ以外は通信しません。",
+  "about.principle.privacy": "ローカル優先・プライバシー優先 —— アカウントなし、テレメトリなし、何もアップロードしません。自動更新確認は既定でオフ(手動クリックまたは設定で有効にした場合のみ確認)。初期状態では一切通信しません。",
   "about.principle.oss": "MIT オープンソース —— コードは完全公開、レビューと貢献を歓迎します。",
   "features.title": "主な機能",
   "features.group.agent": "Agent 把握",

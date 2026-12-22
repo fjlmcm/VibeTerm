@@ -55,8 +55,8 @@ const INSPIRATION: { name: string; by?: string; url?: string; note: string }[] =
 /** 技术栈致谢分组:组标题 i18n key + 依赖名(专有名词不翻译)。 */
 const CREDITS: { group: string; items: string[] }[] = [
   { group: "about.credits.framework", items: ["Tauri 2", "SolidJS", "xterm.js", "WebGL / fit / search / web-links / unicode-graphemes"] },
-  { group: "about.credits.rust", items: ["portable-pty", "tokio", "serde", "notify", "chrono", "tracing", "thiserror", "image", "blake3", "base64", "ureq", "which", "tempfile", "cocoa"] },
-  { group: "about.credits.frontend", items: ["lucide-solid", "solid-dnd", "@tauri-apps/api", "Vite"] },
+  { group: "about.credits.rust", items: ["portable-pty", "tokio", "serde", "notify", "chrono", "tracing", "thiserror", "image", "blake3", "base64", "rodio", "which", "tempfile", "objc2", "window-vibrancy"] },
+  { group: "about.credits.frontend", items: ["lucide-solid", "solid-dnd", "@tauri-apps/api", "@xterm/addon-serialize", "Vite"] },
   { group: "about.credits.themes", items: ["Gruvbox", "Nord", "Tokyo Night", "Catppuccin", "Solarized"] },
 ];
 

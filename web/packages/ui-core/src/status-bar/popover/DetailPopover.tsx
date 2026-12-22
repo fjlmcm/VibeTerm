@@ -23,6 +23,7 @@ export const DetailPopover: Component<DetailPopoverProps> = (props) => {
   onMount(() => {
     const recompute = () => setPos(computeAnchor(props.anchor?.getBoundingClientRect()));
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === "Escape") {
         e.preventDefault();
         props.onClose();

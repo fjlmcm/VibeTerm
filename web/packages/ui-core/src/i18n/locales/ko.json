@@ -374,7 +374,7 @@
   "about.principle.multi_agent": "수많은 agent에 휘둘리지 말고 부리세요 — 단순히 agent를 돌리는 데 그치지 않고, 화면 가득한 agent를 상태와 긴급도로 한눈에 봅니다.",
   "about.principle.terminal": "터미널은 터미널 — 터미널 본연의 경험을 끝까지 다듬되, 비대한 agent 작업대로 변질되지 않습니다.",
   "about.principle.cjk": "CJK 네이티브 지원 — Unicode 15 grapheme, 동아시아 전각 문자, IME 입력, 그리고 surrogate pair / ZWJ 시퀀스를 절대 끊지 않는 복사.",
-  "about.principle.privacy": "로컬 우선 · 프라이버시 우선 —— 계정 없음, 텔레메트리 없음, 아무것도 업로드하지 않음. 기본적으로 시작 시 한 번 업데이트를 확인합니다(설정에서 끌 수 있음). 그 외에는 네트워크를 사용하지 않습니다.",
+  "about.principle.privacy": "로컬 우선 · 프라이버시 우선 —— 계정 없음, 텔레메트리 없음, 아무것도 업로드하지 않음. 자동 업데이트 확인은 기본적으로 꺼져 있습니다(직접 클릭하거나 설정에서 켠 경우에만 확인). 기본 상태에서 네트워크에 연결하지 않습니다.",
   "about.principle.oss": "MIT 오픈소스 — 코드 전체 공개, 리뷰와 기여 환영합니다.",
   "features.title": "핵심 기능",
   "features.group.agent": "Agent 감지",

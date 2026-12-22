@@ -22,6 +22,16 @@ const [keybindings, setKeybindings] = createSignal<KeybindingsFile | null>(null)
 
 export { keybindings };
 
+// 设置页录入快捷键时置 true:抑制全局快捷键 / 原生菜单动作执行,让录入框完整拿到按键。
+let recordingKeybinding = false;
+export function setKeybindingRecording(active: boolean): void {
+  recordingKeybinding = active;
+  if (active) resetDoubleTap();
+}
+export function isKeybindingRecording(): boolean {
+  return recordingKeybinding;
+}
+
 let initStarted = false;
 let initGen = 0;
 let unlisten: (() => void) | null = null;
@@ -83,12 +93,20 @@ export const modKeyLabel = () => (isMacPlatform() ? "Cmd" : "Ctrl");
 export const isWindowsPlatform = () =>
   typeof navigator !== "undefined" && /Windows/.test(navigator.userAgent);
 
+const SYMBOL_KEYS = new Set(["=", "+", "-", "[", "]", ",", "."]);
+const SHIFTED_BRACKET_MAP: Record<string, { shifted: string; code: string }> = {
+  "[": { shifted: "{", code: "BracketLeft" },
+  "]": { shifted: "}", code: "BracketRight" },
+};
+
 /**
  * 匹配 chord 字符串 (e.g. "Mod+Shift+P").
  *   - "Mod" 在 macOS 解释为 Cmd, 其他平台为 Ctrl
- *   - "Control" / "Ctrl" 强制 Ctrl, "Meta" 强制 Cmd
- *   - 大小写不敏感
- *   - 仅 keydown 阶段调用, e.repeat 由 caller 过滤
+ *   - "Control" / "Ctrl" 强制 Ctrl, "Meta" / "Cmd" 强制 Cmd, "Alt" / "Option" 强制 Alt
+ *   - 符号键容错:非 US 键盘若需要 Shift/AltGr 才能打出 =/+/-/[/]/,/.,当 wantShift=false 时按 e.key 放行;
+ *     wantShift=true 的 [/] 同时匹配移位字符 {/} 与物理键码 BracketLeft/BracketRight
+ *   - macOS wantAlt=true 的单字母同时匹配 e.code ("KeyX"),避开 Option 产生的死键/特殊字符
+ *   - 大小写不敏感,仅 keydown 阶段调用,e.repeat 由 caller 过滤
  */
 export function matchChord(e: KeyboardEvent, chord: string): boolean {
   const parts = chord.split("+").map((s) => s.trim());
@@ -103,53 +121,153 @@ export function matchChord(e: KeyboardEvent, chord: string): boolean {
     keyToken = parts.pop();
   }
   if (!keyToken) return false;
-  const wantMod = parts.includes("Mod");
-  const wantShift = parts.includes("Shift");
-  const wantAlt = parts.includes("Alt");
-  const wantCtrl = parts.includes("Control") || parts.includes("Ctrl");
-  const wantMeta = parts.includes("Meta");
+  const mods = parts.map((p) => p.toLowerCase());
+  const wantMod = mods.includes("mod");
+  const wantShift = mods.includes("shift");
+  const wantAlt = mods.includes("alt") || mods.includes("opt") || mods.includes("option");
+  const wantCtrl = mods.includes("control") || mods.includes("ctrl");
+  const wantMeta = mods.includes("meta") || mods.includes("cmd") || mods.includes("command");
 
-  // 修饰键精确匹配 (拒绝多余的 Meta / Control / Shift / Alt)
   const expectMeta = isMac ? wantMod || wantMeta : wantMeta;
   const expectCtrl = isMac ? wantCtrl : wantMod || wantCtrl;
   if (e.metaKey !== expectMeta) return false;
   if (e.ctrlKey !== expectCtrl) return false;
+
+  const isSymbol = SYMBOL_KEYS.has(keyToken);
+  if (isSymbol && !wantShift) {
+    if (wantAlt && !e.altKey) return false;
+    // 非 US 布局打出 =/+/-/[/]/,/. 可能需要 Shift 或 AltGr/Option:只要 e.key 精确命中符号即接受
+    if (!wantAlt && e.altKey && !isMac && !e.getModifierState?.("AltGraph")) return false;
+    return e.key === keyToken;
+  }
+
+  if (wantShift && keyToken in SHIFTED_BRACKET_MAP) {
+    if (!e.shiftKey) return false;
+    if (e.altKey !== wantAlt) return false;
+    const info = SHIFTED_BRACKET_MAP[keyToken];
+    return e.key === keyToken || e.key === info.shifted || e.code === info.code;
+  }
+
   if (e.shiftKey !== wantShift) return false;
   if (e.altKey !== wantAlt) return false;
 
   // 键名匹配 — 单字符大小写不敏感, F1-F12 / Arrow* / End / Home 等按 key 名比较
   const k = keyToken.toLowerCase();
-  return e.key.toLowerCase() === k;
+  if (e.key.toLowerCase() === k) return true;
+  // macOS Option+字母会产出非 ASCII 字符(如 Option+D → ∂),回退用物理键码匹配
+  if (isMac && wantAlt && /^[a-z]$/.test(k) && e.code === `Key${k.toUpperCase()}`) {
+    return true;
+  }
+  return false;
 }
 
+// ---- DoubleTap+Mod 干净敲击序列追踪 ----
+// 仅当同一修饰键经历干净的 keydown → keyup(期间无任何其它按键/鼠标点击/copy/paste/blur/原生菜单动作)
+// 且 300ms 内再次按下才算双击 —— 彻底消除 Cmd+C → Cmd+V 误触 PromptPicker。
+const MODIFIER_KEYS = new Set(["Meta", "Control", "Shift", "Alt"]);
+const MAX_SINGLE_TAP_HOLD_MS = 400;
+
+let doubleTapResetSeq = 0;
+let activeModDown: { key: string; at: number; seq: number } | null = null;
+let lastCleanTap: { key: string; at: number; seq: number } | null = null;
+
+function hasOtherModifier(e: KeyboardEvent, expectedKey: string): boolean {
+  return (
+    (expectedKey !== "Meta" && e.metaKey) ||
+    (expectedKey !== "Control" && e.ctrlKey) ||
+    (expectedKey !== "Alt" && e.altKey) ||
+    (expectedKey !== "Shift" && e.shiftKey)
+  );
+}
+
+/** 重置双击修饰键状态(供 window_action / blur / copy / paste / 任意打断动作调用)。 */
+export function resetDoubleTap(): void {
+  doubleTapResetSeq++;
+  activeModDown = null;
+  lastCleanTap = null;
+}
+
+let doubleTapListenersAttached = false;
+function ensureDoubleTapListeners(): void {
+  if (doubleTapListenersAttached || typeof window === "undefined") return;
+  doubleTapListenersAttached = true;
+  window.addEventListener("blur", resetDoubleTap);
+  window.addEventListener("mousedown", resetDoubleTap, true);
+  window.addEventListener("copy", resetDoubleTap, true);
+  window.addEventListener("paste", resetDoubleTap, true);
+  window.addEventListener(
+    "keydown",
+    (e: KeyboardEvent) => {
+      if (!MODIFIER_KEYS.has(e.key)) {
+        resetDoubleTap();
+        return;
+      }
+      if (e.repeat) return;
+      if (hasOtherModifier(e, e.key)) {
+        resetDoubleTap();
+        return;
+      }
+      activeModDown = { key: e.key, at: Date.now(), seq: doubleTapResetSeq };
+    },
+    true,
+  );
+  window.addEventListener(
+    "keyup",
+    (e: KeyboardEvent) => {
+      if (
+        activeModDown &&
+        e.key === activeModDown.key &&
+        activeModDown.seq === doubleTapResetSeq
+      ) {
+        const now = Date.now();
+        if (now - activeModDown.at < MAX_SINGLE_TAP_HOLD_MS) {
+          lastCleanTap = { key: e.key, at: now, seq: doubleTapResetSeq };
+        } else {
+          lastCleanTap = null;
+        }
+        activeModDown = null;
+      } else if (MODIFIER_KEYS.has(e.key)) {
+        activeModDown = null;
+      }
+    },
+    true,
+  );
+}
+
+ensureDoubleTapListeners();
+
 /**
- * createDoubleTapMatcher: 工厂方法, 维护一个 per-instance 的 lastTap 状态.
- * 返回的函数应该作为 keydown listener 调用, 返回 true 表示命中并已 preventDefault.
- *
- * 阈值 300ms (JetBrains Search Everywhere 默认).
+ * createDoubleTapMatcher: 工厂方法, 返回 keydown 判定函数(命中返回 true).
+ * 阈值 300ms (JetBrains Search Everywhere 默认),要求首击经历干净的 keydown → keyup。
  */
 export function createDoubleTapMatcher(triggerTag: string): (e: KeyboardEvent) => boolean {
+  ensureDoubleTapListeners();
   const DOUBLE_TAP_MS = 300;
-  let lastTap = 0;
   const isMac = isMacPlatform();
   const expectedKey =
     triggerTag === "Mod" ? (isMac ? "Meta" : "Control") :
-    triggerTag === "Control" ? "Control" :
+    triggerTag === "Control" || triggerTag === "Ctrl" ? "Control" :
     triggerTag === "Shift" ? "Shift" :
     triggerTag === "Alt" ? "Alt" :
     triggerTag === "Meta" ? "Meta" :
     triggerTag;
   return (e: KeyboardEvent) => {
-    if (e.key !== expectedKey || e.repeat) {
-      lastTap = 0;
+    if (e.key !== expectedKey || e.repeat) return false;
+    if (hasOtherModifier(e, expectedKey)) {
+      resetDoubleTap();
       return false;
     }
     const now = Date.now();
-    if (lastTap > 0 && now - lastTap < DOUBLE_TAP_MS) {
-      lastTap = 0;
+    if (
+      lastCleanTap &&
+      lastCleanTap.key === expectedKey &&
+      lastCleanTap.seq === doubleTapResetSeq &&
+      now - lastCleanTap.at < DOUBLE_TAP_MS
+    ) {
+      resetDoubleTap();
       return true;
     }
-    lastTap = now;
+    activeModDown = { key: expectedKey, at: now, seq: doubleTapResetSeq };
     return false;
   };
 }
@@ -167,9 +285,6 @@ export type ActionMap = Record<string, ActionHandler>;
  *
  * 命中即 preventDefault + stopImmediatePropagation + 调 handler, 返回 true.
  * 没命中返回 false, caller 可继续处理.
- *
- * 注意: doubleTap matcher 是 stateful, dispatcher 在 closure 里维护每个
- * command 一个 matcher.
  */
 export function createKeybindingDispatcher(actions: ActionMap): (e: KeyboardEvent) => boolean {
   const doubleTapMatchers: Record<string, (e: KeyboardEvent) => boolean> = {};
@@ -206,13 +321,6 @@ export function createKeybindingDispatcher(actions: ActionMap): (e: KeyboardEven
   };
 }
 
-/**
- * 标记哪些 command 已实现 (settings UI 用这个显示徽章).
- * 未在此 Set 中的 command 在 KeysTab 上会显示 "未实现" 提示.
- *
- * 真实生效的判定由 caller 维护 — 一旦某个 dispatcher actions 里有它就算"已实现".
- * 这里只是一个静态白名单 (硬编码为已知集合, 后续可改为 runtime 收集).
- */
 // Terminal focus registry — picker / dialog 关闭后调 focusTerminal(id)
 // 让 xterm 拿回焦点, 用户立刻能按 Enter 提交插入的命令.
 const terminalFocusers = new Map<number, () => void>();
@@ -227,4 +335,3 @@ export function registerTerminalFocus(id: number, fn: () => void): () => void {
 export function focusTerminal(id: number): void {
   terminalFocusers.get(id)?.();
 }
-

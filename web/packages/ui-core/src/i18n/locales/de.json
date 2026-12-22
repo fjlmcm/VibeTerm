@@ -374,7 +374,7 @@
   "about.principle.multi_agent": "Viele Agents kommandieren, statt in ihnen zu ertrinken — nicht nur Agents laufen lassen, sondern einen ganzen Bildschirm voll davon auf einen Blick sehen, nach Status und Dringlichkeit.",
   "about.principle.terminal": "Ein Terminal ist ein Terminal — das Kern-Terminal-Erlebnis, ausgefeilt; ohne sich zur aufgeblähten Agent-Werkbank zu verselbstständigen.",
   "about.principle.cjk": "Native CJK-Unterstützung — Unicode-15-Grapheme, ostasiatische Breitzeichen, IME-Eingabe und Kopieren, das nie Surrogatpaare / ZWJ-Sequenzen zerreißt.",
-  "about.principle.privacy": "Lokal zuerst · Datenschutz zuerst — kein Konto, keine Telemetrie, lädt nichts hoch. Prüft beim Start standardmäßig einmal auf Updates (in den Einstellungen abschaltbar); ansonsten offline.",
+  "about.principle.privacy": "Lokal zuerst · Datenschutz zuerst — kein Konto, keine Telemetrie, lädt nichts hoch. Die automatische Update-Prüfung ist standardmäßig deaktiviert (läuft nur bei manuellem Klick oder Aktivierung in den Einstellungen); ab Werk komplett offline.",
   "about.principle.oss": "MIT-Open-Source — vollständig offen, Review und Beiträge willkommen.",
   "features.title": "Kernfunktionen",
   "features.group.agent": "Agent-Wahrnehmung",

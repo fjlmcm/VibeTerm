@@ -13,11 +13,16 @@ import * as ipc from "./ipc";
 
 let saved: Record<string, string> | null = null;
 const snapshotFns = new Map<string, () => string>();
+let hasPersistedData = false;
+
+const SCROLLBACK_MAX_BYTES = 256 * 1024;
+const ENCODER = new TextEncoder();
 
 /** 启动加载一次(失败降级为空,不报错)。 */
 export async function loadSavedScrollback(): Promise<void> {
   try {
     saved = await ipc.loadScrollback();
+    hasPersistedData = Object.keys(saved).length > 0;
   } catch {
     saved = {};
   }
@@ -84,11 +89,55 @@ function stripThemeOsc(s: string): string {
   return s.replace(/\x1b\](1[012]);[^\x07\x1b]*(?:\x07|\x1b\\)/g, "");
 }
 
+/**
+ * 把超长 scrollback 裁到尾部 <= maxBytes(UTF-8 字节),并对齐到换行或完整转义序列边界,
+ * 避免后端按裸字节截断切在 CSI/OSC 序列中间导致恢复后出现残缺控制码。
+ */
+function truncateScrollbackTail(data: string, maxBytes = SCROLLBACK_MAX_BYTES): string {
+  // 快速路径:UTF-16 长度 × 3 <= maxBytes 时 UTF-8 必不超限
+  if (data.length * 3 <= maxBytes) return data;
+  if (ENCODER.encode(data).byteLength <= maxBytes) return data;
+
+  let lo = 0;
+  let hi = data.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (ENCODER.encode(data.slice(mid)).byteLength > maxBytes) lo = mid + 1;
+    else hi = mid;
+  }
+  let start = lo;
+  // 避免落在 UTF-16 低代理项上
+  if (start < data.length) {
+    const code = data.charCodeAt(start);
+    if (code >= 0xdc00 && code <= 0xdfff) start++;
+  }
+  // 优先对齐到下一个换行符之后(最稳妥:完整行起点,不切在 CSI/OSC 中间)
+  const nextNl = data.indexOf("\n", start);
+  if (nextNl >= 0 && nextNl + 1 < data.length) {
+    return data.slice(nextNl + 1);
+  }
+  // 单行超长无换行:若切在未闭合 CSI/OSC 序列中间,跳过残余序列
+  const prevEsc = data.lastIndexOf("\x1b", start);
+  if (prevEsc >= 0) {
+    const fragment = data.slice(prevEsc, start);
+    const inCsi = fragment.startsWith("\x1b[") && !/^\x1b\[[0-9;:?]*[ -/]*[@-~]/.test(fragment);
+    const inOsc = fragment.startsWith("\x1b]") && !/^\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/.test(fragment);
+    if (inCsi) {
+      const m = /^[0-9;:?]*[ -/]*[@-~]/.exec(data.slice(start));
+      if (m) start += m[0].length;
+    } else if (inOsc) {
+      const m = /^[^\x07\x1b]*(?:\x07|\x1b\\)/.exec(data.slice(start));
+      if (m) start += m[0].length;
+    }
+  }
+  return data.slice(start);
+}
+
 function collectEntries(): { key: string; data: string }[] {
   const out: { key: string; data: string }[] = [];
   for (const [key, fn] of snapshotFns) {
     try {
-      const data = stripThemeOsc(fn());
+      const data = truncateScrollbackTail(stripThemeOsc(fn()));
       if (data.trim().length > 0) out.push({ key, data });
     } catch {
       /* 单个终端序列化失败不影响其余 */
@@ -104,7 +153,14 @@ export function startScrollbackAutosave(intervalMs = 20000): void {
   if (timer) return;
   const flush = () => {
     const e = collectEntries();
-    if (e.length) ipc.saveScrollback(e).catch(() => {});
+    if (e.length > 0) {
+      hasPersistedData = true;
+      ipc.saveScrollback(e).catch(() => {});
+    } else if (hasPersistedData) {
+      // 全部任务关闭后清空 scrollback.json,不残留已删除任务的历史
+      hasPersistedData = false;
+      ipc.saveScrollback([]).catch(() => {});
+    }
   };
   timer = setInterval(flush, intervalMs);
   window.addEventListener("pagehide", flush);

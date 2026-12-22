@@ -23,6 +23,7 @@ import {
   menuClampRef,
   initKeybindings,
   createKeybindingDispatcher,
+  resetDoubleTap,
   performEditCopy,
   performSelectAll,
   performFindInTerminal,
@@ -38,7 +39,7 @@ import {
   leftmostBottomSlot,
   type SplitNode,
 } from "@vibeterm/ui-core";
-import { SplitSquareHorizontal, SplitSquareVertical, X } from "lucide-solid";
+import { ArrowLeft, SplitSquareHorizontal, SplitSquareVertical, X } from "lucide-solid";
 import type { TaskDto, Theme } from "@vibeterm/ipc-types";
 
 // 同主:HMR 整页 reload,避免 Terminal 重 mount 重 spawn
@@ -119,10 +120,21 @@ function FloatingApp() {
   // 句柄在 await 后逐个推入。
   let disposed = false;
   const unlisteners: (() => void)[] = [];
+  const registerUnlisten = (off: () => void) => {
+    if (disposed) off();
+    else unlisteners.push(off);
+  };
   onCleanup(() => {
     disposed = true;
     for (const off of unlisteners.splice(0)) off();
   });
+
+  const returnToMain = () => {
+    const loc = task()?.location;
+    if (loc && loc.kind === "Floating") {
+      ipc.closeFloating(loc.label).catch(console.error);
+    }
+  };
 
   // 全局快捷键 → 拉主窗口前台 + 触发 action
   // 本地快捷键:split_horizontal/new_terminal / split_vertical / close_terminal/close_split
@@ -160,10 +172,11 @@ function FloatingApp() {
     }
     floatingDispatcher(e);
   };
-  window.addEventListener("keydown", onKey);
-  onCleanup(() => window.removeEventListener("keydown", onKey));
+  window.addEventListener("keydown", onKey, true);
+  onCleanup(() => window.removeEventListener("keydown", onKey, true));
 
   const handleWindowAction = (action: string) => {
+    resetDoubleTap();
     switch (action) {
       case "edit_copy": performEditCopy(); break;
       case "edit_select_all": performSelectAll(); break;
@@ -190,44 +203,41 @@ function FloatingApp() {
 
     const applyTask = (t: TaskDto) => {
       setTask(t);
-      // 同步 frontend slotId 计数器,避免新 slot 与后端 tree 已有 id 冲突
+      // 同步 frontend slotId 计数器,避免新 slot 与后端 tree 已有 id 冲突。
+      // slotToTerm 仅由 Terminal.onReady(termId) 按真实 (taskId, slotId) 映射填充。
       const slots = collectSlots(t.split_tree);
       const maxSlot = slots.reduce((a, b) => (b > a ? b : a), 0);
       bumpSlotIdAtLeast(maxSlot);
-      // 首槽 = tree 中第一个 leaf,绑到 task.terminal_ids[0](attach 模式复用主窗 PTY)
-      const firstSlot = slots[0];
-      if (firstSlot === undefined || t.terminal_ids.length === 0) return;
-      setSlotToTerm((m) => {
-        if (m.has(firstSlot)) return m;
-        const nx = new Map(m);
-        nx.set(firstSlot, t.terminal_ids[0]);
-        return nx;
-      });
     };
 
     const refresh = async () => {
-      const list = await ipc.listTasks();
-      const t = list.find((x) => x.id === taskId);
-      if (t) applyTask(t);
+      try {
+        const list = await ipc.listTasks();
+        if (disposed) return;
+        const t = list.find((x) => x.id === taskId);
+        if (t) applyTask(t);
+      } catch (e) {
+        console.error("[floating] listTasks failed", e);
+      }
     };
     await refresh();
+    if (disposed) return;
 
-    const off = await ipc.onTasksChanged((list) => {
-      const t = list.find((x) => x.id === taskId);
-      if (t) applyTask(t);
-    });
-    const offTheme = await ipc.onThemeChanged((th) => {
-      themeMod.applyShellTheme(th);
-      setTheme(th);
-    });
-    const offWindowAction = await ipc.onWindowAction(handleWindowAction);
-    if (disposed) {
-      off();
-      offTheme();
-      offWindowAction();
-    } else {
-      unlisteners.push(off, offTheme, offWindowAction);
-    }
+    await Promise.all([
+      ipc
+        .onTasksChanged((list) => {
+          const t = list.find((x) => x.id === taskId);
+          if (t) applyTask(t);
+        })
+        .then(registerUnlisten),
+      ipc
+        .onThemeChanged((th) => {
+          themeMod.applyShellTheme(th);
+          setTheme(th);
+        })
+        .then(registerUnlisten),
+      ipc.onWindowAction(handleWindowAction).then(registerUnlisten),
+    ]).catch((e) => console.error("[floating] listener setup failed", e));
   });
 
   const statusDotStyle = () => {
@@ -320,8 +330,26 @@ function FloatingApp() {
             ...statusDotStyle(),
           }}
         />
-        <strong>{task()?.name ?? `Task ${taskId}`}</strong>
+        <strong
+          style={{
+            overflow: "hidden",
+            "text-overflow": "ellipsis",
+            "white-space": "nowrap",
+            "min-width": 0,
+          }}
+        >
+          {task()?.name ?? `Task ${taskId}`}
+        </strong>
         <div style={{ flex: 1 }} />
+        <button
+          data-testid="floating-return-main"
+          title={t("ctx.return_to_main")}
+          onClick={returnToMain}
+          style={{ ...toolBtn(), gap: "4px", "font-size": "11px", "white-space": "nowrap" }}
+        >
+          <ArrowLeft size={11} />
+          <span>{t("ctx.return_to_main")}</span>
+        </button>
         <button
           data-testid="floating-split-h"
           title={t("tooltip.split_h")}
@@ -357,16 +385,8 @@ function FloatingApp() {
         }}
         onClick={() => setCtxMenu(null)}
       >
-        {/* race fix:等 task + tree 取到,首槽已绑(若有 terminal),再 mount SplitView。
-           否则 Terminal 在 attachId 还 undefined 时进 spawn 分支,新 PTY 顶替已有的 attach 流。 */}
         <Show
-          when={(() => {
-            const t = task();
-            if (!t || !t.split_tree) return false;
-            const firstSlot = collectSlots(t.split_tree)[0];
-            if (firstSlot === undefined) return false;
-            return t.terminal_ids.length === 0 || slotToTerm().has(firstSlot);
-          })()}
+          when={Boolean(task()?.split_tree)}
           fallback={
             <div style={{ padding: "16px", color: "var(--color-text-2)" }}>
               {t("floating.loading")}
@@ -414,6 +434,20 @@ function FloatingApp() {
                   taskId={taskId}
                   slotId={slotId}
                   theme={theme() ?? undefined}
+                  extraMenuItems={[
+                    {
+                      testid: "floating-ctx-palette",
+                      label: t("floating.open_palette"),
+                      onClick: () => {
+                        ipc.invokeGlobalAction("command_palette").catch(console.error);
+                      },
+                    },
+                    {
+                      testid: "floating-ctx-return-main",
+                      label: t("ctx.return_to_main"),
+                      onClick: returnToMain,
+                    },
+                  ]}
                   onReady={(termId) => {
                     setSlotToTerm((m) => {
                       const nx = new Map(m);
@@ -499,10 +533,7 @@ function FloatingApp() {
               <div
                 data-testid="floating-ctx-return-main"
                 onClick={() => {
-                  const loc = task()?.location;
-                  if (loc && loc.kind === "Floating") {
-                    ipc.closeFloating(loc.label).catch(console.error);
-                  }
+                  returnToMain();
                   setCtxMenu(null);
                 }}
                 style={ctxItemStyle()}

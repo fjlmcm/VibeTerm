@@ -29,5 +29,7 @@ import type { StatusLineItem, StatusLineItemDetail } from "./generated";
 
 /** v1 字符串条目 / v2 对象条目 → 统一成对象形态 */
 export function statusLineItemDetail(item: StatusLineItem): StatusLineItemDetail {
-  return typeof item === "string" ? { type: item, metadata: {} } : item;
+  return typeof item === "string"
+    ? { type: item, metadata: {} }
+    : { ...item, metadata: item.metadata ?? {} };
 }

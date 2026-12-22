@@ -416,6 +416,10 @@ export async function getKeybindings(): Promise<KeybindingsFile> {
   return invoke<KeybindingsFile>("get_keybindings");
 }
 
+export async function getDefaultKeybindings(): Promise<KeybindingsFile> {
+  return invoke<KeybindingsFile>("get_default_keybindings");
+}
+
 export async function saveKeybindings(file: KeybindingsFile): Promise<void> {
   return invoke("save_keybindings", { file });
 }

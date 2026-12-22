@@ -374,7 +374,7 @@
   "about.principle.multi_agent": "Manda sobre muchos agents en vez de ahogarte en ellos — no solo ejecutarlos, sino ver una pantalla entera de ellos de un vistazo, por estado y urgencia.",
   "about.principle.terminal": "Una terminal es una terminal — la experiencia de terminal esencial, pulida; nunca se infla hasta convertirse en un banco de trabajo de agents.",
   "about.principle.cjk": "Soporte CJK nativo — grafemas Unicode 15, caracteres anchos de Asia Oriental, entrada por IME y copia que nunca parte pares suplentes / secuencias ZWJ.",
-  "about.principle.privacy": "Local primero · privacidad primero — sin cuenta, sin telemetría, no sube nada. Por defecto busca actualizaciones una vez al iniciar (desactivable en Ajustes); por lo demás, sin conexión.",
+  "about.principle.privacy": "Local primero · privacidad primero — sin cuenta, sin telemetría, no sube nada. La búsqueda automática de actualizaciones está desactivada por defecto (solo se ejecuta al pulsar manualmente o activarla en Ajustes); completamente sin conexión por defecto.",
   "about.principle.oss": "Código abierto MIT — totalmente público, se agradecen revisiones y contribuciones.",
   "features.title": "Funciones principales",
   "features.group.agent": "Conciencia del agent",

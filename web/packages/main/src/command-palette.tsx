@@ -22,6 +22,8 @@ export interface CommandPaletteProps {
   onCreateTask?: () => void;
   /** A4:当前聚焦的 terminal,用于 current_terminal / insert 模式 action */
   currentTerminalId?: TerminalId | null;
+  /** A4:自定义 action 执行器(由上层处理 new_task 激活 + slot 0 命令注入) */
+  onExecuteAction?: (actionId: string) => void | Promise<void>;
 }
 
 interface CmdItem {
@@ -107,7 +109,11 @@ export const CommandPalette: Component<CommandPaletteProps> = (props) => {
         hint: a.shortcut ?? a.mode,
         action: async () => {
           try {
-            await ipc.executeAction(a.id, props.currentTerminalId ?? null);
+            if (props.onExecuteAction) {
+              await props.onExecuteAction(a.id);
+            } else {
+              await ipc.executeAction(a.id, props.currentTerminalId ?? null);
+            }
           } catch (e) {
             console.error(`[palette] executeAction(${a.id}) failed`, e);
           }

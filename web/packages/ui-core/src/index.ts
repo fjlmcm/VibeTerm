@@ -6,6 +6,7 @@ export * as split from "./split";
 export { t, tOr, promptDisplayName, promptDisplayContent, setLang, currentLang, LANGS, LANG_NAMES } from "./i18n";
 export type { Lang } from "./i18n";
 export { Terminal, getTerminalFontSize, setTerminalFontSize, requestRenderRepair, performEditCopy, performSelectAll, performFindInTerminal } from "./terminal";
+export { shellQuoteOne, shellQuotePaths } from "./terminal/shell-quote";
 export { loadSavedScrollback, startScrollbackAutosave } from "./scrollback";
 export {
   terminalFontFamily,
@@ -38,6 +39,9 @@ export {
   keysFor,
   matchChord,
   createDoubleTapMatcher,
+  resetDoubleTap,
+  setKeybindingRecording,
+  isKeybindingRecording,
   createKeybindingDispatcher,
   registerTerminalFocus,
   focusTerminal,

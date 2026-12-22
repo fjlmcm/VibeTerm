@@ -21,7 +21,7 @@ import {
   setTaskNotifyMuted,
 } from "../ipc";
 import { t } from "../i18n";
-import { modKeyLabel } from "../keybindings";
+import { isMacPlatform } from "../keybindings";
 import { menuClampRef } from "../menu-clamp";
 
 export interface TaskListProps {
@@ -470,7 +470,7 @@ export const TaskList: Component<TaskListProps> = (props) => {
                       >
                         <input
                           data-testid="task-rename-input"
-                          autofocus
+                          ref={(el) => queueMicrotask(() => { el.focus(); el.select(); })}
                           value={editingName()}
                           onInput={(e) => setEditingName(e.currentTarget.value)}
                           onBlur={commitEdit}
@@ -547,11 +547,11 @@ export const TaskList: Component<TaskListProps> = (props) => {
                           );
                         }}
                       </Show>
-                      {/* 行尾:#序号(替代原 terminal_count);1..9 与 Mod+1..9 一致 */}
+                      {/* 行尾:#序号(替代原 terminal_count);1..9 与 macOS Cmd+1..9 / 其它平台 Ctrl+Alt+1..9 一致 */}
                       <Show when={orderNum() <= 9}>
                         <span
                           data-testid={`task-order-${task().id}`}
-                          title={`${modKeyLabel()}+${orderNum()}`}
+                          title={isMacPlatform() ? `Cmd+${orderNum()}` : `Ctrl+Alt+${orderNum()}`}
                           style={{
                             "font-size": "10px",
                             color: "var(--color-text-2)",

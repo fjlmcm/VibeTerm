@@ -62,9 +62,13 @@ export const Titlebar: Component<TitlebarProps> = (props) => {
 
   const onMinimize = () => win.minimize().catch(() => {});
   const onMaximize = async () => {
-    if (await win.isMaximized()) await win.unmaximize().catch(() => {});
-    else await win.maximize().catch(() => {});
-    sync();
+    try {
+      if (await win.isMaximized()) await win.unmaximize();
+      else await win.maximize();
+    } catch {
+      /* ignore */
+    }
+    void sync();
   };
   const onClose = () => win.close().catch(() => {});
 
