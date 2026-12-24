@@ -18,7 +18,7 @@ libc = "0.2"
 
 # Windows ConPTY 进程树清理: Job Object + KILL_ON_JOB_CLOSE
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_System_JobObjects",
