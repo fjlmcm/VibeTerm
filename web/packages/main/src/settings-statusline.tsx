@@ -1295,7 +1295,7 @@ function inputStyle() {
     color: "var(--color-text)",
     padding: "3px 6px",
     "font-size": "11px",
-    "font-family": "ui-monospace, SFMono-Regular, monospace",
+    "font-family": "var(--font-mono)",
   };
 }
 

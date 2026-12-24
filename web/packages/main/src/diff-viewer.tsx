@@ -111,7 +111,7 @@ function parseUnifiedDiff(raw: string): DiffFile[] {
   const files: DiffFile[] = [];
   let cur: DiffFile | null = null;
   let inHunk = false;
-  for (const line of raw.split("\n")) {
+  for (const line of raw.split(/\r?\n/)) {
     if (line.startsWith("diff --git ")) {
       cur = { path: parseDiffGitPath(line), lines: [] };
       files.push(cur);
@@ -260,7 +260,7 @@ export const DiffViewer: Component<DiffViewerProps> = (props) => {
           {tab("staged", t("diff.tab.staged"))}
           {tab("base", t("diff.tab.base"))}
           <Show when={source() === "base" && data()?.base}>
-            <span style={{ "font-size": "11px", color: "var(--color-text-2)", "font-family": "monospace", "margin-left": "4px" }}>
+            <span style={{ "font-size": "11px", color: "var(--color-text-2)", "font-family": "var(--font-mono, monospace)", "margin-left": "4px" }}>
               {data()?.base}
             </span>
           </Show>

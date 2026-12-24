@@ -22,8 +22,11 @@ import {
   collectSlots,
   setRatiosAt,
   initKeybindings,
+  keysFor,
   createKeybindingDispatcher,
   matchChord,
+  formatChord,
+  isWebViewBrowserHotkey,
   resetDoubleTap,
   isKeybindingRecording,
   focusTerminal,
@@ -34,8 +37,8 @@ import {
   shouldConfirmCloseTask,
   loadSavedScrollback,
   startScrollbackAutosave,
-  modKeyLabel,
   isMacPlatform,
+  isWindowsPlatform,
   shellQuoteOne,
   performEditCopy,
   performSelectAll,
@@ -57,8 +60,14 @@ if (import.meta.hot) {
   import.meta.hot.accept(() => location.reload());
 }
 
+// 平台标记:仅 macOS 透明无边框窗口启用 16px CSS 圆角裁剪(Windows/Linux 保持 0px)
+document.documentElement.dataset.platform = isMacPlatform() ? "macos" : "other";
+
 // 复用单例 encoder(避免每次发布局/resume 命令都 new 一个,对齐 terminal 里的 ENCODER 约定)
 const PTY_ENCODER = new TextEncoder();
+
+const chordHint = (cmd: string, macFallback: string, otherFallback: string) =>
+  formatChord(keysFor(cmd) ?? (isMacPlatform() ? macFallback : otherFallback));
 
 function App() {
   const [tasks, setTasks] = createSignal<TaskDto[]>([]);
@@ -294,12 +303,14 @@ function App() {
   });
 
   const scheduleWriteCommand = (termId: number, cmd: string) => {
+    // Windows PowerShell 冷启动较慢,多留 450ms 待 prompt 就绪再下发首条命令
+    const delayMs = isWindowsPlatform() ? 450 : 150;
     const timer = setTimeout(() => {
       pendingTimers.delete(timer);
       ipc.writePty(termId, PTY_ENCODER.encode(cmd + "\r")).catch((e) =>
         console.error("[main] command send failed", e),
       );
-    }, 150);
+    }, delayMs);
     pendingTimers.add(timer);
   };
 
@@ -363,16 +374,24 @@ function App() {
     // keybindings.toml 命令
     if (globalDispatcher(e)) return;
     // Cmd+1..9 (macOS) / Ctrl+Alt+1..9 (Windows/Linux) 跳第 N 个任务:
-    // 非 macOS 不用 Ctrl+1..9(避免拦截 Ctrl+3..7 PTY 控制字节)也不用 Alt+1..9(保留 readline)
+    // 非 macOS 不用 Ctrl+1..9(避免拦截 Ctrl+3..7 PTY 控制字节)也不用 Alt+1..9(保留 readline),
+    // 同时排除 AltGr 国际键盘修饰组合
     const isTaskSwitchMod = isMacPlatform()
       ? e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey
-      : e.ctrlKey && e.altKey && !e.metaKey && !e.shiftKey;
+      : e.ctrlKey && e.altKey && !e.metaKey && !e.shiftKey && !e.getModifierState?.("AltGraph");
     if (isTaskSwitchMod && !e.repeat && /^[1-9]$/.test(e.key)) {
       e.preventDefault();
       e.stopImmediatePropagation();
       const idx = parseInt(e.key, 10) - 1;
       const list = tasks();
       if (list[idx]) setActiveTaskId(list[idx].id);
+      return;
+    }
+    // 非 macOS:屏蔽 WebView2/Chromium 浏览器热键(刷新/打印/页内查找/历史前进后退);
+    // 焦点在 .terminal-host 内时放行,让 Ctrl+R/P/F/G 与 F3/F5 直达 shell/TUI。
+    const inTerminalHost = e.target instanceof Element && Boolean(e.target.closest(".terminal-host"));
+    if (!inTerminalHost && isWebViewBrowserHotkey(e)) {
+      e.preventDefault();
     }
   };
   // Escape 兜底留冒泡阶段,让嵌套对话框 / PromptRow / CatalogPopover 优先消费而不误关设置面板
@@ -664,6 +683,10 @@ function App() {
       const cmd = p.command?.trim() || null;
       if (!cwd && !cmd) return null;
       if (!cwd) return cmd;
+      if (isWindowsPlatform()) {
+        const cdCmd = `Set-Location -LiteralPath ${shellQuoteOne(cwd)}`;
+        return cmd ? `${cdCmd}; if ($?) { ${cmd} }` : cdCmd;
+      }
       const cdCmd = `cd ${shellQuoteOne(cwd)}`;
       return cmd ? `${cdCmd} && ${cmd}` : cdCmd;
     };
@@ -771,22 +794,34 @@ function App() {
     setCloseTarget(null);
     if (!tgt) return;
     try {
-      // 先 remove worktree(若勾选),失败时仍然继续 close task,避免悬空
-      if (removeWorktree && tgt.worktree) {
-        try {
-          await ipc.gitRemoveWorktree(
-            tgt.worktree.repo_path,
-            tgt.worktree.worktree_path,
-            force,
-          );
-        } catch (e) {
-          console.error("[main] git_remove_worktree failed", e);
-          // 继续 close,worktree 留盘上由用户自己处理
-        }
-      }
+      // 先 closeTask 终止终端进程释放目录句柄(Windows NTFS 下活 ConPTY 进程持有 cwd 句柄会锁死 worktree 删除)
       await ipc.closeTask(tgt.id);
     } catch (e) {
       console.error("[main] close_task failed", e);
+      return;
+    }
+    if (removeWorktree && tgt.worktree) {
+      const wt = tgt.worktree;
+      const removeOnce = () => ipc.gitRemoveWorktree(wt.repo_path, wt.worktree_path, force);
+      if (isWindowsPlatform()) {
+        await new Promise((r) => setTimeout(r, 120));
+      }
+      try {
+        await removeOnce();
+      } catch (e) {
+        if (isWindowsPlatform()) {
+          // ConPTY 进程退出后 NTFS 目录句柄释放偶有延迟,稍等后重试一次
+          await new Promise((r) => setTimeout(r, 250));
+          try {
+            await removeOnce();
+            return;
+          } catch (retryErr) {
+            console.error("[main] git_remove_worktree retry failed", retryErr);
+            return;
+          }
+        }
+        console.error("[main] git_remove_worktree failed", e);
+      }
     }
   };
 
@@ -872,8 +907,7 @@ function App() {
         height: "100vh",
         background: "var(--color-bg)",
         color: "var(--color-text)",
-        "font-family":
-          "-apple-system, SF Pro, BlinkMacSystemFont, 'Segoe UI', system-ui, Helvetica, Arial, sans-serif",
+        "font-family": "var(--font-sans)",
       }}
     >
       <Titlebar
@@ -883,7 +917,7 @@ function App() {
             <button
               data-testid="settings-btn"
               onClick={() => setSettingsOpen(true)}
-              title={t("tooltip.settings")}
+              title={t("tooltip.settings", { key: chordHint("open_settings", "Mod+,", "Mod+,") })}
               style={{
                 background: "transparent",
                 color: "var(--color-text-2)",
@@ -989,7 +1023,7 @@ function App() {
             <button
               data-testid="task-create-btn"
               onClick={handleCreateTask}
-              title={t("tooltip.new_task")}
+              title={t("tooltip.new_task", { key: chordHint("new_task", "Mod+N", "Ctrl+Shift+N") })}
               style={{
                 background: "var(--color-accent)",
                 color: "var(--color-bg)",
@@ -1075,13 +1109,28 @@ function App() {
           >
             <StatusBar activeTerminalId={activeTerminalId()} activeTask={activeTask() ?? null} />
             <div style={{ flex: 1, "min-width": 0 }} />
-            <button data-testid="split-h-btn" onClick={() => splitActive("h")} title={t("tooltip.split_h")} style={tabBtnStyle(false)}>
+            <button
+              data-testid="split-h-btn"
+              onClick={() => splitActive("h")}
+              title={t("tooltip.split_h", { key: chordHint("split_horizontal", "Mod+D", "Ctrl+Shift+D") })}
+              style={tabBtnStyle(false)}
+            >
               <SplitSquareHorizontal size={12} />
             </button>
-            <button data-testid="split-v-btn" onClick={() => splitActive("v")} title={t("tooltip.split_v")} style={tabBtnStyle(false)}>
+            <button
+              data-testid="split-v-btn"
+              onClick={() => splitActive("v")}
+              title={t("tooltip.split_v", { key: chordHint("split_vertical", "Mod+Shift+D", "Ctrl+Alt+D") })}
+              style={tabBtnStyle(false)}
+            >
               <SplitSquareVertical size={12} />
             </button>
-            <button data-testid="split-close-btn" onClick={closeActiveSlot} title={t("tooltip.close_slot")} style={tabBtnStyle(false)}>
+            <button
+              data-testid="split-close-btn"
+              onClick={closeActiveSlot}
+              title={t("tooltip.close_slot", { key: chordHint("close_terminal", "Mod+W", "Ctrl+Shift+W") })}
+              style={tabBtnStyle(false)}
+            >
               <X size={12} />
             </button>
           </div>
@@ -1132,9 +1181,9 @@ function App() {
                           const isActiveSlot = () => activeSlotOf(taskId) === slotId;
                           // 只有触底叶子才跟外框圆角对齐;其他位置 (中间 / 顶部分屏) 直角
                           const isBottomRight = () => rightmostBottomSlot(tree()) === slotId;
-                          // 激活边框只在主窗口右下角保留圆角。
+                          // 激活边框只在 macOS 主窗口右下角保留圆角,Windows/Linux 保持直角。
                           const activeRadius = () =>
-                            isActiveSlot() && isBottomRight() ? "0 0 17px 0" : "0";
+                            isMacPlatform() && isActiveSlot() && isBottomRight() ? "0 0 17px 0" : "0";
                           return (
                           <div
                             data-testid={`split-slot-${taskId}-${slotId}`}
@@ -1230,12 +1279,12 @@ function App() {
                   <>
                     <div style={{ "font-size": "32px", opacity: 0.4 }}>$_</div>
                     <div style={{ "font-size": "15px", color: "var(--color-text)" }}>
-                      {t("task.empty_hint")}
+                      {t("task.empty_hint", { key: chordHint("new_task", "Mod+N", "Ctrl+Shift+N") })}
                     </div>
                     <div style={{ display: "flex", gap: "24px", "font-size": "12px" }}>
-                      <span><kbd style={kbdStyle()}>{modKeyLabel()}+N</kbd> {t("task.new")}</span>
-                      <span><kbd style={kbdStyle()}>{modKeyLabel()}+K</kbd> {t("kb.command.command_palette")}</span>
-                      <span><kbd style={kbdStyle()}>{modKeyLabel()}+,</kbd> {t("settings.title")}</span>
+                      <span><kbd style={kbdStyle()}>{chordHint("new_task", "Mod+N", "Ctrl+Shift+N")}</kbd> {t("task.new")}</span>
+                      <span><kbd style={kbdStyle()}>{chordHint("command_palette", "Mod+K", "Ctrl+Shift+P")}</kbd> {t("kb.command.command_palette")}</span>
+                      <span><kbd style={kbdStyle()}>{chordHint("open_settings", "Mod+,", "Mod+,")}</kbd> {t("settings.title")}</span>
                     </div>
                   </>
                 }
@@ -1352,7 +1401,7 @@ function kbdStyle() {
     border: "1px solid var(--color-border)",
     "border-radius": "3px",
     padding: "2px 6px",
-    "font-family": "monospace",
+    "font-family": "var(--font-mono)",
     "font-size": "11px",
     color: "var(--color-text)",
     "margin-right": "4px",

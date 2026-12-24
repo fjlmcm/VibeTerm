@@ -8,6 +8,8 @@ import { test, expect, type Page } from "@playwright/test";
 
 const MAC_UA =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const WIN_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 interface MockWindow extends Window {
   __TAURI_INTERNALS__?: {
@@ -30,6 +32,8 @@ interface MockWindow extends Window {
   __clipboardWrites__?: string[];
   __pasteCalls__?: number;
   __webglLoseContextCalls__?: number;
+  __openExternalCalls__?: string[];
+  __openConfigDirCalls__?: number;
 }
 
 const pageErrors = new WeakMap<Page, string[]>();
@@ -164,6 +168,7 @@ async function installTauriMock(page: Page) {
       },
       list_builtin_sounds: [],
       get_clipboard_images_dir: "/tmp/vibeterm-clipboard-images",
+      open_config_dir: null,
       terminal_size: [24, 80],
       get_terminal_cwd: null,
       detect_agent_for_terminal: null,
@@ -1064,5 +1069,378 @@ test.describe("macOS UA 快捷键与剪贴板", () => {
     await page.waitForTimeout(200);
     const callsAfterCtrlV = await page.evaluate(() => (window as MockWindow).__pasteCalls__ ?? 0);
     expect(callsAfterCtrlV).toBe(1);
+  });
+});
+
+test.describe("Windows UA 兼容与回归", () => {
+  test.use({ userAgent: WIN_UA });
+
+  test.beforeEach(async ({ page }) => {
+    attachErrorCollectors(page);
+    await installTauriMock(page);
+  });
+
+  test.afterEach(async ({ page }) => {
+    expect(pageErrors.get(page) ?? [], "unexpected pageerror or console.error").toEqual([]);
+  });
+
+  test("Windows AltGr 不误触 close_split / Mod+<sym> / 任务切换,非终端区拦截 WebView2 浏览器热键", async ({
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      let nextTerm = 1;
+      const w = window as MockWindow;
+      w.__ptyWrites__ = [];
+      const internals = w.__TAURI_INTERNALS__!;
+      const orig = internals.invoke;
+      internals.invoke = (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === "list_tasks") {
+          return Promise.resolve([
+            {
+              id: 1,
+              name: "win-task-1",
+              cwd: null,
+              status: "idle",
+              terminal_ids: [],
+              location: { kind: "MainWorkspace" },
+              split_tree: {
+                kind: "split",
+                orientation: "h",
+                ratios: [0.5, 0.5],
+                children: [
+                  { kind: "leaf", slot_id: 0 },
+                  { kind: "leaf", slot_id: 1 },
+                ],
+              },
+              notify_muted: false,
+            },
+            {
+              id: 2,
+              name: "win-task-2",
+              cwd: null,
+              status: "idle",
+              terminal_ids: [],
+              location: { kind: "MainWorkspace" },
+              split_tree: { kind: "leaf", slot_id: 0 },
+              notify_muted: false,
+            },
+          ]);
+        }
+        if (cmd === "get_keybindings" || cmd === "get_default_keybindings") {
+          return Promise.resolve({
+            schema_version: 1,
+            bindings: [
+              { command: "command_palette", keys: "Ctrl+Shift+P", when: null },
+              { command: "new_task", keys: "Ctrl+Shift+N", when: null },
+              { command: "close_split", keys: "Ctrl+Alt+W", when: null },
+              { command: "prev_task", keys: "Mod+[", when: null },
+              { command: "next_task", keys: "Mod+]", when: null },
+              { command: "open_settings", keys: "Mod+,", when: null },
+            ],
+          });
+        }
+        if (cmd === "spawn_terminal_in_task") {
+          return Promise.resolve({ terminal_id: nextTerm++, sink_id: null });
+        }
+        if (cmd === "write_pty") {
+          w.__ptyWrites__!.push(args!.data as number[]);
+          return Promise.resolve(null);
+        }
+        return orig(cmd, args);
+      };
+    });
+
+    await page.goto("/");
+    await page.locator('[data-testid="split-slot-1-0"] [data-terminal-id]').waitFor({
+      state: "attached",
+      timeout: 10_000,
+    });
+    await page.locator('[data-testid="split-slot-1-1"] [data-terminal-id]').waitFor({
+      state: "attached",
+      timeout: 10_000,
+    });
+    await expect(page.locator('[data-testid="task-pane-1"]')).toHaveAttribute(
+      "data-task-active",
+      "true",
+    );
+
+    // 1. AltGr 组合键(ctrlKey + altKey + getModifierState("AltGraph")=true)不得触发任何快捷键
+    const altGrResults = await page.evaluate(() => {
+      const ta = document.querySelector(
+        '[data-testid="split-slot-1-0"] .xterm-helper-textarea',
+      ) as HTMLTextAreaElement;
+      ta.focus();
+      const fireAltGr = (key: string, code: string) => {
+        const ev = new KeyboardEvent("keydown", {
+          key,
+          code,
+          ctrlKey: true,
+          altKey: true,
+          bubbles: true,
+          cancelable: true,
+        });
+        Object.defineProperty(ev, "getModifierState", {
+          value: (m: string) => m === "AltGraph" || m === "Control" || m === "Alt",
+        });
+        ta.dispatchEvent(ev);
+        return ev.defaultPrevented;
+      };
+      return {
+        closeSplitPrevented: fireAltGr("w", "KeyW"),
+        modBracketPrevented: fireAltGr("[", "Digit8"),
+        taskSwitchPrevented: fireAltGr("2", "Digit2"),
+      };
+    });
+    expect(altGrResults.closeSplitPrevented).toBe(false);
+    expect(altGrResults.modBracketPrevented).toBe(false);
+    expect(altGrResults.taskSwitchPrevented).toBe(false);
+    // 分屏数保持 2 且仍在任务 1
+    await expect(page.locator('[data-testid="split-slot-1-0"]')).toBeVisible();
+    await expect(page.locator('[data-testid="split-slot-1-1"]')).toBeVisible();
+    await expect(page.locator('[data-testid="task-pane-1"]')).toHaveAttribute(
+      "data-task-active",
+      "true",
+    );
+
+    // 2. 非终端区按下 WebView2 浏览器热键(F5 / Ctrl+P / Ctrl+R / Alt+ArrowLeft)应被 preventDefault
+    const browserBlocked = await page.evaluate(() => {
+      const sidebar = document.querySelector('[data-testid="task-list"]') as HTMLElement;
+      const fire = (init: KeyboardEventInit) => {
+        const ev = new KeyboardEvent("keydown", { ...init, bubbles: true, cancelable: true });
+        sidebar.dispatchEvent(ev);
+        return ev.defaultPrevented;
+      };
+      return {
+        f5: fire({ key: "F5", code: "F5" }),
+        ctrlP: fire({ key: "p", code: "KeyP", ctrlKey: true }),
+        ctrlR: fire({ key: "r", code: "KeyR", ctrlKey: true }),
+        altLeft: fire({ key: "ArrowLeft", code: "ArrowLeft", altKey: true }),
+      };
+    });
+    expect(browserBlocked).toEqual({ f5: true, ctrlP: true, ctrlR: true, altLeft: true });
+
+    // 3. 终端内 Ctrl+R 仍放行到达 PTY(\x12),且真正 Ctrl+Alt+2(无 AltGraph)正常切换任务
+    await page.evaluate(() => {
+      (window as MockWindow).__ptyWrites__!.length = 0;
+    });
+    await page.locator('[data-testid="split-slot-1-0"] .xterm-helper-textarea').focus();
+    await page.keyboard.press("Control+r");
+    await expect(async () => {
+      expect(await decodedPtyWrites(page)).toContain("\x12");
+    }).toPass({ timeout: 3000 });
+
+    await page.evaluate(() => {
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "2",
+          code: "Digit2",
+          ctrlKey: true,
+          altKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    await expect(page.locator('[data-testid="task-pane-2"]')).toHaveAttribute(
+      "data-task-active",
+      "true",
+      { timeout: 3000 },
+    );
+  });
+
+  test("Windows Ctrl+Shift+C 空选区仍 preventDefault 且不泄漏 keyup;FILE_PATH_REGEX 匹配盘符路径并拒绝 UNC", async ({
+    page,
+  }) => {
+    await installTerminalWithPtyCapture(page, { taskName: "win-paths" });
+    await installClipboardMock(page);
+    await page.addInitScript(() => {
+      const w = window as MockWindow;
+      w.__openExternalCalls__ = [];
+      const orig = w.__TAURI_INTERNALS__!.invoke;
+      w.__TAURI_INTERNALS__!.invoke = (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === "open_external") {
+          w.__openExternalCalls__!.push(String(args?.target ?? ""));
+          return Promise.resolve(null);
+        }
+        return orig(cmd, args);
+      };
+    });
+
+    await page.goto("/");
+    await page.locator('[data-terminal-id="1"]').waitFor({ state: "attached", timeout: 10_000 });
+
+    // 1. 空选区按 Ctrl+Shift+C:preventDefault=true,不写剪贴板,且开启 win32InputMode 后不发孤儿 keyup
+    const emptyCopyPrevented = await page.evaluate(async () => {
+      const w = window as MockWindow;
+      const host = document.querySelector('[data-terminal-id="1"]') as HTMLElement & {
+        __vibeterm_term__: {
+          write: (s: string, cb?: () => void) => void;
+          clearSelection: () => void;
+        };
+      };
+      await new Promise<void>((r) => host.__vibeterm_term__.write("\x1b[?9001h", r));
+      w.__ptyWrites__!.length = 0;
+      host.__vibeterm_term__.clearSelection();
+      const ta = document.querySelector(".xterm-helper-textarea") as HTMLTextAreaElement;
+      ta.focus();
+      const kd = new KeyboardEvent("keydown", {
+        key: "C",
+        code: "KeyC",
+        ctrlKey: true,
+        shiftKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      ta.dispatchEvent(kd);
+      ta.dispatchEvent(
+        new KeyboardEvent("keyup", {
+          key: "C",
+          code: "KeyC",
+          ctrlKey: true,
+          shiftKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      return kd.defaultPrevented;
+    });
+    expect(emptyCopyPrevented).toBe(true);
+    await page.waitForTimeout(150);
+    expect(await page.evaluate(() => (window as MockWindow).__clipboardWrites__ ?? [])).toEqual([]);
+    expect(await decodedPtyWrites(page)).toBe("");
+
+    // 2. FILE_PATH_REGEX 识别 Windows 盘符路径并拒绝 UNC (\\server\share\foo)
+    const linkResult = await page.evaluate(async () => {
+      const host = document.querySelector('[data-terminal-id="1"]') as HTMLElement & {
+        __vibeterm_term__: {
+          reset: () => void;
+          write: (s: string, cb?: () => void) => void;
+          _core: {
+            _linkProviderService: {
+              linkProviders: Array<{
+                provideLinks: (
+                  y: number,
+                  cb: (
+                    links:
+                      | Array<{ text: string; activate: (e: MouseEvent, text: string) => void }>
+                      | undefined,
+                  ) => void,
+                ) => void;
+              }>;
+            };
+          };
+        };
+      };
+      const term = host.__vibeterm_term__;
+      term.reset();
+      await new Promise<void>((r) =>
+        term.write(
+          "err C:\\Users\\alice\\proj\\src\\main.rs:42:10 unc \\\\server\\share\\foo\r\n",
+          r,
+        ),
+      );
+      const found: Array<{ text: string; activate: (e: MouseEvent, text: string) => void }> = [];
+      for (const provider of term._core._linkProviderService.linkProviders) {
+        const res = await new Promise<
+          Array<{ text: string; activate: (e: MouseEvent, text: string) => void }> | undefined
+        >((resolve) => provider.provideLinks(1, resolve));
+        if (res) found.push(...res);
+      }
+      const winLink = found.find((l) => l.text === "C:\\Users\\alice\\proj\\src\\main.rs:42:10");
+      if (winLink) {
+        winLink.activate(new MouseEvent("click", { ctrlKey: true }), winLink.text);
+      }
+      return found.map((l) => l.text);
+    });
+    expect(linkResult).toContain("C:\\Users\\alice\\proj\\src\\main.rs:42:10");
+    expect(linkResult.some((t) => t.includes("server") || t.includes("share"))).toBe(false);
+    await expect(async () => {
+      const opened = await page.evaluate(() => (window as MockWindow).__openExternalCalls__ ?? []);
+      expect(opened).toEqual(["C:\\Users\\alice\\proj\\src\\main.rs"]);
+    }).toPass({ timeout: 3000 });
+  });
+
+  test("Windows UA:展示 Ctrl+Shift+... 提示与格式化键位、0px 窗口圆角、隐藏 Dock 角标选项", async ({
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      const w = window as MockWindow;
+      w.__openConfigDirCalls__ = 0;
+      const orig = w.__TAURI_INTERNALS__!.invoke;
+      const winBindings = {
+        schema_version: 1,
+        bindings: [
+          { command: "command_palette", keys: "Ctrl+Shift+P", when: null },
+          { command: "new_task", keys: "Ctrl+Shift+N", when: null },
+          { command: "close_terminal", keys: "Ctrl+Shift+W", when: null },
+          { command: "split_horizontal", keys: "Ctrl+Shift+D", when: null },
+          { command: "split_vertical", keys: "Ctrl+Alt+D", when: null },
+          { command: "font_size_up", keys: "Mod+=", when: null },
+          { command: "open_settings", keys: "Mod+,", when: null },
+          { command: "prompt_picker", keys: "DoubleTap+Mod", when: null },
+        ],
+      };
+      w.__TAURI_INTERNALS__!.invoke = (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === "get_keybindings" || cmd === "get_default_keybindings") {
+          return Promise.resolve(winBindings);
+        }
+        if (cmd === "open_config_dir") {
+          w.__openConfigDirCalls__ = (w.__openConfigDirCalls__ ?? 0) + 1;
+          return Promise.resolve(null);
+        }
+        return orig(cmd, args);
+      };
+    });
+
+    await page.goto("/");
+    const emptyHint = page.locator('[data-testid="empty-hint"]');
+    await expect(emptyHint).toBeVisible({ timeout: 5000 });
+
+    // 1. data-platform="other" 与 0px 窗口圆角
+    const platformAndRadius = await page.evaluate(() => ({
+      platform: document.documentElement.dataset.platform,
+      bodyRadius: getComputedStyle(document.body).borderTopLeftRadius,
+    }));
+    expect(platformAndRadius).toEqual({ platform: "other", bodyRadius: "0px" });
+
+    // 2. 空态提示与按钮 tooltip 使用 Windows 快捷键(不含 Cmd+N)
+    await expect(emptyHint).toContainText("Ctrl+Shift+N");
+    await expect(emptyHint).toContainText("Ctrl+Shift+P");
+    await expect(emptyHint).toContainText("Ctrl+,");
+    await expect(emptyHint).not.toContainText("Cmd+N");
+    await expect(page.locator('[data-testid="task-create-btn"]')).toHaveAttribute(
+      "title",
+      /Ctrl\+Shift\+N/,
+    );
+    await expect(page.locator('[data-testid="settings-btn"]')).toHaveAttribute("title", /Ctrl\+,/);
+
+    // 3. 命令面板包含「打开配置目录」并调 open_config_dir IPC
+    const paletteInput = page.locator('[data-testid="palette-input"]');
+    await expect(async () => {
+      await page.keyboard.press("Control+Shift+P");
+      await expect(paletteInput).toBeVisible({ timeout: 300 });
+    }).toPass({ timeout: 5000 });
+    await page.locator('[data-testid="palette-item-cmd:open-config-dir"]').click();
+    await expect(async () => {
+      expect(await page.evaluate(() => (window as MockWindow).__openConfigDirCalls__ ?? 0)).toBe(1);
+    }).toPass({ timeout: 3000 });
+
+    // 4. 设置 → 快捷键页格式化显示 Ctrl+= / DoubleTap+Ctrl(不显示原始 Mod)
+    await page.locator('[data-testid="settings-btn"]').click();
+    await expect(page.locator('[data-testid="settings-panel"]')).toBeVisible({ timeout: 3000 });
+    await page.locator('[data-testid="settings-tab-keys"]').click();
+    const fontUpRow = page.locator('[data-testid="keys-row-font_size_up"]');
+    await expect(fontUpRow).toContainText("Ctrl+=");
+    await expect(fontUpRow).not.toContainText("Mod+=");
+    const promptRow = page.locator('[data-testid="keys-row-prompt_picker"]');
+    await expect(promptRow).toContainText("DoubleTap+Ctrl");
+    await expect(promptRow).not.toContainText("DoubleTap+Mod");
+
+    // 5. 设置 → 通知页在 Windows 隐藏 macOS 专属 dock_badge_unseen 开关
+    await page.locator('[data-testid="settings-tab-notify"]').click();
+    await expect(page.locator('[data-testid="notify-focused-other-toggle"]')).toBeVisible({
+      timeout: 3000,
+    });
+    await expect(page.locator('[data-testid="notify-dock-badge-toggle"]')).toHaveCount(0);
   });
 });

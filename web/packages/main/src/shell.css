@@ -1,12 +1,15 @@
 :root {
   color-scheme: dark;
   --color-bg: #111;
-  /* Phase 12: 主动控制窗口圆角. macOS transparent + decorations:false 时,
-     Tauri/wry 不强制圆角, 由 root 元素决定可见区. 这里固定 12px,
-     跟内部高亮边框 (inset:1 + radius:11) 完全共心. */
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", "Yu Gothic UI", "Malgun Gothic", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Mono", Consolas, "Microsoft YaHei", "Microsoft JhengHei", "Yu Gothic", "Malgun Gothic", monospace;
+  /* 默认直角(Windows 11 DWM 原生圆角 / Linux 由 WM 控制);仅 macOS 透明无边框窗口自绘 16px 圆角。 */
+  --window-corner-radius: 0px;
+}
+:root[data-platform="macos"] {
   --window-corner-radius: 16px;
 }
-html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg); }
+html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg); font-family: var(--font-sans); }
 body { border-radius: var(--window-corner-radius); overflow: hidden; }
 #root { display: block; width: 100%; height: 100vh; border-radius: inherit; overflow: hidden; }
 *::-webkit-scrollbar { width: 10px; height: 10px; }

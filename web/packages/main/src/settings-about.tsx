@@ -3,7 +3,7 @@
 // 致谢力求全面:直接依赖(Cargo.toml / package.json)+ 灵感借鉴(代码注释标注的参考实现)
 // + 配色主题 + 字体 / 音效。完整许可见 THIRD-PARTY-NOTICES.md。
 import { type Component, For, Show, createSignal, onMount } from "solid-js";
-import { Github, Heart, Shield, Scale, Lightbulb, Sparkles } from "lucide-solid";
+import { FolderOpen, Github, Heart, Shield, Scale, Lightbulb, Sparkles } from "lucide-solid";
 import { ipc, t } from "@vibeterm/ui-core";
 import { getVersion } from "@tauri-apps/api/app";
 
@@ -132,7 +132,7 @@ export const AboutTab: Component = () => {
             VibeTerm
           </span>
           <Show when={version()}>
-            <span style={{ "font-size": "13px", "font-family": "monospace", color: "var(--color-accent)", "font-weight": "600" }}>
+            <span style={{ "font-size": "13px", "font-family": "var(--font-mono)", color: "var(--color-accent)", "font-weight": "600" }}>
               v{version()}
             </span>
           </Show>
@@ -253,6 +253,13 @@ export const AboutTab: Component = () => {
       <div style={{ display: "flex", "align-items": "center", "flex-wrap": "wrap", gap: "10px" }}>
         <span style={linkBtn()} onClick={() => open(REPO_URL)}>
           <Github size={14} /> {t("about.link.repo")}
+        </span>
+        <span
+          data-testid="about-open-config-dir"
+          style={linkBtn()}
+          onClick={() => ipc.openConfigDir().catch((e) => console.error("[about] openConfigDir", e))}
+        >
+          <FolderOpen size={14} /> {t("palette.cmd.open_config_dir")}
         </span>
         <span style={{ display: "inline-flex", "align-items": "center", gap: "6px", "font-size": "12px", color: "var(--color-text-2)" }}>
           <Scale size={13} /> {t("about.license")}

@@ -13,7 +13,7 @@
 import { For, Show, createSignal, createEffect, onCleanup, onMount, type Component, type JSX } from "solid-js";
 import { Folder, FolderOpen, GitBranch, Check, X as XIcon } from "lucide-solid";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { t, ipc } from "@vibeterm/ui-core";
+import { t, ipc, isWindowsPlatform } from "@vibeterm/ui-core";
 import type { BranchSpec, TaskDto, WorktreeRef } from "@vibeterm/ipc-types";
 
 /** L1:勾选挂 worktree 时的表单值 */
@@ -108,14 +108,16 @@ export const NewTaskDialog: Component<NewTaskDialogProps> = (props) => {
     }
   };
 
-  // 自动建议 worktree path:<repo>/.worktrees/<branch>
+  // 自动建议 worktree path:<repo>/.worktrees/<branch>(Windows 下用 \ 并规范分支斜杠)
   // 用户手动改过后(touched)不再覆盖
   createEffect(() => {
     if (worktreePathTouched()) return;
     const r = repoPath().trim();
     const b = branch().trim();
     if (r && b && repoValid() === true) {
-      setWorktreePath(`${r.replace(/[/\\]+$/, "")}/.worktrees/${b}`);
+      const sep = isWindowsPlatform() || r.includes("\\") ? "\\" : "/";
+      const normalizedBranch = sep === "\\" ? b.replace(/\//g, "\\") : b;
+      setWorktreePath(`${r.replace(/[/\\]+$/, "")}${sep}.worktrees${sep}${normalizedBranch}`);
     } else {
       setWorktreePath("");
     }

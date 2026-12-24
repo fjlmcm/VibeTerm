@@ -239,7 +239,7 @@ export const TaskList: Component<TaskListProps> = (props) => {
         display: "flex",
         "flex-direction": "column",
         "user-select": "none",
-        "font-family": "-apple-system, SF Pro, sans-serif",
+        "font-family": "var(--font-sans, system-ui, sans-serif)",
         "font-size": "13px",
       }}
       onClick={() => setCtxMenu(null)}
@@ -456,8 +456,7 @@ export const TaskList: Component<TaskListProps> = (props) => {
                                     "white-space": "nowrap",
                                     overflow: "hidden",
                                     "text-overflow": "ellipsis",
-                                    "font-family":
-                                      "JetBrains Mono, SF Mono, Menlo, Consolas, monospace",
+                                    "font-family": "var(--font-mono, monospace)",
                                     opacity: 0.75,
                                   }}
                                 >

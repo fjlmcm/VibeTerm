@@ -46,7 +46,7 @@ const WIN_SOUNDS = [
   "ding",
   "notify",
   "tada",
-  "Windows Notify",
+  "Windows Notify System Generic",
   "Windows Ding",
   "Windows Background",
 ] as const;
@@ -140,8 +140,10 @@ function groupSounds(list: BuiltinSound[]): { cat: string; items: BuiltinSound[]
 
 const HH_MM_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 
-// Tauri dialog 接受的音频扩展名
-const AUDIO_EXTS = ["aiff", "aif", "aifc", "wav", "mp3", "ogg", "oga", "m4a", "aac", "flac"];
+// Tauri dialog 接受的音频扩展名(Windows WebView2/Chromium <audio> 无法试听 AIFF,排除 .aiff/.aif/.aifc)
+const AUDIO_EXTS = isWindowsPlatform()
+  ? ["wav", "mp3", "ogg", "oga", "m4a", "aac", "flac"]
+  : ["aiff", "aif", "aifc", "wav", "mp3", "ogg", "oga", "m4a", "aac", "flac"];
 
 export const NotifyTab: Component = () => {
   const [prefs, setPrefs] = createSignal<NotifyFile | null>(null);
@@ -264,14 +266,16 @@ export const NotifyTab: Component = () => {
               onChange={(v) => persist({ ...p(), notify_focused_other_task: v })}
               testid="notify-focused-other-toggle"
             />
-            <ToggleRow
-              title={t("notify.dock_badge.title")}
-              hint={t("notify.dock_badge.hint")}
-              checked={p().dock_badge_unseen}
-              disabled={!p().enabled}
-              onChange={(v) => persist({ ...p(), dock_badge_unseen: v })}
-              testid="notify-dock-badge-toggle"
-            />
+            <Show when={isMacPlatform()}>
+              <ToggleRow
+                title={t("notify.dock_badge.title")}
+                hint={t("notify.dock_badge.hint")}
+                checked={p().dock_badge_unseen}
+                disabled={!p().enabled}
+                onChange={(v) => persist({ ...p(), dock_badge_unseen: v })}
+                testid="notify-dock-badge-toggle"
+              />
+            </Show>
             <ToggleRow
               title={t("notify.persistent.title")}
               hint={t("notify.persistent.hint")}
@@ -510,7 +514,7 @@ const EventRow: Component<{
               data-testid={`${p.testid}-sound-file`}
               title={currentSound()}
               style={{
-                "font-family": "monospace",
+                "font-family": "var(--font-mono)",
                 "font-size": "11px",
                 color: "var(--color-text)",
                 "max-width": "180px",
@@ -671,7 +675,7 @@ const TimeInput: Component<{
           "border-radius": "4px",
           padding: "4px 6px",
           "font-size": "12px",
-          "font-family": "monospace",
+          "font-family": "var(--font-mono)",
           "text-align": "center",
         }}
       />

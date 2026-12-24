@@ -164,7 +164,7 @@ export const UpdateTab: Component = () => {
           <Package size={15} /> {t("update.app.title")}
         </h3>
         <div style={{ "font-size": "12px", color: "var(--color-text-2)", "margin-bottom": "12px" }}>
-          {t("update.app.current")}: <span style={{ "font-family": "monospace", color: "var(--color-text)" }}>v{version()}</span>
+          {t("update.app.current")}: <span style={{ "font-family": "var(--font-mono)", color: "var(--color-text)" }}>v{version()}</span>
         </div>
 
         <button data-testid="update-check-app" style={btn(true)} onClick={checkApp} disabled={appState() === "checking"}>
@@ -242,7 +242,7 @@ export const UpdateTab: Component = () => {
           <div style={{ "margin-top": "12px", "font-size": "12px", color: "var(--color-status-waiting, #e5a23d)" }}>
             {t("update.app.error")}
             <Show when={appErr()}>
-              <span style={{ color: "var(--color-text-2)", "margin-left": "6px", "font-family": "monospace", "font-size": "11px" }}>{appErr()}</span>
+              <span style={{ color: "var(--color-text-2)", "margin-left": "6px", "font-family": "var(--font-mono)", "font-size": "11px" }}>{appErr()}</span>
             </Show>
           </div>
         </Show>

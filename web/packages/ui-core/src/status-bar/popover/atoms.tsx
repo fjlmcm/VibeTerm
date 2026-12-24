@@ -25,7 +25,7 @@ export const Row: Component<{ label: string; value: string; mono?: boolean }> = 
     <span
       style={{
         color: "var(--color-text)",
-        "font-family": props.mono ? "ui-monospace, SFMono-Regular, monospace" : undefined,
+        "font-family": props.mono ? "var(--font-mono, monospace)" : undefined,
         "font-size": props.mono ? "11px" : undefined,
         "font-weight": props.mono ? undefined : 500,
         "min-width": 0,

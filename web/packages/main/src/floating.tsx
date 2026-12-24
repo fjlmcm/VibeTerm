@@ -22,6 +22,10 @@ import {
   theme as themeMod,
   menuClampRef,
   initKeybindings,
+  keysFor,
+  formatChord,
+  isMacPlatform,
+  isWebViewBrowserHotkey,
   createKeybindingDispatcher,
   resetDoubleTap,
   performEditCopy,
@@ -41,6 +45,12 @@ import {
 } from "@vibeterm/ui-core";
 import { ArrowLeft, SplitSquareHorizontal, SplitSquareVertical, X } from "lucide-solid";
 import type { TaskDto, Theme } from "@vibeterm/ipc-types";
+
+// 平台标记:仅 macOS 启用圆角裁剪(Windows/Linux 保持 0px)
+document.documentElement.dataset.platform = isMacPlatform() ? "macos" : "other";
+
+const chordHint = (cmd: string, macFallback: string, otherFallback: string) =>
+  formatChord(keysFor(cmd) ?? (isMacPlatform() ? macFallback : otherFallback));
 
 // 同主:HMR 整页 reload,避免 Terminal 重 mount 重 spawn
 if (import.meta.hot) {
@@ -170,7 +180,11 @@ function FloatingApp() {
       setCtxMenu(null);
       return;
     }
-    floatingDispatcher(e);
+    if (floatingDispatcher(e)) return;
+    const inTerminalHost = e.target instanceof Element && Boolean(e.target.closest(".terminal-host"));
+    if (!inTerminalHost && isWebViewBrowserHotkey(e)) {
+      e.preventDefault();
+    }
   };
   window.addEventListener("keydown", onKey, true);
   onCleanup(() => window.removeEventListener("keydown", onKey, true));
@@ -294,13 +308,22 @@ function FloatingApp() {
         height: "100vh",
         background: "var(--color-bg)",
         color: "var(--color-text)",
-        "font-family":
-          "-apple-system, SF Pro, BlinkMacSystemFont, Helvetica, Arial, sans-serif",
+        "font-family": "var(--font-sans)",
       }}
     >
       <Titlebar
         left={
-          <strong style={{ "font-size": "12px" }}>{task()?.name ?? `Task ${taskId}`}</strong>
+          <strong
+            style={{
+              "font-size": "12px",
+              "min-width": 0,
+              overflow: "hidden",
+              "text-overflow": "ellipsis",
+              "white-space": "nowrap",
+            }}
+          >
+            {task()?.name ?? `Task ${taskId}`}
+          </strong>
         }
       />
 
@@ -352,7 +375,7 @@ function FloatingApp() {
         </button>
         <button
           data-testid="floating-split-h"
-          title={t("tooltip.split_h")}
+          title={t("tooltip.split_h", { key: chordHint("split_horizontal", "Mod+D", "Ctrl+Shift+D") })}
           onClick={() => splitCurrent("h")}
           style={toolBtn()}
         >
@@ -360,7 +383,7 @@ function FloatingApp() {
         </button>
         <button
           data-testid="floating-split-v"
-          title={t("tooltip.split_v")}
+          title={t("tooltip.split_v", { key: chordHint("split_vertical", "Mod+Shift+D", "Ctrl+Alt+D") })}
           onClick={() => splitCurrent("v")}
           style={toolBtn()}
         >
@@ -368,7 +391,7 @@ function FloatingApp() {
         </button>
         <button
           data-testid="floating-close-slot"
-          title={t("tooltip.close_term")}
+          title={t("tooltip.close_term", { key: chordHint("close_terminal", "Mod+W", "Ctrl+Shift+W") })}
           onClick={closeCurrentSlot}
           style={toolBtn()}
         >
@@ -411,6 +434,7 @@ function FloatingApp() {
               return t ? leftmostBottomSlot(t) === slotId : false;
             };
             const overlayRadius = () => {
+              if (!isMacPlatform()) return "0";
               const br = isBottomRight() ? "17px" : "0";
               const bl = isBottomLeft() ? "17px" : "0";
               return `0 0 ${br} ${bl}`;

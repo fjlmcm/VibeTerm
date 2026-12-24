@@ -7,7 +7,7 @@ export { t, tOr, promptDisplayName, promptDisplayContent, setLang, currentLang, 
 export type { Lang } from "./i18n";
 export { Terminal, getTerminalFontSize, setTerminalFontSize, requestRenderRepair, performEditCopy, performSelectAll, performFindInTerminal } from "./terminal";
 export { shellQuoteOne, shellQuotePaths } from "./terminal/shell-quote";
-export { loadSavedScrollback, startScrollbackAutosave } from "./scrollback";
+export { loadSavedScrollback, startScrollbackAutosave, flushScrollbackNow } from "./scrollback";
 export {
   terminalFontFamily,
   terminalLineHeight,
@@ -48,6 +48,8 @@ export {
   isMacPlatform,
   isWindowsPlatform,
   modKeyLabel,
+  formatChord,
+  isWebViewBrowserHotkey,
 } from "./keybindings";
 export type { ActionHandler, ActionMap } from "./keybindings";
 export { clampMenuToViewport, menuClampRef } from "./menu-clamp";

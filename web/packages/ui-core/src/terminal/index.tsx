@@ -102,13 +102,12 @@ if (typeof window !== "undefined") {
   });
 }
 
-// 文件路径 link matcher — 绝对路径 / ~ 开头(后端 open_external 只接受这两种,会展开 ~;
-// 相对路径 ./ ../ 不识别:前缀集不含 "."  → "/x" 前面紧跟 "." 时不命中)
-// 仅识别明显是 fs path 的形态,避免误匹配普通单词
+// 文件路径 link matcher — POSIX 绝对路径 / ~ / Windows 盘符路径(C:\... 或 D:/...)，
+// 同时拒绝 UNC 路径(// 或 \\ 前缀);相对路径 ./ ../ 不识别(前缀集不含 ".")。
 // CJK 一等公民:路径主体用 Unicode 属性转义 \p{L}\p{M}\p{N} + /u flag,
 // 以匹配中/日/韩等目录名(含组合标记);\w 在非 Unicode 模式下只命中 ASCII,会截断 CJK 路径。
 const FILE_PATH_REGEX =
-  /(?:^|[\s'"`(])(~?\/(?!\/)[\p{L}\p{M}\p{N}._\-/]+(?::\d+(?::\d+)?)?)/gu;
+  /(?:^|[\s'"`(])((?:[A-Za-z]:[\\/]|~?[\\/])(?![\\/])[\p{L}\p{M}\p{N}._\-\\/]+(?::\d+(?::\d+)?)?)/gu;
 
 // 窗口级终端动作路由(供 macOS 原生菜单 Cmd+C / Cmd+A / Cmd+F 调用)。
 // 优先级:① 普通输入框(排除 xterm 隐藏 textarea)→ ② 当前聚焦终端 → ③ 页面 DOM 选区(Copy) →
@@ -608,6 +607,9 @@ export function Terminal(props: TerminalProps) {
     scroll_to_bottom: () => term?.scrollToBottom(),
   });
 
+  // Win32 Input Mode 孤儿 keyup 防护:onWinKeydown 或 customKeyEventHandler 拦截 keydown 后,
+  // 若对应 keyup 仍落进 xterm._keyUp,win32InputMode 会给 ConPTY 发一条无配对 keydown 的 kd=0 序列。
+  const suppressedKeyCodes = new Set<string>();
   // CJK IME 合成态:由 compositionstart/end 维护,比 keydown 的 isComposing/keyCode===229 可靠。
   // WKWebView 下拼音选词「提交候选的数字键 keydown」常不带这俩标记 → 漏进 PTY(打中文成 2112)。
   // 合成期间用本标志在 customKeyEventHandler 里一律拦下。
@@ -633,6 +635,10 @@ export function Terminal(props: TerminalProps) {
   };
   const onCompositionReset = () => {
     composing = false;
+  };
+  const onTextareaBlur = () => {
+    composing = false;
+    suppressedKeyCodes.clear();
   };
 
   // IME 直提交字符的事件驱动直送(v1.1.4 的 textarea 差分方案对第三方 IME 无效,复盘):
@@ -669,6 +675,10 @@ export function Terminal(props: TerminalProps) {
       term as (XTerm & { _core?: { _keyPressHandled?: boolean; _keyDownHandled?: boolean } }) | null
     )?._core;
     if (core?._keyPressHandled || core?._keyDownHandled) {
+      // 立即复位标志:快速滚键(rollover)时前一字符尚未 keyup,紧随其后的 Windows IME 直提交标点
+      // 不应被残留的 _keyPressHandled/_keyDownHandled 吞掉。
+      core._keyPressHandled = false;
+      core._keyDownHandled = false;
       (ie.target as HTMLTextAreaElement).value = "";
       return;
     }
@@ -693,17 +703,24 @@ export function Terminal(props: TerminalProps) {
     if (terminalId === null || !term) return;
 
     // per-terminal 命令路由 (字号 / 搜索 / 滚动)
-    if (perTerminalDispatcher(e)) return;
+    if (perTerminalDispatcher(e)) {
+      if (e.code) suppressedKeyCodes.add(e.code);
+      return;
+    }
 
     // Cmd+C (macOS) / Ctrl+Shift+C (Windows/Linux) 复制终端选区:
-    // 绝不拦截普通 Ctrl+C(SIGINT),仅在有选区时复制并阻止穿透到 PTY。
+    // 绝不拦截普通 Ctrl+C(SIGINT)。非 macOS 下即使无选区也必须 preventDefault 阻止 WebView2 DevTools/穿透。
     const isCopyShortcut = isMacPlatform()
       ? e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && (e.key === "c" || e.key === "C")
       : e.ctrlKey && e.shiftKey && !e.metaKey && !e.altKey && (e.key === "c" || e.key === "C");
-    if (isCopyShortcut && copySelectionToClipboard()) {
-      e.preventDefault();
-      e.stopImmediatePropagation();
-      return;
+    if (isCopyShortcut) {
+      const copied = copySelectionToClipboard();
+      if (copied || !isMacPlatform()) {
+        if (e.code) suppressedKeyCodes.add(e.code);
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        return;
+      }
     }
 
     // Cmd+A (macOS) / Ctrl+Shift+A (Windows/Linux) 全选终端缓冲
@@ -711,6 +728,7 @@ export function Terminal(props: TerminalProps) {
       ? e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && (e.key === "a" || e.key === "A")
       : e.ctrlKey && e.shiftKey && !e.metaKey && !e.altKey && (e.key === "a" || e.key === "A");
     if (isSelectAllShortcut) {
+      if (e.code) suppressedKeyCodes.add(e.code);
       e.preventDefault();
       e.stopImmediatePropagation();
       term.selectAll();
@@ -722,6 +740,7 @@ export function Terminal(props: TerminalProps) {
       ? e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && (e.key === "v" || e.key === "V")
       : e.ctrlKey && e.shiftKey && !e.metaKey && !e.altKey && (e.key === "v" || e.key === "V");
     if (isPasteShortcut) {
+      if (e.code) suppressedKeyCodes.add(e.code);
       e.preventDefault();
       e.stopImmediatePropagation();
       void doPaste("keydown");
@@ -926,7 +945,19 @@ export function Terminal(props: TerminalProps) {
     //   的事件驱动直送(见其注释),xterm 的 keydown 差分路径不再参与 —— 路径唯一,
     //   不存在双发,也不赌第三方 IME 异步 insertText 的落值时序。
     term.attachCustomKeyEventHandler((e) => {
-      if (composing || e.isComposing || e.keyCode === 229) return false;
+      if (e.type === "keyup" && e.code && suppressedKeyCodes.delete(e.code)) {
+        return false;
+      }
+      if (composing || e.isComposing || e.keyCode === 229) {
+        if (e.keyCode === 229) {
+          const core = (
+            term as (XTerm & { _core?: { _keyPressHandled?: boolean } }) | null
+          )?._core;
+          if (core) core._keyPressHandled = false;
+        }
+        if (e.type === "keydown" && e.code) suppressedKeyCodes.add(e.code);
+        return false;
+      }
       // Shift+Enter 换行:
       // - 若 TUI 已启用 Kitty Keyboard Protocol 或 Win32 Input Mode → 放行给 xterm 6.1 原生编码(如 CSI 13;2u)
       // - 否则(普通 shell / 未协商 Kitty 的 CLI)→ 发送行业通用 ESC+CR (\x1b\r)
@@ -940,11 +971,13 @@ export function Terminal(props: TerminalProps) {
         const enhancedKeys = Boolean(xt?.modes.win32InputMode) || (kittyFlags & 0b1011) !== 0;
         if (enhancedKeys) return true;
         if (e.type === "keydown") {
+          if (e.code) suppressedKeyCodes.add(e.code);
           e.preventDefault();
           term?.input("\x1b\r", true);
         }
         return false;
       }
+      if (e.type === "keydown" && e.code) suppressedKeyCodes.delete(e.code);
       return true;
     });
     // compositionstart/end 在 xterm 自己的隐藏 textarea 上触发 — 在此订阅维护合成态。
@@ -953,7 +986,7 @@ export function Terminal(props: TerminalProps) {
       ta.addEventListener("compositionstart", onCompositionStart);
       ta.addEventListener("compositionend", onCompositionEnd);
       ta.addEventListener("compositioncancel", onCompositionReset);
-      ta.addEventListener("blur", onCompositionReset);
+      ta.addEventListener("blur", onTextareaBlur);
     }
     // 直送监听挂 hostEl capture(不挂 textarea):见 onHostInputCapture 注释。
     // 附带的好处:renderer 整层重建(repairTick)不触碰 hostEl,监听天然存活。
@@ -1238,7 +1271,8 @@ export function Terminal(props: TerminalProps) {
     term?.textarea?.removeEventListener("compositionstart", onCompositionStart);
     term?.textarea?.removeEventListener("compositionend", onCompositionEnd);
     term?.textarea?.removeEventListener("compositioncancel", onCompositionReset);
-    term?.textarea?.removeEventListener("blur", onCompositionReset);
+    term?.textarea?.removeEventListener("blur", onTextareaBlur);
+    suppressedKeyCodes.clear();
     if (finalizingTimer !== null) clearTimeout(finalizingTimer);
     hostEl?.removeEventListener("input", onHostInputCapture, true);
     resizeObserver?.disconnect();
@@ -1283,6 +1317,7 @@ export function Terminal(props: TerminalProps) {
     >
       <div
         ref={hostEl}
+        class="terminal-host"
         data-testid="terminal-host"
         style={{ width: "100%", height: "100%" }}
       />

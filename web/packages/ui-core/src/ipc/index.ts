@@ -488,6 +488,10 @@ export async function openExternal(target: string): Promise<void> {
   return invoke("open_external", { target });
 }
 
+export async function openConfigDir(): Promise<void> {
+  return invoke("open_config_dir");
+}
+
 // ===== Git Worktree (L1) =====
 export async function gitIsRepo(path: string): Promise<boolean> {
   return invoke<boolean>("git_is_repo", { path });

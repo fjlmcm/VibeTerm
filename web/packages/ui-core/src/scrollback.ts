@@ -148,19 +148,24 @@ function collectEntries(): { key: string; data: string }[] {
 
 let timer: ReturnType<typeof setInterval> | null = null;
 
+/** 立即将当前所有活终端的 scrollback 落盘(窗口关闭前 best-effort 调用)。 */
+export async function flushScrollbackNow(): Promise<void> {
+  const e = collectEntries();
+  if (e.length > 0) {
+    hasPersistedData = true;
+    await ipc.saveScrollback(e).catch(() => {});
+  } else if (hasPersistedData) {
+    // 全部任务关闭后清空 scrollback.json,不残留已删除任务的历史
+    hasPersistedData = false;
+    await ipc.saveScrollback([]).catch(() => {});
+  }
+}
+
 /** 启动定期 + 退出前自动保存 scrollback(幂等,重复调用无副作用)。 */
 export function startScrollbackAutosave(intervalMs = 20000): void {
   if (timer) return;
   const flush = () => {
-    const e = collectEntries();
-    if (e.length > 0) {
-      hasPersistedData = true;
-      ipc.saveScrollback(e).catch(() => {});
-    } else if (hasPersistedData) {
-      // 全部任务关闭后清空 scrollback.json,不残留已删除任务的历史
-      hasPersistedData = false;
-      ipc.saveScrollback([]).catch(() => {});
-    }
+    void flushScrollbackNow();
   };
   timer = setInterval(flush, intervalMs);
   window.addEventListener("pagehide", flush);

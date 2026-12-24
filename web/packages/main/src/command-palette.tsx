@@ -4,7 +4,7 @@
 // 模糊搜索:简化版 substring(引入 fuzzysort + pinyin-pro)
 
 import { For, Show, createMemo, createSignal, onCleanup, onMount, type Component } from "solid-js";
-import { ipc, modKeyLabel, requestRenderRepair, t } from "@vibeterm/ui-core";
+import { formatChord, ipc, isMacPlatform, keysFor, requestRenderRepair, t } from "@vibeterm/ui-core";
 import type { ActionEntry, LayoutTemplate, TaskDto, TerminalId } from "@vibeterm/ipc-types";
 
 export interface CommandPaletteProps {
@@ -106,7 +106,7 @@ export const CommandPalette: Component<CommandPaletteProps> = (props) => {
       items.push({
         id: `action:${a.id}`,
         label: `▶ ${a.title}`,
-        hint: a.shortcut ?? a.mode,
+        hint: a.shortcut ? formatChord(a.shortcut) : a.mode,
         action: async () => {
           try {
             if (props.onExecuteAction) {
@@ -152,7 +152,7 @@ export const CommandPalette: Component<CommandPaletteProps> = (props) => {
     items.push({
       id: "cmd:new-task",
       label: t("palette.cmd.new_task"),
-      hint: `${modKeyLabel()}+N`,
+      hint: formatChord(keysFor("new_task") ?? (isMacPlatform() ? "Mod+N" : "Ctrl+Shift+N")),
       action: () => {
         props.onClose();
         props.onCreateTask?.();
@@ -189,11 +189,20 @@ export const CommandPalette: Component<CommandPaletteProps> = (props) => {
       },
     });
 
+    items.push({
+      id: "cmd:open-config-dir",
+      label: t("palette.cmd.open_config_dir"),
+      action: () => {
+        props.onClose();
+        ipc.openConfigDir().catch((e) => console.error("[palette] openConfigDir failed", e));
+      },
+    });
+
     if (props.onOpenSettings) {
       items.push({
         id: "cmd:open-settings",
         label: t("kb.command.open_settings"),
-        hint: `${modKeyLabel()}+,`,
+        hint: formatChord(keysFor("open_settings") ?? "Mod+,"),
         action: () => props.onOpenSettings?.(),
       });
     }

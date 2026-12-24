@@ -93,6 +93,34 @@ export const modKeyLabel = () => (isMacPlatform() ? "Cmd" : "Ctrl");
 export const isWindowsPlatform = () =>
   typeof navigator !== "undefined" && /Windows/.test(navigator.userAgent);
 
+/** 将配置里的逻辑快捷键格式化为当前平台的展示文本(Mod → macOS Cmd / 其它平台 Ctrl)。 */
+export function formatChord(chord: string): string {
+  const mod = modKeyLabel();
+  return chord
+    .split("+")
+    .map((part) => (part.trim().toLowerCase() === "mod" ? mod : part))
+    .join("+");
+}
+
+/**
+ * 非 macOS 下需要屏蔽的 WebView2/Chromium 浏览器原生热键:
+ * F5 / F3 / Ctrl+R / Ctrl+Shift+R / Ctrl+P / Ctrl+F / Ctrl+G / Alt+Left / Alt+Right。
+ * 仅在事件目标不在 .terminal-host 内时调用,确保终端内 Ctrl+R/P/F/G 仍直达 shell。
+ */
+export function isWebViewBrowserHotkey(e: KeyboardEvent): boolean {
+  if (isMacPlatform() || e.getModifierState?.("AltGraph")) return false;
+  const k = e.key.toLowerCase();
+  if ((e.key === "F5" || e.key === "F3") && !e.altKey && !e.metaKey) return true;
+  if (e.ctrlKey && !e.altKey && !e.metaKey) {
+    if (k === "r" || k === "g") return true;
+    if (!e.shiftKey && (k === "p" || k === "f")) return true;
+  }
+  if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+    if (e.key === "ArrowLeft" || e.key === "ArrowRight") return true;
+  }
+  return false;
+}
+
 const SYMBOL_KEYS = new Set(["=", "+", "-", "[", "]", ",", "."]);
 const SHIFTED_BRACKET_MAP: Record<string, { shifted: string; code: string }> = {
   "[": { shifted: "{", code: "BracketLeft" },
@@ -112,6 +140,11 @@ export function matchChord(e: KeyboardEvent, chord: string): boolean {
   const parts = chord.split("+").map((s) => s.trim());
   if (parts.length === 0) return false;
   const isMac = isMacPlatform();
+  // Windows/Linux 国际键盘 AltGr 会同时置位 ctrlKey+altKey (AltGraph=true) 用于输入
+  // @ € [ ] { } \ ~ | 等普通字符,绝不能误触发应用快捷键。
+  if (!isMac && (e.getModifierState?.("AltGraph") || e.key === "AltGraph")) {
+    return false;
+  }
   // 处理末尾 "+" 键本身 (e.g. "Mod++" → ["Mod", "", ""], "+" → ["", ""])
   let keyToken: string | undefined;
   if (parts.length >= 2 && parts[parts.length - 1] === "" && parts[parts.length - 2] === "") {
@@ -136,8 +169,8 @@ export function matchChord(e: KeyboardEvent, chord: string): boolean {
   const isSymbol = SYMBOL_KEYS.has(keyToken);
   if (isSymbol && !wantShift) {
     if (wantAlt && !e.altKey) return false;
-    // 非 US 布局打出 =/+/-/[/]/,/. 可能需要 Shift 或 AltGr/Option:只要 e.key 精确命中符号即接受
-    if (!wantAlt && e.altKey && !isMac && !e.getModifierState?.("AltGraph")) return false;
+    // 非 US 布局打出 =/+/-/[/]/,/. 可能需要 Shift(macOS 也可能用 Option):只要 e.key 精确命中符号即接受
+    if (!wantAlt && e.altKey && !isMac) return false;
     return e.key === keyToken;
   }
 
@@ -176,7 +209,8 @@ function hasOtherModifier(e: KeyboardEvent, expectedKey: string): boolean {
     (expectedKey !== "Meta" && e.metaKey) ||
     (expectedKey !== "Control" && e.ctrlKey) ||
     (expectedKey !== "Alt" && e.altKey) ||
-    (expectedKey !== "Shift" && e.shiftKey)
+    (expectedKey !== "Shift" && e.shiftKey) ||
+    Boolean(e.getModifierState?.("AltGraph"))
   );
 }
 

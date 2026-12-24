@@ -9,7 +9,8 @@ import { type Component, type JSX, createSignal, onCleanup, onMount } from "soli
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Minus, Square, X } from "lucide-solid";
 import { t } from "../i18n";
-import { isMacPlatform } from "../keybindings";
+import { isMacPlatform, isWindowsPlatform } from "../keybindings";
+import { flushScrollbackNow } from "../scrollback";
 
 export interface TitlebarProps {
   /** 标题(中间区,可选 — 留空则不渲染文字)*/
@@ -22,11 +23,10 @@ export interface TitlebarProps {
   right?: JSX.Element;
 }
 
-// macOS 用原生 titleBar Overlay(traffic lights 由系统画在左上),
-// 我们的自渲按钮 + 左侧 padding 都按平台分支
-const IS_MAC = isMacPlatform();
-
 export const Titlebar: Component<TitlebarProps> = (props) => {
+  // macOS 用原生 titleBar Overlay(traffic lights 由系统画在左上),
+  // 我们的自渲按钮 + 左侧 padding 都按平台分支
+  const isMac = isMacPlatform();
   const win = getCurrentWindow();
   const [maximized, setMaximized] = createSignal(false);
 
@@ -70,31 +70,21 @@ export const Titlebar: Component<TitlebarProps> = (props) => {
     }
     void sync();
   };
-  const onClose = () => win.close().catch(() => {});
-
-  // `data-tauri-drag-region` 只看 mousedown target 自身的 dataset, 不冒泡 ->
-  // 点中子元素文字时不会触发. 用 onMouseDown 主动调 startDragging API,
-  // 排除交互控件即可覆盖整条 titlebar.
-  const onDragMouseDown = (e: MouseEvent) => {
-    if (e.button !== 0) return;
-    const target = e.target as HTMLElement | null;
-    if (target?.closest("button, input, textarea, select, a")) return;
-    win.startDragging().catch((err) => {
-      console.warn("[titlebar] startDragging failed:", err);
-    });
-  };
-  const onDragDblClick = (e: MouseEvent) => {
-    const target = e.target as HTMLElement | null;
-    if (target?.closest("button, input, textarea, select, a")) return;
-    onMaximize();
+  const onClose = async () => {
+    if (isWindowsPlatform()) {
+      // Windows 退出时 pagehide/beforeunload 往往来不及完成异步 IPC,关闭前尽力落盘(超时兜底不阻塞关闭)
+      await Promise.race([
+        flushScrollbackNow(),
+        new Promise<void>((r) => setTimeout(r, 300)),
+      ]);
+    }
+    win.close().catch(() => {});
   };
 
   return (
     <div
-      data-tauri-drag-region
+      data-tauri-drag-region="deep"
       data-testid="titlebar"
-      onMouseDown={onDragMouseDown}
-      onDblClick={onDragDblClick}
       style={{
         display: "flex",
         "align-items": "center",
@@ -103,8 +93,9 @@ export const Titlebar: Component<TitlebarProps> = (props) => {
         "border-bottom": "1px solid var(--color-border)",
         "user-select": "none",
         "flex-shrink": 0,
+        overflow: "hidden",
         // macOS:traffic lights 在左上 ~78px 区域,让出位置避免被覆盖
-        "padding-left": IS_MAC ? "78px" : "0",
+        "padding-left": isMac ? "78px" : "0",
       }}
     >
       <div
@@ -116,6 +107,10 @@ export const Titlebar: Component<TitlebarProps> = (props) => {
           color: "var(--color-text)",
           "font-size": "12px",
           "font-weight": 600,
+          "min-width": 0,
+          overflow: "hidden",
+          "white-space": "nowrap",
+          "text-overflow": "ellipsis",
         }}
       >
         {props.left}
@@ -123,6 +118,10 @@ export const Titlebar: Component<TitlebarProps> = (props) => {
       <div
         style={{
           flex: 1,
+          "min-width": 0,
+          overflow: "hidden",
+          "white-space": "nowrap",
+          "text-overflow": "ellipsis",
           "text-align": "center",
           color: "var(--color-text-2)",
           "font-size": "12px",
@@ -138,21 +137,22 @@ export const Titlebar: Component<TitlebarProps> = (props) => {
             "align-items": "center",
             gap: "4px",
             padding: "0 8px",
+            "flex-shrink": 0,
           }}
         >
           {props.right}
         </div>
       ) : null}
       {/* macOS 走原生 traffic lights,不渲我们的 Win 按钮 */}
-      {IS_MAC ? null : (
-        <div style={{ display: "flex", "align-items": "stretch" }}>
+      {isMac ? null : (
+        <div style={{ display: "flex", "align-items": "stretch", "flex-shrink": 0 }}>
           <WinBtn onClick={onMinimize} title={t("titlebar.minimize")}>
             <Minus size={12} />
           </WinBtn>
           <WinBtn onClick={onMaximize} title={maximized() ? t("titlebar.restore") : t("titlebar.maximize")}>
-            <Square size={10} />
+            {maximized() ? <RestoreIcon /> : <Square size={10} />}
           </WinBtn>
-          <WinBtn onClick={onClose} danger title={t("titlebar.close")}>
+          <WinBtn onClick={() => void onClose()} danger title={t("titlebar.close")}>
             <X size={12} />
           </WinBtn>
         </div>
@@ -160,6 +160,21 @@ export const Titlebar: Component<TitlebarProps> = (props) => {
     </div>
   );
 };
+
+const RestoreIcon: Component = () => (
+  <svg
+    width="10"
+    height="10"
+    viewBox="0 0 10 10"
+    fill="none"
+    stroke="currentColor"
+    stroke-width="1.1"
+    aria-hidden="true"
+  >
+    <rect x="1" y="3" width="6" height="6" rx="0.5" />
+    <path d="M3 3V1.5C3 1.22 3.22 1 3.5 1H8.5C8.78 1 9 1.22 9 1.5V6.5C9 6.78 8.78 7 8.5 7H7" />
+  </svg>
+);
 
 const WinBtn: Component<{
   onClick: () => void;
@@ -170,6 +185,7 @@ const WinBtn: Component<{
   const [hover, setHover] = createSignal(false);
   return (
     <button
+      type="button"
       onClick={() => p.onClick()}
       onMouseEnter={() => setHover(true)}
       onMouseLeave={() => setHover(false)}

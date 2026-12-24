@@ -8,7 +8,7 @@
 // 焦点: 显式 ref + onMount focus, 同时 window-level keydown 兜底 (input 失焦也能用).
 
 import { For, Show, createMemo, createSignal, onMount, onCleanup, type Component } from "solid-js";
-import { ipc, t, focusTerminal, promptDisplayName, promptDisplayContent, truncateGraphemes } from "@vibeterm/ui-core";
+import { ipc, t, focusTerminal, isWindowsPlatform, promptDisplayName, promptDisplayContent, truncateGraphemes } from "@vibeterm/ui-core";
 import type { PromptEntry, PromptKind, TerminalId } from "@vibeterm/ipc-types";
 
 // {{cursor}} 回退用的终端显示列宽 — ESC[nD (CUB) 按"列"在当前行左移光标, 不是按 UTF-16
@@ -194,11 +194,12 @@ export const PromptPicker: Component<PromptPickerProps> = (props) => {
       props.onClose();
       return;
     }
-    // 替换当前行 — 选 prompt 模板 = 得到完整一条命令, 不跟用户已输字符拼接.
-    // zsh/bash 的 Ctrl+U (\x15) = "删光标到行首"; Ink-based agent TUI (claude/codex/
-    // aider) 的 readline 也识别此序列, 行为一致.
-    const ctrlU = new Uint8Array([0x15]);
-    await ipc.writePty(props.terminalId, ctrlU).catch(console.error);
+    // 替换当前行 — 非 Windows 下发 Ctrl+U (\x15) 删光标到行首(zsh/bash 及 Ink TUI 通用);
+    // Windows 下跳过 0x15(cmd.exe 会印出 ^U,PSReadLine Windows 模式为 no-op)。
+    if (!isWindowsPlatform()) {
+      const ctrlU = new Uint8Array([0x15]);
+      await ipc.writePty(props.terminalId, ctrlU).catch(console.error);
+    }
 
     // {{cursor}} 光标定位 — 内容用 displayContent (按当前 lang 翻译, fallback p.content)
     const rawContent = promptDisplayContent(p);
@@ -211,9 +212,10 @@ export const PromptPicker: Component<PromptPickerProps> = (props) => {
 
     if (idx >= 0) {
       // {{cursor}} 右侧内容的终端列宽 — 不能用 .length (CJK/Emoji 列宽 != code unit 数).
+      // 用重复单步左移 \x1b[D 替代 \x1b[nD,同时兼容 PSReadLine / zsh / bash / TUI。
       const backCount = displayWidth(clean.slice(idx));
       if (backCount > 0) {
-        const esc = `\x1b[${backCount}D`;
+        const esc = "\x1b[D".repeat(backCount);
         await ipc
           .writePty(props.terminalId, new TextEncoder().encode(esc))
           .catch(console.error);

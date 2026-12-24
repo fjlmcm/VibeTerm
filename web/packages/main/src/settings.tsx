@@ -8,7 +8,7 @@
 
 import { For, Index, Show, createEffect, createSignal, createMemo, onCleanup, onMount, untrack, type Component } from "solid-js";
 import { ArrowLeft, Check, Eye, EyeOff, RotateCcw, RefreshCw, Trash2, Plus } from "lucide-solid";
-import { ipc, t, Titlebar, promptDisplayName, isMacPlatform, setKeybindingRecording, truncateGraphemes } from "@vibeterm/ui-core";
+import { ipc, t, Titlebar, promptDisplayName, isMacPlatform, formatChord, setKeybindingRecording, truncateGraphemes } from "@vibeterm/ui-core";
 import type { Theme, EnvFile, KeybindingsFile, CliStatus, PromptsFile, PromptEntry, PromptKind } from "@vibeterm/ipc-types";
 import { ConfirmDialog, PromptDialog } from "./dialogs";
 import { StatuslineTab } from "./settings-statusline";
@@ -254,7 +254,7 @@ const ThemeTab: Component<{ activeThemeId: string }> = (p) => {
                   "border-radius": "3px",
                   padding: "4px 6px",
                   "margin-top": "8px",
-                  "font-family": "JetBrains Mono, monospace",
+                  "font-family": "var(--font-mono)",
                 }}
               >
                 $ echo {th.id}
@@ -374,7 +374,7 @@ const EnvTab: Component = () => {
                   const isRevealed = createMemo(() => revealed().has(k));
                   return (
                     <div data-testid={`env-row-${k}`} style={rowStyle()}>
-                      <span style={{ "font-family": "monospace", "min-width": "180px", "font-size": "12px" }}>{k}</span>
+                      <span style={{ "font-family": "var(--font-mono)", "min-width": "180px", "font-size": "12px" }}>{k}</span>
                       <input
                         data-testid={`env-input-${k}`}
                         type={isRevealed() ? "text" : "password"}
@@ -434,7 +434,7 @@ const EnvTab: Component = () => {
 
 const ProxyRow: Component<{ label: string; value: string | null | undefined; onChange: (v: string) => void }> = (p) => (
   <div style={rowStyle()}>
-    <span style={{ "min-width": "80px", "font-size": "12px", "font-family": "monospace" }}>{p.label}</span>
+    <span style={{ "min-width": "80px", "font-size": "12px", "font-family": "var(--font-mono)" }}>{p.label}</span>
     <input
       data-testid={`env-proxy-${p.label}`}
       value={p.value ?? ""}
@@ -483,6 +483,10 @@ const KeysTab: Component = () => {
     e.preventDefault();
     e.stopPropagation();
     e.stopImmediatePropagation();
+    if (e.key === "AltGraph" || e.getModifierState?.("AltGraph")) {
+      lastModTap = null;
+      return;
+    }
     if (e.key === "Escape") {
       setRecording(null);
       lastModTap = null;
@@ -630,7 +634,7 @@ const KeysTab: Component = () => {
                 <Show
                   when={recording() === i()}
                   fallback={
-                    <code style={{ "font-family": "monospace" }}>{b.keys}</code>
+                    <code style={{ "font-family": "var(--font-mono)" }}>{formatChord(b.keys)}</code>
                   }
                 >
                   <input
@@ -963,7 +967,7 @@ const PromptRow: Component<{
           <div style={{ display: "flex", "align-items": "center", "justify-content": "space-between", gap: "8px" }}>
             <div style={{ flex: 1, overflow: "hidden" }}>
               <div style={{ "font-weight": 600, "font-size": "12px", color: "var(--color-text)" }}>{promptDisplayName(p.prompt)}</div>
-              <div style={{ "font-family": "monospace", "font-size": "10px", color: "var(--color-text-2)", "white-space": "nowrap", overflow: "hidden", "text-overflow": "ellipsis", "margin-top": "2px" }}>
+              <div style={{ "font-family": "var(--font-mono)", "font-size": "10px", color: "var(--color-text-2)", "white-space": "nowrap", overflow: "hidden", "text-overflow": "ellipsis", "margin-top": "2px" }}>
                 {truncateGraphemes(p.prompt.content.replace(/\n/g, " ⏎ "), 100)}
               </div>
             </div>
@@ -1031,7 +1035,7 @@ const PromptRow: Component<{
                 value={d().content}
                 onInput={(e) => p.onPatchDraft({ content: e.currentTarget.value })}
                 rows={4}
-                style={{ ...inputStyle(), "font-family": "monospace", resize: "vertical" }}
+                style={{ ...inputStyle(), "font-family": "var(--font-mono)", resize: "vertical" }}
               />
               <div />
               <div style={{ "font-size": "10px", color: "var(--color-text-2)" }}>{t("prompts.cursor_hint")}</div>
@@ -1094,7 +1098,7 @@ const CliTab: Component = () => {
                     <span style={{ color: "var(--color-status-waiting)" }}>{t("settings.cli.uninstalled")}</span>
                   )}
                 </td>
-                <td style={{ ...tdStyle(), "font-family": "monospace", "font-size": "11px", color: "var(--color-text-2)" }}>
+                <td style={{ ...tdStyle(), "font-family": "var(--font-mono)", "font-size": "11px", color: "var(--color-text-2)" }}>
                   {c.path ?? "—"}
                 </td>
               </tr>
@@ -1188,7 +1192,7 @@ const PrivacyTab: Component = () => {
             data-testid="privacy-current-dir"
             style={{
               flex: 1,
-              "font-family": "JetBrains Mono, SF Mono, Menlo, monospace",
+              "font-family": "var(--font-mono)",
               "font-size": "11px",
               color: "var(--color-text)",
               "word-break": "break-all",
@@ -1330,7 +1334,7 @@ function inputStyle() {
     "border-radius": "4px",
     padding: "4px 8px",
     "font-size": "12px",
-    "font-family": "monospace",
+    "font-family": "var(--font-mono)",
   };
 }
 function sectionStyle() {
