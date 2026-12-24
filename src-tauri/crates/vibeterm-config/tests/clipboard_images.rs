@@ -300,7 +300,10 @@ fn clipboard_images_dir_resolves_relative_path_against_config_dir() {
     .unwrap();
 
     let resolved = vibeterm_config::clipboard_images_dir().expect("resolve relative");
-    let expected = cfg.path().canonicalize().unwrap().join("custom-clips/sub");
+    let expected = vibeterm_config::canonicalize_clean(cfg.path())
+        .unwrap()
+        .join("custom-clips")
+        .join("sub");
     assert_eq!(resolved, expected);
     assert!(resolved.is_dir());
 }

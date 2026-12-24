@@ -263,20 +263,28 @@ fn validate_clipboard_images_dir(candidate: PathBuf) -> Result<PathBuf, ConfigEr
         .strip_prefix(existing)
         .map_err(|_| ConfigError::Invalid("clipboard_images.dir strip_prefix failed".into()))?;
     // 未创建后缀若含 `..`,Path::starts_with 不会折叠它,导致 `~/nonexistent/../../../tmp/victim`
-    // 绕过前缀校验 —— 必须显式拒绝。
-    if suffix
-        .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        tracing::warn!(
-            dir = ?candidate,
-            "clipboard_images.dir contains '..' traversal in non-existent suffix, rejecting",
-        );
-        return Err(ConfigError::Invalid(
-            "clipboard_images.dir must not contain '..' traversal".into(),
-        ));
+    // 绕过前缀校验 —— 必须显式拒绝;同时逐段 push Component::Normal 以统一平台路径分隔符。
+    let mut resolved = canon_base;
+    for comp in suffix.components() {
+        match comp {
+            std::path::Component::ParentDir => {
+                tracing::warn!(
+                    dir = ?candidate,
+                    "clipboard_images.dir contains '..' traversal in non-existent suffix, rejecting",
+                );
+                return Err(ConfigError::Invalid(
+                    "clipboard_images.dir must not contain '..' traversal".into(),
+                ));
+            }
+            std::path::Component::Normal(part) => resolved.push(part),
+            std::path::Component::CurDir => {}
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                return Err(ConfigError::Invalid(
+                    "clipboard_images.dir has unexpected absolute suffix".into(),
+                ));
+            }
+        }
     }
-    let resolved = canon_base.join(suffix);
 
     if allowed.iter().any(|base| resolved.starts_with(base)) {
         Ok(resolved)
