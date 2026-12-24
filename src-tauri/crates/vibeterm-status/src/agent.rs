@@ -13,9 +13,11 @@
 //!   - 不跨轮缓存 — 每轮 fresh 跑一次 ps(macOS 上 < 5ms,Linux 类似)
 //!   - 不打分(Prowl 用打分应对 wrapped runtimes 如 npm-exec 启动 claude;
 //!     这里先做基础识别,后续如有需要再加候选打分)
-//!   - Windows 走 sysinfo 枚举进程表(pid/ppid/cmdline),后裔 DFS 与 unix 共用;
-//!     npm 全局装的 claude 在 Windows 是 `node …\claude-code\cli.js`,靠
-//!     mentions_binary 的反斜杠分隔兜底命中
+//!   - Windows 走两阶段轻量级 Win32 枚举: `snapshot()` 仅用 Toolhelp32 扫 `(pid, ppid, exe_name)`
+//!     (绝不对无关系统进程调用 OpenProcess / ReadProcessMemory), 仅对 VibeTerm shell 的
+//!     少量后裔按需调用 `NtQueryInformationProcess(ProcessCommandLineInformation)` 拿完整 cmdline;
+//!     npm 全局装的 claude 在 Windows 是 `node …\claude-code\cli.js`, 靠
+//!     `mentions_binary` 的反斜杠分隔兜底命中
 
 use serde::{Deserialize, Serialize};
 
@@ -311,38 +313,60 @@ fn token_to_name(token: &str) -> Option<String> {
     Some(base.to_string())
 }
 
-/// 一次拉取的全进程表快照 (pid, ppid, cmdline) + ppid → 子进程索引。
+/// 一次拉取的全进程表快照 (pid, ppid, cmdline_or_exe) + ppid → 子进程索引。
 /// 上层每轮识别拉一次, 对所有 shell pid 共享, 避免每终端各 spawn 一次 ps。
 pub struct ProcessTable {
     procs: Vec<(u32, u32, String)>,
     children: std::collections::HashMap<u32, Vec<usize>>,
+    /// Windows 下 Toolhelp32 快照仅含 exe_name, 置 true 后在 `descendant_entries` 中
+    /// 仅对实际后裔 PID 按需查询完整命令行; 测试合成表置 false 避免误查宿主同号 PID。
+    #[cfg(windows)]
+    lazy_cmdline: bool,
 }
 
 impl ProcessTable {
     /// 拉一次全进程表. 拿不到(ps 失败 / 不支持的平台)则为空表 → 一律识别为 None.
     pub fn snapshot() -> Self {
         let procs = list_all_processes().unwrap_or_default();
+        Self::build(
+            procs,
+            #[cfg(windows)]
+            true,
+        )
+    }
+
+    fn build(procs: Vec<(u32, u32, String)>, #[cfg(windows)] lazy_cmdline: bool) -> Self {
         let mut children: std::collections::HashMap<u32, Vec<usize>> =
             std::collections::HashMap::new();
         for (i, (_, ppid, _)) in procs.iter().enumerate() {
             children.entry(*ppid).or_default().push(i);
         }
-        Self { procs, children }
+        Self {
+            procs,
+            children,
+            #[cfg(windows)]
+            lazy_cmdline,
+        }
+    }
+
+    /// 给 shell pid,返回识别到的 `(agent, descendant_pid)`;无前台命令或不在 agent 表中返回 None
+    pub fn detect_agent_pid_for_shell(&self, shell_pid: u32) -> Option<(AgentKind, u32)> {
+        detect_agent_pid_in_entries(&self.descendant_entries(shell_pid))
     }
 
     /// 给 shell pid,返回识别到的 agent;无前台命令或不在 agent 表中返回 None
     pub fn detect_agent_for_shell(&self, shell_pid: u32) -> Option<AgentKind> {
-        detect_agent_in_cmdlines(&self.descendant_commands(shell_pid))
+        self.detect_agent_pid_for_shell(shell_pid).map(|(k, _)| k)
     }
 
-    /// 列 shell_pid 的所有后裔进程 cmdline (DFS via PPID).
+    /// 列 shell_pid 的所有后裔进程 `(pid, cmdline)` (DFS via PPID).
     /// 穿透 process group 边界 — codex / node 等用 setsid 起新 pgid 时仍能找到.
-    fn descendant_commands(&self, shell_pid: u32) -> Vec<String> {
+    fn descendant_entries(&self, shell_pid: u32) -> Vec<(u32, String)> {
         // visited 防御 ppid 环导致死循环.
         let mut frontier = vec![shell_pid];
         let mut visited = std::collections::HashSet::new();
         visited.insert(shell_pid);
-        let mut found = Vec::<String>::new();
+        let mut found = Vec::<(u32, String)>::new();
         while let Some(parent) = frontier.pop() {
             let Some(kids) = self.children.get(&parent) else {
                 continue;
@@ -350,12 +374,28 @@ impl ProcessTable {
             for &i in kids {
                 let (pid, _, cmd) = &self.procs[i];
                 if visited.insert(*pid) {
-                    found.push(cmd.clone());
+                    #[cfg(windows)]
+                    let resolved = if self.lazy_cmdline {
+                        query_windows_cmdline(*pid).unwrap_or_else(|| cmd.clone())
+                    } else {
+                        cmd.clone()
+                    };
+                    #[cfg(not(windows))]
+                    let resolved = cmd.clone();
+                    found.push((*pid, resolved));
                     frontier.push(*pid);
                 }
             }
         }
         found
+    }
+
+    #[cfg(test)]
+    fn descendant_commands(&self, shell_pid: u32) -> Vec<String> {
+        self.descendant_entries(shell_pid)
+            .into_iter()
+            .map(|(_, cmd)| cmd)
+            .collect()
     }
 }
 
@@ -396,11 +436,11 @@ fn token_bounds_at(hay: &str, idx: usize) -> (usize, usize) {
     (0, hay.len())
 }
 
-/// 路径前缀中是否包含 `node_modules` 或 `bin` 段(npm/bin 安装布局)。
+/// 路径前缀中是否包含 `node_modules` / `bin` / Windows Python venv 的 `scripts` / `site-packages` 段。
 fn has_pkg_or_bin_segment(prefix: &str) -> bool {
     prefix
         .split(['/', '\\'])
-        .any(|seg| seg == "node_modules" || seg == "bin")
+        .any(|seg| matches!(seg, "node_modules" | "bin" | "scripts" | "site-packages"))
 }
 
 /// `kw` 是否在 cmdline(已 lowercase)里作为**可执行/脚本文件名、独立 token、或 `node_modules`/`bin` 下的包名**出现:
@@ -444,6 +484,24 @@ fn has_win_exec_ext(token: &str) -> bool {
         .any(|ext| lower.ends_with(ext))
 }
 
+fn is_win_drive_path(tok: &str) -> bool {
+    let b = tok.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')
+}
+
+/// token 末段是否带常见文件扩展名(如 `tool.py` / `index.js`, 排除 `.local` 隐藏目录与 `v1.2` 版本号)。
+fn has_file_ext(tok: &str) -> bool {
+    let last = tok.rsplit(['/', '\\']).next().unwrap_or(tok);
+    let Some((stem, ext)) = last.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty()
+        && !ext.is_empty()
+        && ext.len() <= 10
+        && ext.as_bytes()[0].is_ascii_alphabetic()
+        && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
 fn is_standard_unix_bin_path(tok: &str) -> bool {
     [
         "/bin/",
@@ -459,7 +517,9 @@ fn is_standard_unix_bin_path(tok: &str) -> bool {
 
 /// 拆分 cmdline 为 `(argv0, rest)`，兼容:
 /// 1. 单/双引号包裹路径;
-/// 2. 未加引号的 Windows 含空格可执行路径(按 `[.exe, .cmd, .bat, .ps1]` 最早匹配位置, 而非固定后缀顺序);
+/// 2. 未加引号的 Windows 含空格可执行路径(同时兼容反斜杠与 `C:/...` 正斜杠盘符路径,
+///    按 token 顺序遇到 `.exe`/`.cmd`/`.bat`/`.ps1` 收口, 遇到引号/选项/新盘符/已有文件扩展名即停,
+///    防止贪婪吞并后续参数里的 `.exe`);
 /// 3. 未加引号的 Unix 含空格可执行路径(如 `/Users/John Doe/.local/bin/claude --flag`)。
 fn split_argv0(cmd: &str) -> (&str, &str) {
     let trimmed = cmd.trim_start();
@@ -471,27 +531,42 @@ fn split_argv0(cmd: &str) -> (&str, &str) {
     }
     let first_ws = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
     let first_tok = &trimmed[..first_ws];
-    if first_tok.contains('\\') && !has_win_exec_ext(first_tok) {
-        let lower = trimmed.to_ascii_lowercase();
-        let mut earliest: Option<(usize, usize)> = None;
-        for ext in [".exe", ".cmd", ".bat", ".ps1"] {
-            let mut search_from = 0;
-            while let Some(rel) = lower[search_from..].find(ext) {
-                let pos = search_from + rel;
-                let end = pos + ext.len();
-                let at_boundary = end == lower.len() || lower.as_bytes()[end].is_ascii_whitespace();
-                if at_boundary && end <= trimmed.len() && trimmed.is_char_boundary(end) {
-                    match earliest {
-                        Some((best_pos, _)) if best_pos <= pos => {}
-                        _ => earliest = Some((pos, end)),
-                    }
-                    break;
-                }
-                search_from = end;
+    let is_win_path = first_tok.contains('\\') || is_win_drive_path(first_tok);
+    if is_win_path
+        && first_ws < trimmed.len()
+        && !has_win_exec_ext(first_tok)
+        && !has_file_ext(first_tok)
+    {
+        let mut cursor = first_ws;
+        while cursor < trimmed.len() {
+            let ws_len = trimmed[cursor..]
+                .find(|c: char| !c.is_whitespace())
+                .unwrap_or(trimmed.len() - cursor);
+            let tok_start = cursor + ws_len;
+            if tok_start >= trimmed.len() {
+                break;
             }
-        }
-        if let Some((_, end)) = earliest {
-            return (&trimmed[..end], trimmed[end..].trim_start());
+            let tok_len = trimmed[tok_start..]
+                .find(char::is_whitespace)
+                .unwrap_or(trimmed.len() - tok_start);
+            let tok_end = tok_start + tok_len;
+            let tok = &trimmed[tok_start..tok_end];
+            if tok.starts_with('-')
+                || tok.starts_with('/')
+                || tok.starts_with('\\')
+                || tok.contains('"')
+                || tok.contains('\'')
+                || is_win_drive_path(tok)
+            {
+                break;
+            }
+            if has_win_exec_ext(tok) {
+                return (&trimmed[..tok_end], trimmed[tok_end..].trim_start());
+            }
+            if has_file_ext(tok) {
+                break;
+            }
+            cursor = tok_end;
         }
     }
     if first_tok.starts_with('/')
@@ -543,19 +618,19 @@ fn split_argv0(cmd: &str) -> (&str, &str) {
     (first_tok, trimmed[first_ws..].trim_start())
 }
 
-/// 在后裔进程 cmdline 列表上跑识别(纯字符串逻辑,跨平台,单测友好)
-fn detect_agent_in_cmdlines(cmdlines: &[String]) -> Option<AgentKind> {
-    for cmd in cmdlines {
+/// 在后裔进程 `(pid, cmdline)` 列表上跑识别(纯字符串逻辑,跨平台,单测友好)
+fn detect_agent_pid_in_entries(entries: &[(u32, String)]) -> Option<(AgentKind, u32)> {
+    for (pid, cmd) in entries {
         let (argv0, rest) = split_argv0(cmd);
         if let Some(name) = token_to_name(argv0) {
             if let Some(agent) = classify(&name) {
-                return Some(agent);
+                return Some((agent, *pid));
             }
             if is_wrapper(&name) {
                 for t in rest.split_whitespace() {
                     if let Some(n) = token_to_name(t) {
                         if let Some(agent) = classify(&n) {
-                            return Some(agent);
+                            return Some((agent, *pid));
                         }
                     }
                 }
@@ -566,7 +641,7 @@ fn detect_agent_in_cmdlines(cmdlines: &[String]) -> Option<AgentKind> {
     // wrapper 隐藏在长 path 里、token 切分丢失的情况。
     // 仅对 wrapper 进程扫完整 cmdline, 非 wrapper 只查 argv0 自身: 防止 `vim claude-notes.md`、
     // `grep codex README.md`、`git commit -m "fix claude"` 等普通命令被误判为运行 AI agent。
-    for cmd in cmdlines {
+    for (pid, cmd) in entries {
         let (argv0, _) = split_argv0(cmd);
         let wrapper = token_to_name(argv0).is_some_and(|n| is_wrapper(&n));
         let hay = if wrapper {
@@ -578,12 +653,22 @@ fn detect_agent_in_cmdlines(cmdlines: &[String]) -> Option<AgentKind> {
         for def in &AGENT_DEFS {
             for kw in def.cmdline_keywords {
                 if mentions_binary(&hay, kw) {
-                    return Some(def.kind);
+                    return Some((def.kind, *pid));
                 }
             }
         }
     }
     None
+}
+
+#[cfg(test)]
+fn detect_agent_in_cmdlines(cmdlines: &[String]) -> Option<AgentKind> {
+    let entries: Vec<(u32, String)> = cmdlines
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (i as u32 + 1, c.clone()))
+        .collect();
+    detect_agent_pid_in_entries(&entries).map(|(k, _)| k)
 }
 
 /// 全进程表 (pid, ppid, cmdline) —— unix 走 ps 文本解析
@@ -616,34 +701,151 @@ fn list_all_processes() -> Option<Vec<(u32, u32, String)>> {
     Some(all)
 }
 
-/// 全进程表 —— Windows 走 sysinfo(内部 NtQueryInformationProcess 拿 cmdline,
-/// 无 wmic/PowerShell 子进程开销;ConPTY 下 shell 子进程的 ppid 链同样成立)
+/// 全进程表 —— Windows 仅用 Toolhelp32 快照枚举 `(pid, ppid, exe_name)`，
+/// 绝不对无关系统进程调用 `OpenProcess` / `ReadProcessMemory`（轻量且 EDR 友好）。
 #[cfg(windows)]
 fn list_all_processes() -> Option<Vec<(u32, u32, String)>> {
-    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
-    let mut sys = System::new();
-    sys.refresh_processes_specifics(
-        ProcessesToUpdate::All,
-        true,
-        ProcessRefreshKind::nothing().with_cmd(UpdateKind::OnlyIfNotSet),
-    );
-    let mut all: Vec<(u32, u32, String)> = Vec::new();
-    for (pid, proc_) in sys.processes() {
-        let ppid = proc_.parent().map(|p| p.as_u32()).unwrap_or(0);
-        // cmd() 拿不到(权限/系统进程)时退进程名,至少 argv0 可识别
-        let cmd = if proc_.cmd().is_empty() {
-            proc_.name().to_string_lossy().into_owned()
-        } else {
-            proc_
-                .cmd()
-                .iter()
-                .map(|s| s.to_string_lossy())
-                .collect::<Vec<_>>()
-                .join(" ")
-        };
-        all.push((pid.as_u32(), ppid, cmd));
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    // SAFETY: TH32CS_SNAPPROCESS 配合 pid=0 创建系统进程快照。
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    struct SnapGuard(HANDLE);
+    impl Drop for SnapGuard {
+        fn drop(&mut self) {
+            // SAFETY: self.0 为 CreateToolhelp32Snapshot 返回的有效非空句柄。
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+    let _guard = SnapGuard(snap);
+
+    // SAFETY: PROCESSENTRY32W 为纯数值 C 结构体, 全零初始化后填写 dwSize。
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+
+    let mut all = Vec::new();
+    // SAFETY: snap 有效, entry.dwSize 已初始化。
+    let mut ok = unsafe { Process32FirstW(snap, &mut entry) };
+    while ok != 0 {
+        let nul = entry
+            .szExeFile
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(entry.szExeFile.len());
+        let exe_name = String::from_utf16_lossy(&entry.szExeFile[..nul]);
+        all.push((entry.th32ProcessID, entry.th32ParentProcessID, exe_name));
+        // SAFETY: snap 有效, entry 为同一合法结构体。
+        ok = unsafe { Process32NextW(snap, &mut entry) };
     }
     Some(all)
+}
+
+/// 按需读取单个 Windows 进程的原始命令行（保留原始引号，兼容提权子进程，零 `PROCESS_VM_READ`）。
+/// 使用 `PROCESS_QUERY_LIMITED_INFORMATION` + `NtQueryInformationProcess(ProcessCommandLineInformation)`。
+#[cfg(windows)]
+fn query_windows_cmdline(pid: u32) -> Option<String> {
+    use windows_sys::Wdk::System::Threading::{
+        NtQueryInformationProcess, ProcessCommandLineInformation,
+    };
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, UNICODE_STRING};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    const INITIAL_BYTES: usize = 4096;
+    const MAX_BYTES: usize = 64 * 1024;
+
+    // SAFETY: 仅申请最小查询权限 PROCESS_QUERY_LIMITED_INFORMATION。
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            // SAFETY: self.0 由 OpenProcess 返回且非空。
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+    let _guard = HandleGuard(handle);
+
+    // Vec<u64> 保证 8 字节对齐, 同时满足 UNICODE_STRING 与 UTF-16 缓冲区对齐要求。
+    let mut buf: Vec<u64> = vec![0u64; INITIAL_BYTES.div_ceil(8)];
+    let mut return_len: u32 = 0;
+
+    // SAFETY: handle 为有效进程句柄, buf 字节长度精确传入。
+    let mut status = unsafe {
+        NtQueryInformationProcess(
+            handle,
+            ProcessCommandLineInformation,
+            buf.as_mut_ptr().cast(),
+            (buf.len() * std::mem::size_of::<u64>()) as u32,
+            &mut return_len,
+        )
+    };
+
+    if status != 0 {
+        let needed = return_len as usize;
+        let cur_bytes = buf.len() * std::mem::size_of::<u64>();
+        if needed > cur_bytes && needed <= MAX_BYTES {
+            buf.resize(needed.div_ceil(8), 0);
+            return_len = 0;
+            // SAFETY: handle 有效, buf 已扩容至 >= needed 字节。
+            status = unsafe {
+                NtQueryInformationProcess(
+                    handle,
+                    ProcessCommandLineInformation,
+                    buf.as_mut_ptr().cast(),
+                    (buf.len() * std::mem::size_of::<u64>()) as u32,
+                    &mut return_len,
+                )
+            };
+        }
+    }
+
+    if status != 0 {
+        return None;
+    }
+
+    let total_bytes = buf.len() * std::mem::size_of::<u64>();
+    if total_bytes < std::mem::size_of::<UNICODE_STRING>() {
+        return None;
+    }
+
+    // SAFETY: buf 8 字节对齐且长度 >= size_of::<UNICODE_STRING>(), 已由内核成功写入。
+    let us = unsafe { std::ptr::read(buf.as_ptr().cast::<UNICODE_STRING>()) };
+    if us.Buffer.is_null() || us.Length == 0 {
+        return None;
+    }
+
+    let base_addr = buf.as_ptr() as usize;
+    let end_addr = base_addr.checked_add(total_bytes)?;
+    let str_addr = us.Buffer as usize;
+    let byte_len = us.Length as usize;
+    if str_addr < base_addr
+        || str_addr.checked_add(byte_len).is_none_or(|e| e > end_addr)
+        || !us.Buffer.is_aligned()
+    {
+        return None;
+    }
+
+    let units = byte_len / 2;
+    if units == 0 {
+        return None;
+    }
+    // SAFETY: 已校验 us.Buffer 非空、2 字节对齐, 且读取区间完全落在 buf 范围内。
+    let slice = unsafe { std::slice::from_raw_parts(us.Buffer, units) };
+    let decoded = String::from_utf16_lossy(slice);
+    let trimmed = decoded.trim_end_matches('\0').trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -831,8 +1033,8 @@ mod tests {
 
     #[test]
     fn process_table_descendants_follow_ppid_chain() {
-        let table = ProcessTable {
-            procs: vec![
+        let table = ProcessTable::build(
+            vec![
                 (100, 1, "zsh".into()),
                 (101, 100, "node /usr/local/bin/claude".into()),
                 (102, 101, "claude-helper".into()),
@@ -842,15 +1044,16 @@ mod tests {
                 (300, 301, "a".into()),
                 (301, 300, "b".into()),
             ],
-            children: Default::default(),
-        };
-        let mut children: std::collections::HashMap<u32, Vec<usize>> = Default::default();
-        for (i, (_, ppid, _)) in table.procs.iter().enumerate() {
-            children.entry(*ppid).or_default().push(i);
-        }
-        let table = ProcessTable { children, ..table };
+            #[cfg(windows)]
+            false,
+        );
         assert_eq!(table.detect_agent_for_shell(100), Some(AgentKind::Claude));
+        assert_eq!(
+            table.detect_agent_pid_for_shell(100),
+            Some((AgentKind::Claude, 101))
+        );
         assert_eq!(table.detect_agent_for_shell(200), None);
+        assert_eq!(table.detect_agent_pid_for_shell(200), None);
         assert_eq!(table.detect_agent_for_shell(999), None);
         assert_eq!(table.descendant_commands(300), vec!["b".to_string()]);
     }
@@ -862,12 +1065,63 @@ mod tests {
             detect_agent_in_cmdlines(&[r"C:\Users\demo\.local\bin\claude.exe".into()]),
             Some(AgentKind::Claude)
         );
-        // node wrapper + cli.js 长路径(token 识别失败 → mentions_binary 兜底)
+        // unquoted C:\Program Files\nodejs\node.exe + cli.js 长路径
         assert_eq!(
             detect_agent_in_cmdlines(&[
                 r"C:\Program Files\nodejs\node.exe C:\Users\demo\AppData\Roaming\npm\node_modules\@anthropic-ai\claude-code\cli.js".into()
             ]),
             Some(AgentKind::Claude)
+        );
+        // quoted C:\Program Files\nodejs\node.exe + quoted space path
+        assert_eq!(
+            detect_agent_in_cmdlines(&[
+                r#""C:\Program Files\nodejs\node.exe" "C:\Users\John Doe\AppData\Roaming\npm\node_modules\@anthropic-ai\claude-code\cli.js""#.into()
+            ]),
+            Some(AgentKind::Claude)
+        );
+        // forward-slash Windows drive paths with spaces
+        let (fa0, frest) = split_argv0("C:/Program Files/nodejs/node.exe C:/Users/John Doe/app.js");
+        assert_eq!(fa0, "C:/Program Files/nodejs/node.exe");
+        assert_eq!(frest, "C:/Users/John Doe/app.js");
+        assert_eq!(
+            detect_agent_in_cmdlines(&[
+                "C:/Users/John Doe/.local/bin/claude.exe --model opus".into()
+            ]),
+            Some(AgentKind::Claude)
+        );
+        assert_eq!(
+            detect_agent_in_cmdlines(&[
+                "C:/Program Files/nodejs/node.exe C:/Users/John Doe/AppData/Roaming/npm/node_modules/@anthropic-ai/claude-code/cli.js".into()
+            ]),
+            Some(AgentKind::Claude)
+        );
+        // 非贪婪: 前序 token 已有文件扩展名或遇到引号/新盘符时, 不把后续参数里的 .exe 吞进 argv0
+        let (na0, nrest) = split_argv0(r"C:\Users\demo\mytool.py C:\Tools\claude.exe");
+        assert_eq!(na0, r"C:\Users\demo\mytool.py");
+        assert_eq!(nrest, r"C:\Tools\claude.exe");
+        assert_eq!(
+            detect_agent_in_cmdlines(&[r"C:\Users\demo\mytool.py C:\Tools\claude.exe".into()]),
+            None
+        );
+        let (qa0, qrest) = split_argv0(r#"C:\Users\demo\viewer "C:\Tools\claude.exe""#);
+        assert_eq!(qa0, r"C:\Users\demo\viewer");
+        assert_eq!(qrest, r#""C:\Tools\claude.exe""#);
+        assert_eq!(
+            detect_agent_in_cmdlines(&[r#"C:\Users\demo\viewer "C:\Tools\claude.exe""#.into()]),
+            None
+        );
+        // Windows Python venv: Scripts\aider.exe 与 site-packages\aider\main.py
+        assert_eq!(
+            detect_agent_in_cmdlines(&[
+                r"C:\Users\John Doe\.venv\Scripts\python.exe C:\Users\John Doe\.venv\Scripts\aider.exe".into()
+            ]),
+            Some(AgentKind::Aider)
+        );
+        assert_eq!(
+            detect_agent_in_cmdlines(&[
+                r"C:\Users\John Doe\.venv\Scripts\python.exe C:\Users\John Doe\.venv\Lib\site-packages\aider\main.py".into()
+            ]),
+            Some(AgentKind::Aider)
         );
         // cmd shim 二跳
         assert_eq!(

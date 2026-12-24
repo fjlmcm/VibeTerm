@@ -141,6 +141,9 @@ fn main() {
     fix_path_for_gui_launch();
     // 常驻音频线程(通知声音用 rodio 进程内播放,替代反复 fork 的 afplay)。早启动,后续直接 send。
     init_audio_thread();
+    // Windows Toast 通知依赖 HKCU AUMID DisplayName 展示应用名(dev / 便携启动均受益)。
+    #[cfg(target_os = "windows")]
+    register_windows_aumid();
 
     // 创建配置目录(首启动)
     if let Err(e) = vibeterm_config::config_dir() {
@@ -229,6 +232,7 @@ fn main() {
             git_remove_worktree,
             // Theme / Config
             get_config,
+            open_config_dir,
             set_shell_integration,
             set_auto_check_updates,
             set_active_theme,
@@ -318,7 +322,9 @@ fn main() {
                 .map_err(|e| Box::<dyn std::error::Error>::from(e.to_string()))?;
             #[cfg(target_os = "macos")]
             apply_macos_vibrancy(&main_win);
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "windows")]
+            harden_windows_webview(&main_win);
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             let _ = main_win;
 
             // macOS 完整菜单栏 + 派发到 web

@@ -109,6 +109,74 @@ pub(crate) fn is_zsh(command: &str) -> bool {
         .is_some_and(|n| n == "zsh")
 }
 
+/// command(shell 路径)的 basename 是否为 PowerShell(`pwsh` / `pwsh.exe` / `powershell` / `powershell.exe`)。
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn is_powershell(command: &str) -> bool {
+    let base = command.rsplit(['/', '\\']).next().unwrap_or(command);
+    let lower = base.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    matches!(stem, "pwsh" | "powershell")
+}
+
+#[cfg(any(target_os = "windows", test))]
+const PWSH_INIT_SCRIPT: &str = include_str!("shell-hooks/pwsh/init.ps1");
+
+/// 确保 PowerShell 零侵入集成脚本落盘(`config_dir/shell-integration/pwsh/init.ps1`)。
+/// 每次返回缓存前复核路径匹配当前 config_dir 且文件仍存在,防止目录被外部删除或重定向后失效。
+#[cfg(target_os = "windows")]
+pub(crate) fn ensure_pwsh_hook_script() -> Option<std::path::PathBuf> {
+    static SCRIPT: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+    let expected = vibeterm_config::config_dir()
+        .ok()?
+        .join("shell-integration")
+        .join("pwsh")
+        .join("init.ps1");
+    let mut guard = SCRIPT.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(path) = guard.as_ref() {
+        if path == &expected && path.is_file() {
+            return Some(path.clone());
+        }
+    }
+    if let Some(parent) = expected.parent() {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            tracing::warn!(err = %e, path = %parent.display(), "create pwsh hook dir failed");
+            return None;
+        }
+    }
+    if std::fs::read(&expected).ok().as_deref() != Some(PWSH_INIT_SCRIPT.as_bytes()) {
+        if let Err(e) = vibeterm_config::atomic_write(&expected, PWSH_INIT_SCRIPT.as_bytes()) {
+            tracing::warn!(err = %e, path = %expected.display(), "write pwsh init.ps1 failed");
+            return None;
+        }
+    }
+    *guard = Some(expected.clone());
+    Some(expected)
+}
+
+/// 构造 PowerShell 零侵入瞬态加载参数:不带 `-NoProfile`(保留用户 `$PROFILE` 优先加载),
+/// 通过 `-NoExit -ExecutionPolicy Bypass -Command` 加载 VibeTerm 自己的 `init.ps1`。
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn pwsh_init_args(script_path: &std::path::Path) -> Vec<String> {
+    let clean = vibeterm_config::strip_verbatim_drive(&script_path.to_string_lossy());
+    let mut escaped = String::with_capacity(clean.len());
+    for ch in clean.chars() {
+        match ch {
+            '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => {
+                escaped.push(ch);
+                escaped.push(ch);
+            }
+            _ => escaped.push(ch),
+        }
+    }
+    vec![
+        "-NoExit".into(),
+        "-ExecutionPolicy".into(),
+        "Bypass".into(),
+        "-Command".into(),
+        format!("& {{ try {{ . '{escaped}' }} catch {{}} }}"),
+    ]
+}
+
 /// 读 config.toml 的 shell_integration 开关(默认 true)。每次 spawn 读一次,
 /// 设置改动下次开终端即生效,无需重启。
 pub(crate) fn shell_integration_enabled() -> bool {
@@ -181,8 +249,20 @@ fn env_insert_if_absent(map: &mut std::collections::HashMap<String, String>, k: 
 fn resolve_server_shell() -> String {
     #[cfg(target_os = "windows")]
     {
-        // Windows 忽略 POSIX $SHELL(Git Bash/MSYS 等可能污染),固定走 pwsh/powershell/cmd
-        default_shell().to_string()
+        // Windows 忽略 POSIX $SHELL(Git Bash/MSYS 等可能污染),优先解析完整绝对路径,
+        // 避免 bare "pwsh.exe" 受 cwd 劫持或 PATH 解析歧义影响。
+        for name in ["pwsh.exe", "powershell.exe", "cmd.exe"] {
+            if let Ok(path) = which::which(name) {
+                return vibeterm_config::strip_verbatim_drive(&path.to_string_lossy());
+            }
+        }
+        if let Ok(comspec) = std::env::var("ComSpec") {
+            let trimmed = comspec.trim();
+            if !trimmed.is_empty() {
+                return vibeterm_config::strip_verbatim_drive(trimmed);
+            }
+        }
+        r"C:\Windows\System32\cmd.exe".to_string()
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -196,6 +276,7 @@ fn resolve_server_shell() -> String {
 /// 子环境的 locale 类别(`LC_ALL`/`LC_CTYPE`/`LANG`)是否任一为 UTF-8。
 /// `overrides`(env.toml / 内联,优先)缺则走 `inherit`(进程继承)。纯函数便于测,
 /// 进程级 [`fix_locale_for_gui_launch`] 复用它判断"是否已有 UTF-8 locale 无需兜"。
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn locale_env_has_utf8(
     overrides: &std::collections::HashMap<String, String>,
     inherit: impl Fn(&str) -> Option<String>,
@@ -240,6 +321,9 @@ pub(crate) fn spawn_inner(
     // 这里手工展开;展开后路径不存在 fallback home,避免 PTY 静默 chdir 失败 → 进程 cwd。
     let cwd = expand_and_validate_cwd(&cwd_raw);
     let command = resolve_server_shell();
+    #[cfg(target_os = "windows")]
+    let mut args: Vec<String> = Vec::new();
+    #[cfg(not(target_os = "windows"))]
     let args: Vec<String> = Vec::new();
 
     // env 合并:进程继承(portable-pty)+ env.toml 全局(Windows 下 key 大小写不敏感覆盖)。
@@ -258,6 +342,19 @@ pub(crate) fn spawn_inner(
         "TERM_PROGRAM_VERSION",
         env!("CARGO_PKG_VERSION"),
     );
+    #[cfg(target_os = "windows")]
+    {
+        // Windows Python CLI(如 aider / pytest 等)在非 UTF-8 OEM 代码页下易触发编码异常或乱码。
+        env_insert_if_absent(&mut merged, "PYTHONUTF8", "1");
+        env_insert_if_absent(&mut merged, "PYTHONIOENCODING", "utf-8");
+        // PowerShell 零侵入集成(默认开,config 可关):不写用户 $PROFILE,启动时先执行用户 $PROFILE
+        // 再瞬态加载 VibeTerm 自己的 init.ps1(设 UTF-8 + OSC 133/9;9/7)。
+        if args.is_empty() && is_powershell(&command) && shell_integration_enabled() {
+            if let Some(script) = ensure_pwsh_hook_script() {
+                args = pwsh_init_args(&script);
+            }
+        }
+    }
     // CJK locale 不在这里逐 spawn 兜:进程级 `fix_locale_for_gui_launch()`(main 最早期)已把
     // LC_CTYPE 兜成 UTF-8,PTY shell 连同 lsof/ps/git 等所有子进程一律继承。env.toml 仍可覆盖。
 
@@ -913,7 +1010,9 @@ pub(crate) async fn paste_clipboard(app: AppHandle) -> IpcResult<PasteResult> {
         }
     };
     #[cfg(not(target_os = "macos"))]
-    let files = clipboard_files::read_clipboard_files();
+    let files = tokio::task::spawn_blocking(clipboard_files::read_clipboard_files)
+        .await
+        .unwrap_or_default();
 
     if !files.is_empty() {
         tracing::debug!(
@@ -1112,17 +1211,6 @@ pub(crate) async fn close_pty(
 }
 
 // ---- shell defaults ----
-#[cfg(target_os = "windows")]
-pub(crate) fn default_shell() -> &'static str {
-    if which::which("pwsh.exe").is_ok() {
-        "pwsh.exe"
-    } else if which::which("powershell.exe").is_ok() {
-        "powershell.exe"
-    } else {
-        "cmd.exe"
-    }
-}
-
 #[cfg(not(target_os = "windows"))]
 pub(crate) fn default_shell() -> &'static str {
     for candidate in ["/bin/zsh", "/bin/bash", "/bin/sh"] {
@@ -1195,6 +1283,16 @@ pub(crate) fn kernel_cwd_of(pid: u32) -> Option<String> {
     None
 }
 
+/// 净化 Windows 内核进程 cwd:剥离本地 `\\?\<Drive>:` 前缀并裁剪非根尾随 `\`(保留 `C:\`)。
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn normalize_windows_kernel_cwd(raw: &str) -> String {
+    let mut s = vibeterm_config::strip_verbatim_drive(raw);
+    while s.len() > 3 && s.ends_with('\\') {
+        s.pop();
+    }
+    s
+}
+
 /// Windows: sysinfo 拿进程 cwd(内核侧真实工作目录,等价 lsof cwd)。
 /// 显式开启 `with_cwd(UpdateKind::OnlyIfNotSet)`,否则默认 refresh 不拉取 cwd。
 #[cfg(target_os = "windows")]
@@ -1209,7 +1307,7 @@ pub(crate) fn kernel_cwd_of(pid: u32) -> Option<String> {
     );
     sys.process(target)?
         .cwd()
-        .map(|p| p.to_string_lossy().into_owned())
+        .map(|p| normalize_windows_kernel_cwd(&p.to_string_lossy()))
 }
 
 /// Linux: 直接读 `/proc/<pid>/cwd` 符号链接拿进程真实 cwd。
@@ -1247,23 +1345,39 @@ fn osc_cwd_of(state: &AppState, terminal_id: TerminalId) -> Option<String> {
     sanitize_cwd(cwd)
 }
 
-/// 取某终端当前 cwd(per-terminal 完成检测用):优先内核权威 cwd(macOS lsof / Windows sysinfo /
-/// Linux /proc),不可用时再回退到 OSC 7/633(经 UNC/NUL 过滤),防远程/恶意输出伪造 OSC cwd。
+/// 取某终端当前 cwd(per-terminal 完成检测用):
+///   - 非 Windows:优先内核权威 cwd(macOS lsof / Linux /proc),不可用时回退 OSC 7/633;
+///   - Windows:PowerShell 的 PEB cwd 停留在启动目录(`Set-Location` 不改 Win32 进程工作目录),
+///     故优先使用已经过本地主机与 UNC/NUL 校验的 OSC 7/9;9/633 cwd,缺失时再回退内核 cwd。
 pub(crate) fn terminal_cwd_for(state: &AppState, terminal_id: TerminalId) -> Option<String> {
-    if let Some(cwd) = state
-        .terminals
-        .pid_of(terminal_id)
-        .and_then(kernel_cwd_of)
-        .and_then(sanitize_cwd)
+    #[cfg(target_os = "windows")]
     {
-        return Some(cwd);
+        if let Some(cwd) = osc_cwd_of(state, terminal_id) {
+            return Some(cwd);
+        }
+        state
+            .terminals
+            .pid_of(terminal_id)
+            .and_then(kernel_cwd_of)
+            .and_then(sanitize_cwd)
     }
-    osc_cwd_of(state, terminal_id)
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(cwd) = state
+            .terminals
+            .pid_of(terminal_id)
+            .and_then(kernel_cwd_of)
+            .and_then(sanitize_cwd)
+        {
+            return Some(cwd);
+        }
+        osc_cwd_of(state, terminal_id)
+    }
 }
 
 /// 拿某个 terminal 当前 cwd:
-///   1. 优先用内核 cwd(lsof / sysinfo / /proc,走 spawn_blocking),不可被终端输出伪造
-///   2. 内核路径不可用时回退到 StatusDetector 解析的 OSC 7/633 Cwd(拒绝 UNC/设备/NUL)
+///   - 非 Windows:优先内核 cwd(lsof / /proc,走 spawn_blocking),回退 OSC 7/633;
+///   - Windows:优先已校验的 OSC cwd(解决 PowerShell PEB cwd 冻结),回退内核 sysinfo cwd。
 /// 双路径都失败返回 None.
 #[tauri::command]
 pub(crate) async fn get_terminal_cwd(
@@ -1272,6 +1386,10 @@ pub(crate) async fn get_terminal_cwd(
     state: tauri::State<'_, AppState>,
 ) -> IpcResult<Option<String>> {
     require_terminal_access(&window, &state, terminal_id)?;
+    #[cfg(target_os = "windows")]
+    if let Some(cwd) = osc_cwd_of(&state, terminal_id) {
+        return Ok(Some(cwd));
+    }
     if let Some(pid) = state.terminals.pid_of(terminal_id) {
         let kernel = tokio::task::spawn_blocking(move || kernel_cwd_of(pid))
             .await
@@ -1282,7 +1400,14 @@ pub(crate) async fn get_terminal_cwd(
             return Ok(Some(cwd));
         }
     }
-    Ok(osc_cwd_of(&state, terminal_id))
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(osc_cwd_of(&state, terminal_id))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Ok(None)
+    }
 }
 
 #[cfg(test)]
@@ -1316,5 +1441,54 @@ mod tests {
             sanitize_cwd("/Users/demo/repo".into()).as_deref(),
             Some("/Users/demo/repo")
         );
+    }
+
+    #[test]
+    fn powershell_detection_and_init_args_escape_quotes() {
+        assert!(is_powershell("pwsh"));
+        assert!(is_powershell("pwsh.exe"));
+        assert!(is_powershell(r"C:\Program Files\PowerShell\7\pwsh.exe"));
+        assert!(is_powershell(
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\PowerShell.EXE"
+        ));
+        assert!(!is_powershell(r"C:\Windows\System32\cmd.exe"));
+        assert!(!is_powershell("/bin/zsh"));
+
+        let args = pwsh_init_args(std::path::Path::new(
+            r"\\?\C:\Users\O'Brien\AppData\Roaming\VibeTerm\shell-integration\pwsh\init.ps1",
+        ));
+        assert_eq!(
+            args,
+            vec![
+                "-NoExit",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                r"& { try { . 'C:\Users\O''Brien\AppData\Roaming\VibeTerm\shell-integration\pwsh\init.ps1' } catch {} }",
+            ]
+        );
+        // 核验 init.ps1 兼容 Windows PowerShell 5.1(不含 PS 6+ 专有 `e 与 &&)并含全部 OSC 钩子
+        assert!(!PWSH_INIT_SCRIPT.contains("`e"));
+        assert!(!PWSH_INIT_SCRIPT.contains("&&"));
+        assert!(PWSH_INIT_SCRIPT.contains("$global:__VibeTermHooked"));
+        assert!(PWSH_INIT_SCRIPT.contains("133;D;"));
+        assert!(PWSH_INIT_SCRIPT.contains("133;A"));
+        assert!(PWSH_INIT_SCRIPT.contains("133;B"));
+        assert!(PWSH_INIT_SCRIPT.contains("133;C"));
+        assert!(PWSH_INIT_SCRIPT.contains("9;9;"));
+        assert!(PWSH_INIT_SCRIPT.contains("7;file://localhost/"));
+        assert!(PWSH_INIT_SCRIPT.contains("AcceptLine()"));
+    }
+
+    #[test]
+    fn normalize_windows_kernel_cwd_strips_verbatim_and_non_root_trailing_backslash() {
+        assert_eq!(
+            normalize_windows_kernel_cwd(r"\\?\C:\Users\Alice\proj\"),
+            r"C:\Users\Alice\proj"
+        );
+        assert_eq!(normalize_windows_kernel_cwd(r"\\?\C:\"), r"C:\");
+        assert_eq!(normalize_windows_kernel_cwd(r"C:\"), r"C:\");
+        // UNC verbatim 保留原样,随后被 sanitize_cwd 拒绝
+        assert!(sanitize_cwd(normalize_windows_kernel_cwd(r"\\?\UNC\server\share\")).is_none());
     }
 }

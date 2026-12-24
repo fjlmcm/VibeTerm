@@ -431,9 +431,16 @@ pub fn context_window_for(model: &str, observed_ctx: u64) -> u64 {
     }
 }
 
-/// 解析 project dir 名 (`-Users-demo-dev-VibeTerm`) → 原 cwd (`/Users/demo/dev/VibeTerm`).
+/// 解析 project dir 名 (`-Users-demo-dev-VibeTerm` 或 `C--Users-Alice`) → 原 cwd
+/// (`/Users/demo/dev/VibeTerm` 或 `C:/Users/Alice`).
 /// 简单恢复 (`-` → `/`); 注意路径里如果原本含 `-` 字符会被破坏, 接受不完美.
 pub fn project_dir_to_cwd(dir_name: &str) -> String {
+    let b = dir_name.as_bytes();
+    if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b'-' && b[2] == b'-' {
+        let drive = b[0] as char;
+        let rest = dir_name[3..].replace('-', "/");
+        return format!("{drive}:/{rest}");
+    }
     dir_name.replace('-', "/")
 }
 
@@ -652,6 +659,10 @@ fn project_dir_for_cwd_in(root: &Path, cwd: &str) -> Option<(PathBuf, String)> {
     if let Some(found) = try_resolve(cwd) {
         return Some(found);
     }
+    // 拒绝 UNC / Win32 设备路径, 避免 canonicalize(cwd) 触发 SMB 阻塞或 NTLM 凭据外泄
+    if crate::is_unc_or_device_path(cwd) {
+        return None;
+    }
     // 原始编码目录不存在时回退 canonicalize(cwd)(例如 macOS /tmp → /private/tmp)
     let canon_cwd = std::fs::canonicalize(cwd).ok()?;
     let canon_str = canon_cwd.to_str()?;
@@ -775,6 +786,13 @@ mod tests {
             cwd_to_project_dir(r"\\?\UNC\server\share\proj"),
             "--server-share-proj"
         );
+        // project_dir_to_cwd 兼容 Windows 盘符编码名与 Unix 编码名
+        assert_eq!(project_dir_to_cwd("C--Users-Alice"), "C:/Users/Alice");
+        assert_eq!(project_dir_to_cwd("C--"), "C:/");
+        assert_eq!(
+            project_dir_to_cwd("-Users-demo-dev-VibeTerm"),
+            "/Users/demo/dev/VibeTerm"
+        );
     }
 
     #[test]
@@ -805,6 +823,11 @@ mod tests {
             let (_, name) = project_dir_for_cwd_in(root.path(), link_cwd.to_str().unwrap())
                 .expect("should fall back to canonicalize(cwd)");
             assert_eq!(name, encoded);
+
+            // UNC-prefixed `//<real_dir>` must be rejected before canonicalize(cwd) fallback
+            let unc_like = format!("/{}", real_cwd.path().display());
+            assert!(unc_like.starts_with("//"));
+            assert!(project_dir_for_cwd_in(root.path(), &unc_like).is_none());
         }
     }
 

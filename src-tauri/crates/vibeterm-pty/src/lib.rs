@@ -353,6 +353,11 @@ fn is_valid_env_entry(key: &str, value: &str) -> bool {
 
 /// 一个活的 PTY + 子进程句柄。Drop 时强 kill。
 pub struct Terminal {
+    /// Windows Job Object 必须声明在 `master` 之前: 即使 Drop 早退或 unwind,
+    /// 字段逆序/声明序 drop 也保证先关闭 Job Object 杀净子进程树, 再让 `master`
+    /// 调用同步的 `ClosePseudoConsole`。
+    #[cfg(windows)]
+    _win_job: Option<WinJobObject>,
     writer: SharedWriter,
     master: SharedMaster,
     /// 持有 child killer 以便强 kill;实际 wait 在 read 线程内
@@ -377,8 +382,6 @@ pub struct Terminal {
     /// 避免普通切任务/返回可见时多余的 SIGWINCH 让 TUI agent 白白重绘。
     /// 初始 (0,0) 保证 spawn 后首次 resize 必定生效。
     last_size: Arc<Mutex<(u16, u16)>>,
-    #[cfg(windows)]
-    _win_job: Option<WinJobObject>,
 }
 
 impl Terminal {
@@ -634,6 +637,8 @@ impl Terminal {
         child_guard.disarm();
 
         Ok(Self {
+            #[cfg(windows)]
+            _win_job: win_job,
             writer: Arc::new(Mutex::new(writer)),
             master: Arc::new(Mutex::new(pair.master)),
             killer: Arc::new(Mutex::new(killer)),
@@ -644,8 +649,6 @@ impl Terminal {
             reaped_lock,
             closing,
             last_size: Arc::new(Mutex::new((0, 0))),
-            #[cfg(windows)]
-            _win_job: win_job,
         })
     }
 
@@ -859,7 +862,13 @@ impl Drop for Terminal {
             }
             return;
         }
-        // Windows(TerminateProcess + _win_job CloseHandle)/ unix 无有效 pid 兜底
+        #[cfg(windows)]
+        {
+            // 先关闭 Job Object(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE), 在 *reaped 判断与
+            // master Drop(同步 ClosePseudoConsole)之前立刻终结整个 ConPTY 子进程树。
+            self._win_job.take();
+        }
+        // Windows(TerminateProcess 兜底)/ unix 无有效 pid 兜底
         {
             let reaped = self.reaped_lock.lock().unwrap_or_else(|p| p.into_inner());
             if *reaped {

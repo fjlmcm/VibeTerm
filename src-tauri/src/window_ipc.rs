@@ -31,6 +31,48 @@ pub(crate) fn apply_macos_vibrancy(window: &tauri::WebviewWindow) {
     }
 }
 
+/// Windows WebView2 加固:禁用默认浏览器右键菜单与浏览器加速键(F5/Ctrl+R/Ctrl+P/Ctrl+G/Ctrl+F 等),
+/// 防止 WebView2 劫持终端快捷键或弹出原生浏览器菜单。
+#[cfg(target_os = "windows")]
+pub(crate) fn harden_windows_webview(win: &tauri::WebviewWindow) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3;
+    use windows_core::Interface;
+
+    let label = win.label().to_string();
+    if let Err(e) = win.with_webview(move |webview| {
+        let controller = webview.controller();
+        // SAFETY: controller 是当前窗口有效的 ICoreWebView2Controller COM 句柄,在 WebView2 UI 线程调用。
+        unsafe {
+            let Ok(core) = controller.CoreWebView2() else {
+                tracing::warn!(window = %label, "WebView2 CoreWebView2() failed");
+                return;
+            };
+            let Ok(settings) = core.Settings() else {
+                tracing::warn!(window = %label, "WebView2 Settings() failed");
+                return;
+            };
+            if let Err(err) = settings.SetAreDefaultContextMenusEnabled(false) {
+                tracing::warn!(
+                    window = %label,
+                    err = ?err,
+                    "SetAreDefaultContextMenusEnabled(false) failed"
+                );
+            }
+            if let Ok(settings3) = settings.cast::<ICoreWebView2Settings3>() {
+                if let Err(err) = settings3.SetAreBrowserAcceleratorKeysEnabled(false) {
+                    tracing::warn!(
+                        window = %label,
+                        err = ?err,
+                        "SetAreBrowserAcceleratorKeysEnabled(false) failed"
+                    );
+                }
+            }
+        }
+    }) {
+        tracing::warn!(err = %e, "harden_windows_webview: with_webview failed");
+    }
+}
+
 // ============================
 // IPC commands — Window
 // ============================
@@ -76,6 +118,7 @@ pub(crate) async fn open_floating(
     )
     .title(format!("VibeTerm — Task {task_id}"))
     .inner_size(800.0, 600.0)
+    .min_inner_size(480.0, 320.0)
     .background_color(tauri::window::Color(0x11, 0x11, 0x11, 0xff));
     #[cfg(target_os = "macos")]
     let builder = builder
@@ -89,7 +132,9 @@ pub(crate) async fn open_floating(
     })?;
     #[cfg(target_os = "macos")]
     apply_macos_vibrancy(&float_win);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    harden_windows_webview(&float_win);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let _ = float_win;
     let _ = state
         .tasks
@@ -173,6 +218,7 @@ pub(crate) async fn focus_window(
 ) -> IpcResult<()> {
     require_main_window(&window)?;
     if let Some(w) = app.get_webview_window(&label) {
+        let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
     }
@@ -205,6 +251,7 @@ pub(crate) async fn invoke_global_action(action: String, app: AppHandle) -> IpcR
         });
     }
     if let Some(main) = app.get_webview_window("main") {
+        let _ = main.unminimize();
         let _ = main.show();
         let _ = main.set_focus();
         let _ = app.emit_to(
@@ -334,7 +381,7 @@ pub(crate) fn resolve_external_fs_path(target: &str) -> Option<std::path::PathBu
     {
         return None;
     }
-    std::fs::canonicalize(expanded).ok()
+    vibeterm_config::canonicalize_clean(&expanded).ok()
 }
 
 // ============================

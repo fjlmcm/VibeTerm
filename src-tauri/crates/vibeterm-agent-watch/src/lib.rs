@@ -32,10 +32,28 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+/// 判断路径是否为 UNC 网络路径或 Win32 设备路径(`\\server\share`、`//server/share`、
+/// `\\?\UNC\...`、`\\.\...` 等), 避免在 `canonicalize` 时触发 SMB 阻塞或 NTLM 凭据外泄。
+/// 允许本地扩展路径 `\\?\<Drive>:`(如 `\\?\C:\Users\alice`), 其余 `\\` / `//` 一律拒绝。
+pub(crate) fn is_unc_or_device_path(raw: &str) -> bool {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        let b = rest.as_bytes();
+        let is_local_drive = b.len() >= 2
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && (b.len() == 2 || matches!(b[2], b'\\' | b'/'));
+        return !is_local_drive;
+    }
+    let b = s.as_bytes();
+    b.len() >= 2 && matches!(b[0], b'\\' | b'/') && matches!(b[1], b'\\' | b'/')
+}
+
 /// 安全只读打开常规文件并校验大小上限(防 symlink TOCTOU 与 FIFO 阻塞)。
 ///
 /// 1. `symlink_metadata` 快速拒绝 symlink / 目录 / FIFO / 超限文件;
 /// 2. Unix 用 `O_NOFOLLOW | O_NONBLOCK` 打开, 堵住 open 前后的 symlink 替换与 FIFO 挂起窗口;
+///    Windows 遇到瞬态 `ERROR_SHARING_VIOLATION` (32) 时短暂退避重试最多 3 次;
 /// 3. 打开后对 fd 再做 `file.metadata()` 验证 `is_file() && len <= max_bytes`。
 pub(crate) fn open_regular_readonly(
     path: &std::path::Path,
@@ -52,6 +70,22 @@ pub(crate) fn open_regular_readonly(
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
+    #[cfg(windows)]
+    let file = {
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        let mut attempt = 0u8;
+        loop {
+            match opts.open(path) {
+                Ok(f) => break f,
+                Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) && attempt < 3 => {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Err(_) => return None,
+            }
+        }
+    };
+    #[cfg(not(windows))]
     let file = opts.open(path).ok()?;
     let fmeta = file.metadata().ok()?;
     if !fmeta.file_type().is_file() || fmeta.len() > max_bytes {
@@ -145,7 +179,11 @@ pub(crate) fn wait_for_dir<T>(
 #[derive(PartialEq, Eq)]
 struct DirIdentity(u64, u64);
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+#[derive(PartialEq, Eq)]
+struct DirIdentity(u32, u64);
+
+#[cfg(not(any(unix, windows)))]
 #[derive(PartialEq, Eq)]
 struct DirIdentity;
 
@@ -159,7 +197,30 @@ fn dir_identity(path: &std::path::Path) -> Option<DirIdentity> {
         use std::os::unix::fs::MetadataExt;
         Some(DirIdentity(meta.dev(), meta.ino()))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
+        };
+
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .ok()?;
+        // SAFETY: BY_HANDLE_FILE_INFORMATION 为纯数值 C 结构体, 全零初始化合法。
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: file 持有有效打开目录句柄, info 为有效可写输出结构体。
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+        if ok == 0 {
+            return None;
+        }
+        let file_index = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
+        Some(DirIdentity(info.dwVolumeSerialNumber, file_index))
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         Some(DirIdentity)
     }
@@ -452,5 +513,22 @@ mod tests {
                 "symlink must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn is_unc_or_device_path_classifies_paths() {
+        assert!(!is_unc_or_device_path("/Users/alice/proj"));
+        assert!(!is_unc_or_device_path(r"C:\Users\alice\proj"));
+        assert!(!is_unc_or_device_path("C:/Users/alice/proj"));
+        assert!(!is_unc_or_device_path(r"\\?\C:\Users\alice\proj"));
+        assert!(!is_unc_or_device_path(r"\\?\D:"));
+
+        assert!(is_unc_or_device_path(r"\\server\share\proj"));
+        assert!(is_unc_or_device_path("//server/share/proj"));
+        assert!(is_unc_or_device_path(r"\\?\UNC\server\share\proj"));
+        assert!(is_unc_or_device_path(r"\\?\unc\server\share\proj"));
+        assert!(is_unc_or_device_path(r"\\.\pipe\docker_engine"));
+        assert!(is_unc_or_device_path(r"\\.\PhysicalDrive0"));
+        assert!(is_unc_or_device_path(r"\\?\Volume{1234}\"));
     }
 }

@@ -82,11 +82,17 @@ version = "6"
 [dependencies.dirs]
 version = "5"
 
-# Windows 进程 cwd 查询(kernel_cwd_of 的 lsof 等价物)—— 与 vibeterm-status 同版本
-[target.'cfg(windows)'.dependencies.sysinfo]
-version = "0.33"
-default-features = false
-features = ["system"]
+# Windows 专用依赖:
+#   - sysinfo: 进程 cwd 查询(kernel_cwd_of 的 lsof 等价物,与 vibeterm-status 同版本)
+#   - arboard: Explorer Ctrl+C 文件列表(CF_HDROP)粘贴
+#   - webview2-com / windows-core: WebView2 加固(禁用默认右键菜单与浏览器加速键)
+#   - windows-sys: 注册表读 PATH(detect_ai_clis)与写入 Toast AUMID DisplayName
+[target.'cfg(windows)'.dependencies]
+sysinfo      = { version = "0.33", default-features = false, features = ["system"] }
+arboard      = { version = "3", default-features = false }
+webview2-com = "0.38"
+windows-core = "0.61"
+windows-sys  = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Registry"] }
 
 # 通知声音:进程内播放,不再 fork afplay。afplay 每次开新进程、开关默认音频输出设备,
 # 在 GUI app 的子进程环境下连续播放第二次常哑(afplay 自身 exit 0,但声音没出来)。

@@ -67,43 +67,102 @@ impl Default for PromptsFile {
         };
         let agent = |id, content| p(id, content, PromptKind::Agent);
         let term = |id, content| p(id, content, PromptKind::Terminal);
+        let mut prompts = vec![
+            // ===== Agent (前端按 lang 翻译 id → 显示名) =====
+            agent("explain", "Explain this code, focusing on the non-obvious parts:\n{{cursor}}"),
+            agent("fix-error", "This throws an error. Diagnose root cause and fix.\n\nERROR:\n{{cursor}}\n\nCODE:\n"),
+            agent("tests", "Write focused unit tests covering edge cases. Use the project's existing framework:\n{{cursor}}"),
+            agent("review", "Review this code for bugs, performance issues, and idiom violations. Be specific:\n{{cursor}}"),
+            agent("refactor", "Refactor for clarity and maintainability. Keep behavior identical, no scope creep:\n{{cursor}}"),
+            agent("commit-msg", "Write a concise conventional-commits message for the staged diff. Format: <type>: <subject> with optional body. Type one of feat/fix/refactor/docs/test/chore/perf/ci. Diff:\n{{cursor}}"),
+            agent("create-pr", "Draft a pull request title (under 70 chars) and a body with ## Summary (3 bullets) and ## Test plan (checklist). Context:\n{{cursor}}"),
+            agent("plan", "Plan the implementation step by step BEFORE coding. List: files to touch, risks, validation strategy. Don't write code yet.\n{{cursor}}"),
+            agent("security", "Review for security issues: injection, secrets, unsafe input handling, auth/authz, OWASP Top 10. Be specific about each finding.\n{{cursor}}"),
+            agent("docs", "Add concise doc comments explaining the WHY (not the WHAT). Skip obvious lines:\n{{cursor}}"),
+            // ===== Terminal: AI CLI 一键 =====
+            term("claude-yolo", "claude --dangerously-skip-permissions{{cursor}}"),
+            term("codex-auto", "codex --sandbox workspace-write --ask-for-approval never{{cursor}}"),
+            term("codex-yolo", "codex --dangerously-bypass-approvals-and-sandbox{{cursor}}"),
+            term("aider-arch", "aider --architect{{cursor}}"),
+            term("gemini", "gemini{{cursor}}"),
+            // ===== Terminal: git =====
+            term("git-status", "git status -sb{{cursor}}"),
+            term("git-diff", "git diff{{cursor}}"),
+            term("git-log", "git log --oneline -20{{cursor}}"),
+        ];
+        #[cfg(target_os = "windows")]
+        prompts.extend(default_windows_terminal_presets());
+        #[cfg(not(target_os = "windows"))]
+        prompts.extend(default_unix_terminal_presets());
         Self {
             schema_version: 1,
-            prompts: vec![
-                // ===== Agent (前端按 lang 翻译 id → 显示名) =====
-                agent("explain", "Explain this code, focusing on the non-obvious parts:\n{{cursor}}"),
-                agent("fix-error", "This throws an error. Diagnose root cause and fix.\n\nERROR:\n{{cursor}}\n\nCODE:\n"),
-                agent("tests", "Write focused unit tests covering edge cases. Use the project's existing framework:\n{{cursor}}"),
-                agent("review", "Review this code for bugs, performance issues, and idiom violations. Be specific:\n{{cursor}}"),
-                agent("refactor", "Refactor for clarity and maintainability. Keep behavior identical, no scope creep:\n{{cursor}}"),
-                agent("commit-msg", "Write a concise conventional-commits message for the staged diff. Format: <type>: <subject> with optional body. Type one of feat/fix/refactor/docs/test/chore/perf/ci. Diff:\n{{cursor}}"),
-                agent("create-pr", "Draft a pull request title (under 70 chars) and a body with ## Summary (3 bullets) and ## Test plan (checklist). Context:\n{{cursor}}"),
-                agent("plan", "Plan the implementation step by step BEFORE coding. List: files to touch, risks, validation strategy. Don't write code yet.\n{{cursor}}"),
-                agent("security", "Review for security issues: injection, secrets, unsafe input handling, auth/authz, OWASP Top 10. Be specific about each finding.\n{{cursor}}"),
-                agent("docs", "Add concise doc comments explaining the WHY (not the WHAT). Skip obvious lines:\n{{cursor}}"),
-                // ===== Terminal: AI CLI 一键 =====
-                term("claude-yolo", "claude --dangerously-skip-permissions{{cursor}}"),
-                term("codex-auto", "codex --sandbox workspace-write --ask-for-approval never{{cursor}}"),
-                term("codex-yolo", "codex --dangerously-bypass-approvals-and-sandbox{{cursor}}"),
-                term("aider-arch", "aider --architect{{cursor}}"),
-                term("gemini", "gemini{{cursor}}"),
-                // ===== Terminal: git =====
-                term("git-status", "git status -sb{{cursor}}"),
-                term("git-diff", "git diff{{cursor}}"),
-                term("git-log", "git log --oneline -20{{cursor}}"),
-                term("git-commit-all", "git add -A && git commit -m \"{{cursor}}\""),
-                term("git-worktree", "git worktree add ../{{cursor}} -b {{cursor}}"),
-                // ===== Terminal: 进程 / 端口 =====
-                term("port-find", "lsof -i :{{cursor}}"),
-                term("port-kill", "kill -9 $(lsof -ti:{{cursor}})"),
-                term("ps-grep", "ps aux | grep {{cursor}}"),
-                // ===== Terminal: 日志 / 搜索 =====
-                term("tail-log", "tail -f {{cursor}}"),
-                term("grep-rn", "grep -rn \"{{cursor}}\" ."),
-                term("find-name", "find . -name \"*{{cursor}}*\""),
-            ],
+            prompts,
         }
     }
+}
+
+fn term_preset(id: &str, content: &str) -> PromptEntry {
+    PromptEntry {
+        id: id.into(),
+        name: id.into(),
+        content: content.into(),
+        kind: PromptKind::Terminal,
+        shortcut: None,
+    }
+}
+
+#[cfg(any(not(target_os = "windows"), test))]
+fn default_unix_terminal_presets() -> Vec<PromptEntry> {
+    vec![
+        term_preset(
+            "git-commit-all",
+            "git add -A && git commit -m \"{{cursor}}\"",
+        ),
+        term_preset(
+            "git-worktree",
+            "git worktree add ../{{cursor}} -b {{cursor}}",
+        ),
+        // ===== Terminal: 进程 / 端口 =====
+        term_preset("port-find", "lsof -i :{{cursor}}"),
+        term_preset("port-kill", "kill -9 $(lsof -ti:{{cursor}})"),
+        term_preset("ps-grep", "ps aux | grep {{cursor}}"),
+        // ===== Terminal: 日志 / 搜索 =====
+        term_preset("tail-log", "tail -f {{cursor}}"),
+        term_preset("grep-rn", "grep -rn \"{{cursor}}\" ."),
+        term_preset("find-name", "find . -name \"*{{cursor}}*\""),
+    ]
+}
+
+/// Windows 终端预设(同时兼容 Windows PowerShell 5.1 与 PowerShell 7 `pwsh`)。
+#[cfg(any(target_os = "windows", test))]
+fn default_windows_terminal_presets() -> Vec<PromptEntry> {
+    vec![
+        term_preset(
+            "git-commit-all",
+            "git add -A; if ($?) { git commit -m \"{{cursor}}\" }",
+        ),
+        term_preset("git-worktree", "git worktree add ../{{cursor}} -b {{cursor}}"),
+        // ===== Terminal: 进程 / 端口 =====
+        term_preset("port-find", "Get-NetTCPConnection -LocalPort {{cursor}}"),
+        term_preset(
+            "port-kill",
+            "Get-NetTCPConnection -LocalPort {{cursor}} | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force }",
+        ),
+        term_preset(
+            "ps-grep",
+            "Get-Process | Where-Object Name -like \"*{{cursor}}*\"",
+        ),
+        // ===== Terminal: 日志 / 搜索 =====
+        term_preset("tail-log", "Get-Content -Wait {{cursor}}"),
+        term_preset(
+            "grep-rn",
+            "Select-String -Path * -Pattern \"{{cursor}}\" -Recurse",
+        ),
+        term_preset(
+            "find-name",
+            "Get-ChildItem -Recurse -Filter \"*{{cursor}}*\"",
+        ),
+    ]
 }
 
 fn default_version() -> u32 {
@@ -132,5 +191,33 @@ impl PromptsFile {
         let p = super::prompts_toml_path()?;
         let s = toml::to_string_pretty(self)?;
         super::atomic_write(&p, s.as_bytes())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_and_unix_terminal_presets_match_ids_and_are_pwsh51_safe() {
+        let unix_ids: Vec<_> = default_unix_terminal_presets()
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        let win = default_windows_terminal_presets();
+        let win_ids: Vec<_> = win.iter().map(|p| p.id.clone()).collect();
+        assert_eq!(unix_ids, win_ids);
+        for entry in &win {
+            assert!(
+                !entry.content.contains("&&"),
+                "PS 5.1 does not support &&: {}",
+                entry.id
+            );
+            assert!(
+                !entry.content.contains("lsof"),
+                "Windows preset must not use lsof: {}",
+                entry.id
+            );
+        }
     }
 }

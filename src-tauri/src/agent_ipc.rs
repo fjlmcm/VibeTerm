@@ -15,7 +15,9 @@ pub(crate) struct CliStatus {
     path: Option<String>,
 }
 
+#[cfg(any(unix, test))]
 const POSIX_PATH_SCRIPT: &str = "printf '__VT_PATH_START__%s__VT_PATH_END__' \"$PATH\"";
+#[cfg(any(unix, test))]
 const FISH_PATH_SCRIPT: &str =
     "printf '__VT_PATH_START__%s__VT_PATH_END__' (string join : -- $PATH)";
 
@@ -109,7 +111,7 @@ pub(crate) fn login_shell_path() -> Option<String> {
     (!p.is_empty() && p.contains(':')).then(|| p.to_string())
 }
 
-#[cfg(not(unix))]
+#[cfg(all(not(unix), not(target_os = "windows")))]
 pub(crate) fn login_shell_path() -> Option<String> {
     None
 }
@@ -127,34 +129,226 @@ pub(crate) async fn join_blocking_or<T>(
     })
 }
 
+/// 合并多段 Windows `;` 分隔 PATH 列表:去引号/空白、按大小写不敏感去重并保持优先级顺序。
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn merge_windows_path_entries(segments: &[String]) -> String {
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    for seg in segments {
+        for raw in seg.split(';') {
+            let trimmed = raw.trim().trim_matches('"').trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let key = trimmed.to_ascii_lowercase();
+            if seen.insert(key) {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    out.join(";")
+}
+
+/// Windows: 通过 `RegGetValueW(RRF_RT_REG_SZ)` 读取注册表字符串值(自动展开 `REG_EXPAND_SZ`)。
+#[cfg(target_os = "windows")]
+fn read_windows_reg_string(
+    root: windows_sys::Win32::System::Registry::HKEY,
+    subkey: &str,
+    value_name: &str,
+) -> Option<String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{RegGetValueW, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ};
+
+    let subkey_w: Vec<u16> = OsStr::new(subkey)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let value_w: Vec<u16> = OsStr::new(value_name)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ;
+    let mut byte_len: u32 = 0;
+    // SAFETY: 宽字符串均以 NUL 结尾,pvdata 为空仅查询所需缓冲区长度。
+    let status = unsafe {
+        RegGetValueW(
+            root,
+            subkey_w.as_ptr(),
+            value_w.as_ptr(),
+            flags,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut byte_len,
+        )
+    };
+    if (status != ERROR_SUCCESS && status != ERROR_MORE_DATA)
+        || byte_len < 2
+        || byte_len > 256 * 1024
+    {
+        return None;
+    }
+    let word_len = (byte_len as usize).div_ceil(2);
+    let mut buf = vec![0u16; word_len];
+    let mut out_bytes = (buf.len() * std::mem::size_of::<u16>()) as u32;
+    // SAFETY: buf 可写容量为 out_bytes 字节,与传给 RegGetValueW 的大小严格一致。
+    let status = unsafe {
+        RegGetValueW(
+            root,
+            subkey_w.as_ptr(),
+            value_w.as_ptr(),
+            flags,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut out_bytes,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+    let written = (out_bytes as usize / 2).min(buf.len());
+    let slice = &buf[..written];
+    let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+    Some(String::from_utf16_lossy(&slice[..end]))
+}
+
+/// Windows: 组合注册表最新系统/用户 PATH + 进程 PATH + env.toml PATH + 常见用户 CLI 目录,
+/// 避免用户安装 claude/codex 后未重启 VibeTerm 或安装器未广播 WM_SETTINGCHANGE 时误报未安装。
+#[cfg(target_os = "windows")]
+fn build_windows_search_path() -> String {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+
+    let mut segments: Vec<String> = Vec::new();
+    if let Ok(envfile) = vibeterm_config::EnvFile::load() {
+        for (k, v) in envfile.to_env_pairs() {
+            if k.eq_ignore_ascii_case("PATH") && !v.trim().is_empty() {
+                segments.push(v);
+            }
+        }
+    }
+    if let Some(user_path) = read_windows_reg_string(HKEY_CURRENT_USER, "Environment", "Path") {
+        segments.push(user_path);
+    }
+    if let Some(sys_path) = read_windows_reg_string(
+        HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        "Path",
+    ) {
+        segments.push(sys_path);
+    }
+    if let Ok(proc_path) = std::env::var("PATH") {
+        segments.push(proc_path);
+    }
+    if let Some(home) = dirs::home_dir() {
+        segments.push(
+            home.join(".local")
+                .join("bin")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        segments.push(
+            home.join("scoop")
+                .join("shims")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        segments.push(
+            home.join(".cargo")
+                .join("bin")
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let trimmed = appdata.trim();
+        if !trimmed.is_empty() {
+            segments.push(
+                std::path::PathBuf::from(trimmed)
+                    .join("npm")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+    }
+    merge_windows_path_entries(&segments)
+}
+
+/// Windows npm/scoop 等安装器常仅落 `<name>.ps1`(不在默认 `PATHEXT` 内,which 不会命中),
+/// 作为 `which_in` 的兜底探测。
+#[cfg(target_os = "windows")]
+fn find_windows_ps1(name: &str, search_path: &str) -> Option<std::path::PathBuf> {
+    let file_name = format!("{name}.ps1");
+    for dir in search_path.split(';') {
+        let dir = dir.trim();
+        if dir.is_empty() {
+            continue;
+        }
+        let candidate = std::path::Path::new(dir).join(&file_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn detect_ai_clis_blocking() -> Vec<CliStatus> {
+    // 暂时只检测 claude / codex(其它 agent 的状态嗅探不依赖此检测, 需要时再加回)
+    let targets = ["claude", "codex"];
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+
+    #[cfg(target_os = "windows")]
+    {
+        let search_path = build_windows_search_path();
+        targets
+            .iter()
+            .map(|name| {
+                let found = which::which_in(name, Some(&search_path), &cwd)
+                    .ok()
+                    .or_else(|| find_windows_ps1(name, &search_path));
+                let path =
+                    found.map(|p| vibeterm_config::strip_verbatim_drive(&p.to_string_lossy()));
+                CliStatus {
+                    name: (*name).to_string(),
+                    installed: path.is_some(),
+                    path,
+                }
+            })
+            .collect()
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        // login shell 的完整 PATH(GUI 启动时进程 PATH 不全);失败回退进程 PATH.
+        let path = login_shell_path();
+        targets
+            .iter()
+            .map(|name| {
+                let found = match &path {
+                    Some(p) => which::which_in(name, Some(p), &cwd).ok(),
+                    None => which::which(name).ok(),
+                };
+                let path = found.map(|p| p.to_string_lossy().into_owned());
+                CliStatus {
+                    name: (*name).to_string(),
+                    installed: path.is_some(),
+                    path,
+                }
+            })
+            .collect()
+    }
+}
+
 #[tauri::command]
 pub(crate) async fn detect_ai_clis(window: tauri::WebviewWindow) -> IpcResult<Vec<CliStatus>> {
     require_main_window(&window)?;
-    // 暂时只检测 claude / codex(其它 agent 的状态嗅探不依赖此检测, 需要时再加回)
-    let targets = ["claude", "codex"];
-    // login shell 的完整 PATH(GUI 启动时进程 PATH 不全);失败回退进程 PATH.
-    let path = join_blocking_or(
-        tokio::task::spawn_blocking(login_shell_path),
-        None,
-        "login_shell_path",
+    Ok(join_blocking_or(
+        tokio::task::spawn_blocking(detect_ai_clis_blocking),
+        Vec::new(),
+        "detect_ai_clis",
     )
-    .await;
-    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
-    Ok(targets
-        .iter()
-        .map(|name| {
-            let found = match &path {
-                Some(p) => which::which_in(name, Some(p), &cwd).ok(),
-                None => which::which(name).ok(),
-            };
-            let path = found.map(|p| p.to_string_lossy().into_owned());
-            CliStatus {
-                name: name.to_string(),
-                installed: path.is_some(),
-                path,
-            }
-        })
-        .collect())
+    .await)
 }
 
 /// Claude usage_cache.json 当前快照 — 前端启动时拉一次, 之后靠
@@ -400,5 +594,17 @@ mod tests {
         let (sh, script) = resolve_login_shell_cmd("/bin/tcsh");
         assert!(sh == "/bin/zsh" || sh == "/bin/sh");
         assert_eq!(script, POSIX_PATH_SCRIPT);
+    }
+
+    #[test]
+    fn merge_windows_path_entries_dedups_case_insensitively_and_trims() {
+        let merged = merge_windows_path_entries(&[
+            r#" "C:\Users\Alice\.local\bin" ; ; C:\Users\Alice\AppData\Roaming\npm "#.into(),
+            r"c:\users\alice\.local\bin;C:\Program Files\Git\cmd".into(),
+        ]);
+        assert_eq!(
+            merged,
+            r"C:\Users\Alice\.local\bin;C:\Users\Alice\AppData\Roaming\npm;C:\Program Files\Git\cmd"
+        );
     }
 }

@@ -4,7 +4,7 @@
 # - site-check     :官网 site/ i18n + astro check
 # - test           :macOS + Ubuntu + Windows,cargo test 全部 8 个子 crate(Windows 额外跑主 crate 单元测试)
 # - bench-smoke    :criterion --quick,防 perf 回归
-# - playwright-web :ubuntu,vite dev server(playwright webServer 自动拉起)+ chromium,跑 22 用例
+# - playwright-web :ubuntu,vite dev server(playwright webServer 自动拉起)+ chromium,跑 25 用例
 # - app-smoke      :macOS build .app + scripts/smoke-app.sh(launch + tracing 断言)
 # - build-smoke    :Windows,cargo check + vite build
 

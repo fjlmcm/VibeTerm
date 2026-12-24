@@ -76,9 +76,11 @@ scripts/fix-launchpad.sh         # 装包后修 macOS Launchpad/Spotlight 找不
 scripts/build-sounds.py          # ffmpeg 压缩提示音 → src-tauri/resources/sounds/
 ```
 
-CI(`.github/workflows/ci.yml`):lint(含 `cargo test --bin vibeterm`、`eslint --max-warnings 0`、`check-i18n.mjs`、`gen-readme.py --check`)+ site-check + cargo test(macOS/Ubuntu/Windows 全部 8 个子 crate,Windows 另跑主 crate 单元测试)+ Playwright(22 用例)+ app-smoke + build-smoke。发布(`release.yml`):推 `v*` tag 先由 `verify` 校验 tag 与版本一致,再分平台构建上传 Draft Release,核验产物齐全后由 `publish` 公开(也可 `workflow_dispatch` 手动触发,仅限 `v*` tag),流程见 `/release` skill。
+CI(`.github/workflows/ci.yml`):lint(含 `cargo test --bin vibeterm`、`eslint --max-warnings 0`、`check-i18n.mjs`、`gen-readme.py --check`)+ site-check + cargo test(macOS/Ubuntu/Windows 全部 8 个子 crate,Windows 另跑主 crate 单元测试)+ Playwright(25 用例)+ app-smoke + build-smoke。发布(`release.yml`):推 `v*` tag 先由 `verify` 校验 tag 与版本一致,再分平台构建上传 Draft Release,核验产物齐全后由 `publish` 公开(也可 `workflow_dispatch` 手动触发,仅限 `v*` tag),流程见 `/release` skill。
 
 **打包注意(macOS 27)**:`src-tauri/Cargo.toml` 的 `[profile.release]` 必须保持 `strip = false`(release 默认 `debug = false` 无 DWARF)。macOS 27 下 Apple `strip` 在 `strip = true` / `"debuginfo"` 时有 ~50% 概率写出未 8 字节对齐的 `LC_SYMTAB.stroff`,触发 `dyld` 拒载(`mis-aligned LINKEDIT string pool`)。
+
+**Windows 打包与可选 shell 集成**:`tauri.conf.json` 已收敛到 `targets: ["app", "dmg", "nsis"]`(Windows 仅构建 `currentUser` NSIS `.exe` 安装包,供自动更新一致升级);PowerShell 可选零侵入集成(`src-tauri/src/shell-hooks/pwsh/init.ps1`)通过 `-NoExit -ExecutionPolicy Bypass -Command` 在加载用户 `$PROFILE` 后瞬态注入 UTF-8 与 OSC 133/9;9/7,从不修改用户 `$PROFILE`。
 
 **权限拆分**:`src-tauri/capabilities/default.json`(主窗 `main`)与 `floating.json`(浮窗 `floating*`)按最小权限拆分;主进程 `entitlements.plist` 已移除 `allow-dyld-environment-variables` 与 `disable-library-validation`。
 

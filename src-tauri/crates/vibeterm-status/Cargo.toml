@@ -16,9 +16,14 @@ serde        = { workspace = true }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-# Windows 进程枚举(pid/ppid/cmdline)—— agent 识别用;unix 走 ps 无此依赖
+# Windows 轻量级进程枚举(Toolhelp32 快照 + 仅对后裔按需 NtQueryInformationProcess 查 cmdline)
 [target.'cfg(windows)'.dependencies]
-sysinfo = { version = "0.33", default-features = false, features = ["system"] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Threading",
+    "Wdk_System_Threading",
+] }
 
 [dev-dependencies]
 criterion = { version = "0.5", features = ["html_reports"] }

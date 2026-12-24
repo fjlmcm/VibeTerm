@@ -88,7 +88,7 @@ jobs:
 
           ### Installation
           - **macOS**: \`brew install --cask fjlmcm/vibeterm/vibeterm\` 或下载 \`.dmg\`
-          - **Windows**: 下载 NSIS \`.exe\`（或 \`.msi\`）安装包。Windows 版本暂未购买商业代码签名证书，首次运行若弹出 Windows SmartScreen 提示，点击 **「更多信息 / More info」→「仍要运行 / Run anyway」** 即可继续安装。
+          - **Windows**: 下载 NSIS \`.exe\` 安装包。Windows 版本暂未购买商业代码签名证书，首次运行若弹出 Windows SmartScreen 提示，点击 **「更多信息 / More info」→「仍要运行 / Run anyway」** 即可继续安装。
 
           ### 隐私 / 网络变更
           本版本不引入默认联网行为（可选状态栏 \`pr-status\` 组件默认关闭，仅在用户主动启用时调用本地 \`gh pr view\`）。
@@ -127,7 +127,7 @@ jobs:
             args: --target universal-apple-darwin --config tauri.updater.conf.json
           - platform: windows-latest
             target: x86_64-pc-windows-msvc
-            args: --config tauri.updater.conf.json
+            args: --bundles nsis --config tauri.updater.conf.json
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -197,7 +197,8 @@ jobs:
           IS_PRERELEASE: ${{ needs.verify.outputs.prerelease }}
         run: |
           set -euo pipefail
-          assets="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" --jq '.assets[].name')"
+          release_json="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}")"
+          assets="$(jq -r '.assets[].name' <<< "$release_json")"
           echo "Draft release assets for ${GITHUB_REF_NAME} (id=${RELEASE_ID}):"
           echo "$assets"
 
@@ -210,14 +211,34 @@ jobs:
             echo "ERROR: missing latest.json updater manifest" >&2
             missing=1
           fi
-          if ! grep -Eq '\.(exe|msi)$' <<< "$assets"; then
-            echo "ERROR: missing Windows installer (.exe/.msi) asset" >&2
+          if ! grep -Eq '\.exe$' <<< "$assets"; then
+            echo "ERROR: missing Windows NSIS installer (.exe) asset" >&2
             missing=1
           fi
           if [[ "$missing" -ne 0 ]]; then
             echo "Refusing to publish incomplete draft release ${GITHUB_REF_NAME}" >&2
             exit 1
           fi
+
+          latest_asset_id="$(jq -r '.assets[] | select(.name == "latest.json") | .id' <<< "$release_json")"
+          latest_json="$(gh api -H "Accept: application/octet-stream" "repos/${GITHUB_REPOSITORY}/releases/assets/${latest_asset_id}")"
+          LATEST_JSON="$latest_json" python3 - <<'PY'
+          import json, os
+
+          manifest = json.loads(os.environ["LATEST_JSON"])
+          platforms = manifest.get("platforms") or {}
+          required = ["darwin-aarch64", "darwin-x86_64", "windows-x86_64"]
+          missing = [
+              k for k in required
+              if k not in platforms
+              or not (platforms[k].get("url") and platforms[k].get("signature"))
+          ]
+          if missing:
+              raise SystemExit(
+                  f"ERROR: latest.json missing required updater platform entries: {missing}"
+              )
+          print(f"Verified latest.json contains required platforms: {sorted(platforms.keys())}")
+          PY
 
           make_latest="true"
           if [[ "${IS_PRERELEASE}" == "true" ]]; then

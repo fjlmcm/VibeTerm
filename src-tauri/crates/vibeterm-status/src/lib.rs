@@ -90,14 +90,20 @@ pub struct StatusDetector {
 const OSC_CARRY_MAX: usize = 4 * 1024;
 
 fn pick_rules(command: &str) -> Option<&'static agent::AgentDef> {
-    let basename = command
+    let raw = command
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'')
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or(command)
         .to_lowercase();
+    let basename = [".exe", ".cmd", ".bat", ".ps1"]
+        .iter()
+        .find_map(|ext| raw.strip_suffix(ext))
+        .unwrap_or(&raw);
     agent::AGENT_DEFS
         .iter()
-        .find(|d| d.aliases.contains(&basename.as_str()))
+        .find(|d| d.aliases.contains(&basename))
 }
 
 impl StatusDetector {
@@ -568,6 +574,32 @@ impl StatusDetector {
                 }
             }
 
+            // OSC 9;9 = Windows Terminal / ConPTY 原生工作目录上报 (`\x1b]9;9;<path><ST>`), 元数据类.
+            if rest.starts_with(b"9;9;") {
+                has_non_unknown_osc_bytes = true;
+                let payload_start = i + 6;
+                match find_osc_terminator(&buf[payload_start..]) {
+                    OscTerminator::Incomplete => {
+                        incomplete_start = Some(i);
+                        break;
+                    }
+                    OscTerminator::Aborted(rel_resume) => {
+                        i = payload_start + rel_resume;
+                        continue;
+                    }
+                    OscTerminator::Complete(rel_end, rel_after) => {
+                        let payload = &buf[payload_start..payload_start + rel_end];
+                        if !payload.is_empty() && !payload.contains(&0) {
+                            if let Ok(path) = std::str::from_utf8(payload) {
+                                self.current_cwd = Some(path.to_owned());
+                            }
+                        }
+                        i = payload_start + rel_after;
+                        continue;
+                    }
+                }
+            }
+
             // OSC 133 / 633: 至少需要 "<id>;<kind>" 5 字节
             if rest.len() >= 5 && (rest.starts_with(b"133;") || rest.starts_with(b"633;")) {
                 has_non_unknown_osc_bytes = true;
@@ -731,11 +763,9 @@ impl StatusDetector {
             }
             b'P' if is_633 => {
                 // 633;P;Cwd=<path>(VSCode 还有 IsWindows= 等其他键,只关心 Cwd) — 纯元数据
-                if let Ok(s) = std::str::from_utf8(payload) {
-                    if let Some(path) = s.strip_prefix("Cwd=") {
-                        if !path.is_empty() {
-                            self.current_cwd = Some(path.to_owned());
-                        }
+                if let Some(raw_path) = payload.strip_prefix(b"Cwd=") {
+                    if let Some(path) = unescape_osc633_value(raw_path) {
+                        self.current_cwd = Some(path);
                     }
                 }
                 (false, false)
@@ -768,6 +798,11 @@ impl StatusDetector {
             self.ring.clear();
             TitleEffect::SpinnerActive
         } else if self.title_spinner {
+            // Windows ConPTY 共享控制台标题: agent 回合中调用 .cmd/cmd.exe/powershell 工具 shim 时
+            // 会短暂把标题刷成壳进程路径(无 braille), 必须忽略以免提前误判 turn 完成。
+            if is_transient_win_shell_title(payload) {
+                return TitleEffect::Unchanged;
+            }
             if self.title_flip_count >= TITLE_FLIP_RATE_LIMIT {
                 return TitleEffect::Unchanged;
             }
@@ -820,6 +855,9 @@ fn is_known_osc_prefix(rest: &[u8]) -> bool {
             | b"1"
             | b"2"
             | b"7"
+            | b"9"
+            | b"9;"
+            | b"9;9"
             | b"13"
             | b"133"
             | b"133;"
@@ -828,6 +866,67 @@ fn is_known_osc_prefix(rest: &[u8]) -> bool {
             | b"633"
             | b"633;"
     )
+}
+
+/// 识别 Windows ConPTY 在子进程调用 `.cmd` / `cmd.exe` / `powershell.exe` / `pwsh.exe` 时
+/// 短暂覆盖控制台窗口标题产生的瞬态壳标题(大小写不敏感, 不含 braille)。
+fn is_transient_win_shell_title(payload: &[u8]) -> bool {
+    let s = String::from_utf8_lossy(payload);
+    let lower = s.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    const SUFFIXES: &[&str] = &[
+        "cmd.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "command prompt",
+        "windows powershell",
+    ];
+    if SUFFIXES.iter().any(|suf| lower.ends_with(suf)) {
+        return true;
+    }
+    const PATH_CONTAINS: &[&str] = &[r"\cmd.exe", r"\powershell.exe", r"\pwsh.exe"];
+    PATH_CONTAINS.iter().any(|pat| lower.contains(pat))
+}
+
+/// 解码 VS Code OSC 633;P 转义值: 仅在 `\` 后紧跟 `\` 或 `xHH` 时反转义,
+/// 其余 `\` 原样保留(兼容未转义的 Windows 路径如 `C:\Users\alice`); 拒绝空串、NUL 与非法 UTF-8。
+fn unescape_osc633_value(raw: &[u8]) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'\\' && i + 1 < raw.len() {
+            if raw[i + 1] == b'\\' {
+                out.push(b'\\');
+                i += 2;
+                continue;
+            }
+            if raw[i + 1] == b'x' && i + 3 < raw.len() {
+                if let (Some(hi), Some(lo)) = (hex_val(raw[i + 2]), hex_val(raw[i + 3])) {
+                    let b = (hi << 4) | lo;
+                    if b == 0 {
+                        return None;
+                    }
+                    out.push(b);
+                    i += 4;
+                    continue;
+                }
+            }
+        }
+        if raw[i] == 0 {
+            return None;
+        }
+        out.push(raw[i]);
+        i += 1;
+    }
+    if out.is_empty() {
+        return None;
+    }
+    String::from_utf8(out).ok()
 }
 
 fn local_hostnames() -> &'static Vec<String> {
@@ -861,6 +960,19 @@ fn local_hostnames() -> &'static Vec<String> {
                 let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
                 if let Ok(s) = std::str::from_utf8(&buf[..end]) {
                     push_name(s);
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            if let (Ok(computer), Ok(domain)) = (
+                std::env::var("COMPUTERNAME"),
+                std::env::var("USERDNSDOMAIN"),
+            ) {
+                let computer = computer.trim();
+                let domain = domain.trim();
+                if !computer.is_empty() && !domain.is_empty() {
+                    push_name(&format!("{computer}.{domain}"));
                 }
             }
         }
@@ -927,13 +1039,14 @@ fn parse_osc7_uri(payload: &[u8]) -> Option<String> {
     if path.is_empty() {
         return None;
     }
-    // Windows 盘符 URI: `file:///C:/Users/alice` → `C:/Users/alice`, `file:///C:` → `C:`
+    // Windows 盘符 URI: `file:///C:/Users/alice` → `C:/Users/alice`,
+    // `file://MYPC/C:\Users\alice` → `C:\Users\alice`, `file:///C:` → `C:`
     let pb = path.as_bytes();
     if pb.len() >= 3
         && pb[0] == b'/'
         && pb[1].is_ascii_alphabetic()
         && pb[2] == b':'
-        && (pb.len() == 3 || pb[3] == b'/')
+        && (pb.len() == 3 || matches!(pb[3], b'/' | b'\\'))
     {
         return Some(path[1..].to_string());
     }
@@ -1102,7 +1215,19 @@ impl AnsiStripper {
                     }
                 }
                 StripState::Csi { len } => {
-                    if (0x40..=0x7e).contains(&b) || matches!(b, 0x07 | 0x18 | 0x1a) {
+                    if (0x40..=0x7e).contains(&b) {
+                        // ConPTY 常以光标移动 CSI(如 `\x1b[1C` / `\x1b[r;cH`)替代空格定位,
+                        // 直接剥离会粘连单词导致授权菜单正则失配; 仅在此类终结字节处补单个空格。
+                        if matches!(
+                            b,
+                            b'H' | b'f' | b'C' | b'E' | b'F' | b'G' | b'd' | b'A' | b'B'
+                        ) && !out.is_empty()
+                            && out.last() != Some(&b' ')
+                        {
+                            out.push(b' ');
+                        }
+                        self.state = StripState::Ground;
+                    } else if matches!(b, 0x07 | 0x18 | 0x1a) {
                         self.state = StripState::Ground;
                     } else if b == 0x1b {
                         self.state = StripState::Esc;
@@ -2077,5 +2202,115 @@ mod logic_fix_tests {
         }
         let _ = d5.feed(&spam);
         assert!(d5.title_flip_count <= TITLE_FLIP_RATE_LIMIT);
+    }
+
+    /// P0-4: Windows ConPTY 共享标题被工具 shim 短暂改成 cmd.exe/powershell.exe/pwsh.exe 时,
+    /// 不得提前把 spinner(Running) 误判为 turn 完成(Idle + by_osc=true)。
+    #[test]
+    fn transient_windows_shell_title_does_not_stop_spinner() {
+        let mut d = StatusDetector::new("claude");
+        let _ = d.feed(b"\x1b]0;\xe2\xa0\x8b Claude Code\x07");
+        assert_eq!(d.current(), TaskStatus::Running);
+        assert!(d.title_spinner);
+
+        for transient in [
+            b"\x1b]0;C:\\Windows\\System32\\cmd.exe\x07".as_slice(),
+            b"\x1b]0;C:\\Windows\\System32\\cmd.exe - npm test\x07",
+            b"\x1b]0;cmd.exe\x07",
+            b"\x1b]0;C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\x07",
+            b"\x1b]0;C:\\Program Files\\PowerShell\\7\\pwsh.exe -NoProfile\x07",
+            b"\x1b]0;Administrator: Command Prompt\x07",
+            b"\x1b]0;Windows PowerShell\x07",
+        ] {
+            let _ = d.feed(transient);
+            assert_eq!(
+                d.current(),
+                TaskStatus::Running,
+                "transient shell title must not end turn: {:?}",
+                String::from_utf8_lossy(transient)
+            );
+            assert!(!d.idle_by_osc());
+            assert!(d.title_spinner);
+        }
+
+        // 真正 turn 结束的静态标题仍正常转 Idle(by_osc=true)
+        let _ = d.feed(b"\x1b]0;\xe2\x9c\xb3 Claude Code\x07");
+        assert_eq!(d.current(), TaskStatus::Idle);
+        assert!(d.idle_by_osc());
+        assert!(!d.title_spinner);
+    }
+
+    /// P1-7: ConPTY 光标移动 CSI (`\x1b[1C` / `\x1b[r;cH`) 剥离时补单空格, 避免粘连单词漏检授权菜单
+    #[test]
+    fn conpty_cursor_csi_inserts_space_for_waiting_pattern() {
+        assert_eq!(
+            strip_ansi(b"No,\x1b[1Cand\x1b[1Ctell\x1b[1CClaude"),
+            b"No, and tell Claude"
+        );
+        // 连续光标移动不叠加多余空格; 开头不补前导空格; SGR 不补空格
+        assert_eq!(
+            strip_ansi(b"\x1b[2;1Hfoo\x1b[1C\x1b[1Cbar\x1b[31mbaz\x1b[0m"),
+            b"foo barbaz"
+        );
+
+        let mut d = StatusDetector::new("claude");
+        let _ = d.feed(b"3.\x1b[1CNo,\x1b[1Cand\x1b[1Ctell\x1b[1CClaude");
+        assert_eq!(d.current(), TaskStatus::WaitingInput);
+
+        let mut d2 = StatusDetector::new("claude");
+        let _ = d2.feed(b"No,\x1b[10;5Hand\x1b[10;9Htell\x1b[10;14HClaude");
+        assert_eq!(d2.current(), TaskStatus::WaitingInput);
+    }
+
+    /// P2-1 + P2-2 + P3: OSC 7 反斜杠盘符、OSC 9;9、OSC 633;P;Cwd= 反转义、pick_rules Windows 后缀
+    #[test]
+    fn windows_osc7_osc9_9_osc633_unescape_and_pick_rules() {
+        // P3: pick_rules 剥离 .exe/.cmd/.bat/.ps1
+        assert!(pick_rules(r"C:\Users\alice\.local\bin\claude.exe").is_some());
+        assert!(pick_rules(r"C:\Users\alice\AppData\Roaming\npm\CODEX.CMD").is_some());
+        assert!(pick_rules(r#""C:\Tools\aider.bat""#).is_some());
+        assert!(pick_rules(r"C:\Users\alice\AppData\Roaming\npm\claude.ps1").is_some());
+
+        // P2-1: OSC 7 反斜杠 Windows 盘符 URI
+        let mut d = StatusDetector::new("zsh");
+        let _ = d.feed(b"\x1b]7;file://localhost/C:\\Users\\alice\\proj\x07");
+        assert_eq!(d.current_cwd(), Some(r"C:\Users\alice\proj"));
+
+        // P2-2: Windows Terminal 原生 OSC 9;9;<path>(含跨 chunk 与非法载荷拒绝)
+        let _ = d.feed(b"\x1b]9;9;C:\\Users\\John Doe\\repo\x07");
+        assert_eq!(d.current_cwd(), Some(r"C:\Users\John Doe\repo"));
+
+        let _ = d.feed(b"\x1b]9;");
+        let _ = d.feed(b"9;D:\\work\\split\x1b\\");
+        assert_eq!(d.current_cwd(), Some(r"D:\work\split"));
+
+        for bad in [
+            b"\x1b]9;9;\x07".as_slice(),
+            b"\x1b]9;9;C:\\bad\x00path\x07",
+            b"\x1b]9;9;\xff\xfe\x07",
+        ] {
+            let _ = d.feed(bad);
+            assert_eq!(
+                d.current_cwd(),
+                Some(r"D:\work\split"),
+                "invalid OSC 9;9 must be ignored"
+            );
+        }
+
+        // P2-2: OSC 633;P;Cwd= 反转义 `\\` 与 `\xHH`, 且保留未转义普通 Windows 路径
+        let _ = d.feed(b"\x1b]633;P;Cwd=C:\\\\Users\\\\alice\\\\a\\x3bb\x1b\\");
+        assert_eq!(d.current_cwd(), Some(r"C:\Users\alice\a;b"));
+
+        let _ = d.feed(b"\x1b]633;P;Cwd=C:\\Users\\alice\\xenon\x07");
+        assert_eq!(d.current_cwd(), Some(r"C:\Users\alice\xenon"));
+
+        let _ = d.feed(b"\x1b]633;P;Cwd=/Users/\\xE4\\xB8\\xAD\\xE6\\x96\\x87\x07");
+        assert_eq!(d.current_cwd(), Some("/Users/中文"));
+
+        // NUL 与非法 UTF-8 反转义必须被拒绝
+        let _ = d.feed(b"\x1b]633;P;Cwd=bad\\x00path\x07");
+        assert_eq!(d.current_cwd(), Some("/Users/中文"));
+        let _ = d.feed(b"\x1b]633;P;Cwd=bad\\xFF\\xFE\x07");
+        assert_eq!(d.current_cwd(), Some("/Users/中文"));
     }
 }

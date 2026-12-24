@@ -163,6 +163,28 @@ fn default_clipboard_images_dir() -> Result<PathBuf, ConfigError> {
     Ok(config_dir()?.join("clipboard-images"))
 }
 
+/// 跨平台 canonicalize:Windows 下借助 `dunce::canonicalize` 自动剥离普通盘符路径(< 260 字符)
+/// 的 `\\?\` verbatim 前缀,避免污染 Git for Windows / `gh` / `ShellExecuteExW` / PTY 粘贴路径。
+pub fn canonicalize_clean(path: &Path) -> std::io::Result<PathBuf> {
+    dunce::canonicalize(path)
+}
+
+/// 剥离本地盘符的 Windows verbatim 前缀(`\\?\C:\...` → `C:\...`),不触碰 UNC(`\\?\UNC\...`)、
+/// 设备路径(`\\.\...`)或普通路径。供 sysinfo/配置等可能透出 `\\?\` 的路径入口统一净化。
+pub fn strip_verbatim_drive(path: &str) -> String {
+    let b = path.as_bytes();
+    if b.len() >= 6
+        && path.starts_with(r"\\?\")
+        && b[4].is_ascii_alphabetic()
+        && b[5] == b':'
+        && (b.len() == 6 || b[6] == b'\\' || b[6] == b'/')
+    {
+        path[4..].to_string()
+    } else {
+        path.to_string()
+    }
+}
+
 /// 判断路径字符串是否为 Windows UNC(`\\server\share` / `//server/share`)或设备命名空间
 /// (`\\.\...` / `\\?\...` / `Prefix::UNC` / `Prefix::VerbatimUNC` / `Prefix::DeviceNS`)。
 /// 必须在 `canonicalize` / `symlink_metadata` 之前调用,防止 Windows 触发 SMB 外连 NTLM 认证或设备访问。
@@ -207,12 +229,12 @@ fn validate_clipboard_images_dir(candidate: PathBuf) -> Result<PathBuf, ConfigEr
 
     let mut allowed: Vec<PathBuf> = Vec::new();
     if let Some(home) = dirs::home_dir() {
-        if let Ok(c) = home.canonicalize() {
+        if let Ok(c) = canonicalize_clean(&home) {
             allowed.push(c);
         }
     }
     if let Ok(cfg) = config_dir() {
-        if let Ok(c) = cfg.canonicalize() {
+        if let Ok(c) = canonicalize_clean(&cfg) {
             allowed.push(c);
         }
     }
@@ -236,7 +258,7 @@ fn validate_clipboard_images_dir(candidate: PathBuf) -> Result<PathBuf, ConfigEr
             }
         }
     }
-    let canon_base = existing.canonicalize().map_err(ConfigError::Io)?;
+    let canon_base = canonicalize_clean(existing).map_err(ConfigError::Io)?;
     let suffix = candidate
         .strip_prefix(existing)
         .map_err(|_| ConfigError::Invalid("clipboard_images.dir strip_prefix failed".into()))?;
@@ -317,7 +339,7 @@ pub fn is_safe_clipboard_cache_dir(dir: &Path) -> bool {
         if dir == default_dir {
             return true;
         }
-        if let (Ok(a), Ok(b)) = (dir.canonicalize(), default_dir.canonicalize()) {
+        if let (Ok(a), Ok(b)) = (canonicalize_clean(dir), canonicalize_clean(&default_dir)) {
             if a == b {
                 return true;
             }
@@ -439,14 +461,14 @@ fn evict_clipboard_images(
                 count = count.saturating_sub(1);
             }
             Err(e) => {
-                // 淘汰受阻:best-effort 软配额,记录当前/目标差距便于诊断。
+                // 淘汰受阻(如 Windows 单文件被占用):跳过当前文件继续尝试淘汰其它旧图。
                 tracing::warn!(
                     path = ?p,
                     err = %e,
                     count, max_count, total, incoming_bytes, max_bytes,
-                    "clipboard-image evict failed; caps may be temporarily exceeded",
+                    "clipboard-image evict failed; skipping locked file and continuing",
                 );
-                break;
+                continue;
             }
         }
     }
@@ -568,29 +590,45 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
 
     #[cfg(target_os = "windows")]
     {
-        // Windows path
-        for attempt in 0..3 {
-            let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-            tmp.write_all(bytes)?;
-            tmp.as_file().sync_all()?;
+        // 只写一次临时文件 + fsync,persist 失败时保留 e.file 并按 25/50/100/200ms 递增退避重试,
+        // 避免反复建新临时文件持续触发 Defender / OneDrive 扫描锁。
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        tmp.write_all(bytes)?;
+        tmp.as_file().sync_all()?;
+        for (attempt, delay_ms) in [25u64, 50, 100, 200].iter().enumerate() {
             match tmp.persist(path) {
                 Ok(_) => return Ok(()),
                 Err(e) => {
                     tracing::warn!(
                         attempt,
+                        delay_ms,
                         err = %e.error,
                         "atomic rename failed (likely OneDrive / AV / locked), retrying"
                     );
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                    // tmp 自动 drop 清理
+                    tmp = e.file;
+                    std::thread::sleep(Duration::from_millis(*delay_ms));
                 }
             }
         }
-        // Fallback: truncate + write(非原子,极端场景)
-        tracing::warn!(
-            ?path,
-            "atomic rename retries exhausted, falling back to truncate+write"
-        );
+        match tmp.persist(path) {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                tracing::warn!(
+                    ?path,
+                    err = %e.error,
+                    "atomic rename retries exhausted, falling back to truncate+write"
+                );
+                // drop(e.file) 自动清理临时文件
+            }
+        }
+        // Fallback 前校验目标不是符号链接,防止 File::create 跟随 symlink 覆写越界目标。
+        if let Ok(md) = std::fs::symlink_metadata(path) {
+            if md.file_type().is_symlink() {
+                return Err(ConfigError::Invalid(format!(
+                    "refusing to overwrite symlink in atomic_write fallback: {path:?}"
+                )));
+            }
+        }
         let mut f = std::fs::File::create(path)?;
         f.write_all(bytes)?;
         f.sync_all()?;
@@ -664,7 +702,11 @@ pub fn load_all_themes() -> Vec<Theme> {
         if let Ok(rd) = std::fs::read_dir(&dir) {
             for ent in rd.flatten() {
                 let p = ent.path();
-                if p.extension().and_then(|e| e.to_str()) != Some("toml") {
+                if !p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
+                {
                     continue;
                 }
                 match std::fs::read_to_string(&p) {
@@ -703,7 +745,9 @@ pub fn get_theme(id: &str) -> Theme {
 /// 只有 `*.toml` 才算配置变更:config 目录里还有 tasks.json / scrollback.json
 /// 以及 atomic_write 的临时文件,这些由 VibeTerm 自己频繁写入,不过滤会自触发 config_changed 回环。
 fn is_config_toml(path: &Path) -> bool {
-    path.extension().is_some_and(|e| e == "toml")
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
 }
 
 pub struct ConfigWatcher {
@@ -791,10 +835,30 @@ mod tests {
     #[test]
     fn watcher_only_reacts_to_toml() {
         assert!(is_config_toml(Path::new("/cfg/config.toml")));
-        assert!(is_config_toml(Path::new("/cfg/statusline.toml")));
-        assert!(!is_config_toml(Path::new("/cfg/tasks.json")));
+        assert!(is_config_toml(Path::new("/cfg/statusline.TOML")));
+        assert!(is_config_toml(Path::new("/cfg/Env.Toml")));
         assert!(!is_config_toml(Path::new("/cfg/tasks.json")));
         assert!(!is_config_toml(Path::new("/cfg/.tmpAbC123")));
+    }
+
+    #[test]
+    fn strip_verbatim_drive_handles_local_unc_and_device() {
+        assert_eq!(
+            strip_verbatim_drive(r"\\?\C:\Users\Alice\proj"),
+            r"C:\Users\Alice\proj"
+        );
+        assert_eq!(strip_verbatim_drive(r"\\?\d:\"), r"d:\");
+        assert_eq!(strip_verbatim_drive(r"\\?\C:"), "C:");
+        // UNC / 设备路径必须原样保留,由后续安全门拒绝
+        assert_eq!(
+            strip_verbatim_drive(r"\\?\UNC\server\share"),
+            r"\\?\UNC\server\share"
+        );
+        assert_eq!(
+            strip_verbatim_drive(r"\\.\PhysicalDrive0"),
+            r"\\.\PhysicalDrive0"
+        );
+        assert_eq!(strip_verbatim_drive("/Users/demo/proj"), "/Users/demo/proj");
     }
 
     #[test]

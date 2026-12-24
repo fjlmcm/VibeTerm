@@ -103,8 +103,8 @@ fn default_non_macos_bindings() -> Vec<KeybindingEntry> {
         bind("next_task", "Ctrl+Shift+]"),
         bind("prev_task", "Ctrl+Shift+["),
         bind("split_horizontal", "Ctrl+Shift+D"),
-        bind("split_vertical", "Ctrl+Alt+D"),
-        bind("close_split", "Ctrl+Alt+W"),
+        bind("split_vertical", "Alt+Shift+D"),
+        bind("close_split", "Alt+Shift+W"),
         bind("font_size_up", "Mod+="),
         bind("font_size_down", "Mod+-"),
         bind("font_size_reset", "Mod+0"),
@@ -116,7 +116,7 @@ fn default_non_macos_bindings() -> Vec<KeybindingEntry> {
 }
 
 impl Default for KeybindingsFile {
-    /// 平台感知默认键位:macOS 用 Cmd(Mod),Windows/Linux 用 Ctrl+Shift / Ctrl+Alt 避开 shell 控制符。
+    /// 平台感知默认键位:macOS 用 Cmd(Mod),Windows/Linux 用 Ctrl+Shift / Alt+Shift 避开 shell 控制符与 AltGr。
     fn default() -> Self {
         #[cfg(target_os = "macos")]
         let bindings = default_macos_bindings();
@@ -149,10 +149,15 @@ mod tests {
         assert_eq!(find("next_task"), Some("Ctrl+Shift+]"));
         assert_eq!(find("prev_task"), Some("Ctrl+Shift+["));
         assert_eq!(find("split_horizontal"), Some("Ctrl+Shift+D"));
-        assert_eq!(find("split_vertical"), Some("Ctrl+Alt+D"));
-        assert_eq!(find("close_split"), Some("Ctrl+Alt+W"));
+        assert_eq!(find("split_vertical"), Some("Alt+Shift+D"));
+        assert_eq!(find("close_split"), Some("Alt+Shift+W"));
         assert_eq!(find("find_in_terminal"), Some("Ctrl+Shift+F"));
         assert_eq!(find("prompt_picker"), Some("DoubleTap+Mod"));
+        // 避免 Ctrl+Alt+<letter> 在 Windows 欧洲/国际键盘上撞 AltGr
+        assert!(
+            bindings.iter().all(|b| !b.keys.starts_with("Ctrl+Alt+")),
+            "non-macOS default keybindings must not use Ctrl+Alt (AltGr collision)"
+        );
         // 核对命令集合与 macOS 完全一致
         let mac_cmds: Vec<_> = default_macos_bindings()
             .into_iter()

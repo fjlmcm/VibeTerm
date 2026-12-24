@@ -6,7 +6,9 @@
 use std::sync::Mutex;
 
 use vibeterm_ipc::SplitNode;
-use vibeterm_tasks::{load, save, TaskSnapshot, TasksError, TasksFile};
+#[cfg(unix)]
+use vibeterm_tasks::TasksError;
+use vibeterm_tasks::{load, save, TaskSnapshot, TasksFile};
 
 fn default_tree() -> SplitNode {
     SplitNode::Leaf { slot_id: 0 }

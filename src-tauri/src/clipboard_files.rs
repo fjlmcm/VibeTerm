@@ -2,7 +2,8 @@
 //!
 //! 思路借鉴 references/wezterm/window/src/os/macos/clipboard.rs:21-31。
 //! macOS 平台:`NSPasteboard.readObjectsForClasses([NSURL])` 取文件 URL 转 path;
-//! 其他平台暂返回空(后续可补 Wayland / Win32)。
+//! Windows 平台:`arboard` 读 Explorer `Ctrl+C` 写入的 `CF_HDROP` 文件列表;
+//! 其他平台暂返回空。
 
 /// 读剪贴板里的文件绝对路径列表。空列表表示剪贴板里没有文件 URL。
 pub fn read_clipboard_files() -> Vec<String> {
@@ -10,9 +11,29 @@ pub fn read_clipboard_files() -> Vec<String> {
     {
         macos::read()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows::read()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         Vec::new()
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod windows {
+    pub fn read() -> Vec<String> {
+        let Ok(mut clip) = arboard::Clipboard::new() else {
+            return Vec::new();
+        };
+        let Ok(paths) = clip.get().file_list() else {
+            return Vec::new();
+        };
+        paths
+            .into_iter()
+            .map(|p| vibeterm_config::strip_verbatim_drive(&p.to_string_lossy()))
+            .collect()
     }
 }
 

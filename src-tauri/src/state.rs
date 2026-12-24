@@ -154,13 +154,13 @@ pub(crate) fn current_focused_window(app: &AppHandle) -> Option<String> {
 /// 展开 cwd 字符串里的 `~` 和 `$VAR` / `${VAR}`,验证目录存在;
 /// 路径不存在或无法 stat 时 fallback home(dirs::home_dir,Windows 无 $HOME)。
 pub(crate) fn expand_and_validate_cwd(input: &str) -> String {
-    let expanded = expand_path_str(input);
+    let expanded = vibeterm_config::strip_verbatim_drive(&expand_path_str(input));
     if std::path::Path::new(&expanded).is_dir() {
         expanded
     } else {
         tracing::warn!(input, expanded, "cwd not a directory, falling back to home");
         dirs::home_dir()
-            .map(|p| p.to_string_lossy().into_owned())
+            .map(|p| vibeterm_config::strip_verbatim_drive(&p.to_string_lossy()))
             .unwrap_or_else(|| ".".into())
     }
 }

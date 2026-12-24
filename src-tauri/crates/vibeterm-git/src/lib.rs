@@ -411,8 +411,19 @@ async fn run_git(cwd: &Path, args: &[&str]) -> Result<String, GitError> {
     run_git_impl(cwd, args, false).await
 }
 
+fn apply_no_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        // CREATE_NO_WINDOW: 防止 Windows GUI 进程后台跑 git 时闪烁控制台黑框。
+        cmd.creation_flags(0x0800_0000);
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
+
 async fn run_git_impl(cwd: &Path, args: &[&str], read_only: bool) -> Result<String, GitError> {
     let mut cmd = Command::new("git");
+    apply_no_window(&mut cmd);
     if read_only {
         cmd.arg("--no-optional-locks");
     }
@@ -500,7 +511,9 @@ async fn run_git_bounded(
     args: &[&str],
     max_bytes: usize,
 ) -> Result<(String, bool), GitError> {
-    let mut child = Command::new("git")
+    let mut cmd = Command::new("git");
+    apply_no_window(&mut cmd);
+    let mut child = cmd
         .args(["--no-optional-locks", "-c", "core.fsmonitor=false"])
         .args(args)
         .current_dir(cwd)

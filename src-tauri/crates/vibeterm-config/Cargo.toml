@@ -13,6 +13,7 @@ tracing   = { workspace = true }
 thiserror = { workspace = true }
 toml      = "0.8"
 dirs      = "5"
+dunce     = "1"
 notify    = "6"
 tempfile  = "3"
 

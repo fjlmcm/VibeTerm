@@ -9,8 +9,7 @@ use vibeterm_status::StatusDetector;
 
 use crate::{
     emit_tasks_changed, maybe_persistent_remind, notify_status_transition, now_ms,
-    poll_agent_turn_for_terminal, refresh_dock_badge, terminal_cwd_for, validated_worktree_path,
-    AppState,
+    poll_agent_turn_for_terminal, refresh_dock_badge, validated_worktree_path, AppState,
 };
 
 pub(crate) fn start_background_tasks(app: &tauri::AppHandle) {
@@ -99,14 +98,15 @@ pub(crate) fn start_background_tasks(app: &tauri::AppHandle) {
                 // **per-terminal**:一个 task 可分屏多个 agent,逐终端独立识别 + 独立完成检测,
                 // 不再只认第一个 agent(否则后开的 agent 完成检测不到 → 不通知 + 答完误判黄圈)。
                 // stall 也只对真跑 agent 的终端开(辅助 idle shell 不开,见下方)。
-                let mut agent_per_term: Vec<(TerminalId, Option<String>)> = Vec::new();
+                let mut agent_per_term: Vec<(TerminalId, Option<String>, Option<u32>)> = Vec::new();
                 for term_id in &term_ids {
-                    let kind = state
+                    let detected = state
                         .terminals
                         .pid_of(*term_id)
-                        .and_then(|pid| procs.detect_agent_for_shell(pid))
-                        .map(|k| k.as_str().to_string());
-                    agent_per_term.push((*term_id, kind.clone()));
+                        .and_then(|pid| procs.detect_agent_pid_for_shell(pid));
+                    let kind = detected.map(|(k, _)| k.as_str().to_string());
+                    let agent_pid = detected.map(|(_, pid)| pid);
+                    agent_per_term.push((*term_id, kind.clone(), agent_pid));
                     // per-terminal 写入该终端的 agent kind。
                     if let Ok(true) = state.tasks.set_agent_kind(task_id, *term_id, kind) {
                         any_changed = true;
@@ -114,18 +114,16 @@ pub(crate) fn start_background_tasks(app: &tauri::AppHandle) {
                 }
                 // 兜底完成检测:逐 agent 终端,用**该终端自己的 cwd**主动读 transcript 完成态。
                 // (watcher 不可靠 + 不知 per-terminal 归属;这里 task_id + term_id + cwd 都精确。)
-                for (term_id, kind) in &agent_per_term {
+                for (term_id, kind, agent_pid) in &agent_per_term {
                     if let Some(kind) = kind {
-                        if let Some(cwd) = terminal_cwd_for(&state, *term_id) {
-                            poll_agent_turn_for_terminal(
-                                &app_for_agent,
-                                &state,
-                                task_id,
-                                *term_id,
-                                kind,
-                                &cwd,
-                            );
-                        }
+                        poll_agent_turn_for_terminal(
+                            &app_for_agent,
+                            &state,
+                            task_id,
+                            *term_id,
+                            kind,
+                            *agent_pid,
+                        );
                     }
                 }
                 // 按 per-terminal 嗅探到的 agent kind:
@@ -140,7 +138,7 @@ pub(crate) fn start_background_tasks(app: &tauri::AppHandle) {
                 )> = match state.status_detectors.lock() {
                     Ok(m) => agent_per_term
                         .iter()
-                        .filter_map(|(tid, kind)| {
+                        .filter_map(|(tid, kind, _)| {
                             m.get(tid).map(|d| (*tid, kind.clone(), d.clone()))
                         })
                         .collect(),

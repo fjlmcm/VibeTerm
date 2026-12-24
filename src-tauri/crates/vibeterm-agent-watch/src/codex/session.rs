@@ -497,7 +497,17 @@ fn rollout_cwd(path: &Path) -> Option<String> {
 }
 
 fn normalize_cwd_str(p: &str) -> String {
-    let mut s = p.trim();
+    let trimmed = p.trim();
+    let owned: String;
+    let mut s = if trimmed.len() >= 8 && trimmed.as_bytes()[..8].eq_ignore_ascii_case(br"\\?\UNC\")
+    {
+        owned = format!(r"\\{}", &trimmed[8..]);
+        owned.as_str()
+    } else if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+        rest
+    } else {
+        trimmed
+    };
     while s.len() > 1 && (s.ends_with('/') || s.ends_with('\\')) {
         if s.len() == 3 && s.as_bytes()[1] == b':' {
             break;
@@ -522,6 +532,9 @@ fn cwds_match(a: &str, b: &str) -> bool {
     }
     if na == nb {
         return true;
+    }
+    if crate::is_unc_or_device_path(a) || crate::is_unc_or_device_path(b) {
+        return false;
     }
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         (Ok(ca), Ok(cb)) => ca == cb,
@@ -876,5 +889,51 @@ not json
         assert_eq!(snap.primary_limit.as_ref().unwrap().used_percent, 35.0);
         assert_eq!(snap.secondary_limit.as_ref().unwrap().used_percent, 10.0);
         assert_eq!(snap.plan_type.as_deref(), Some("pro"));
+    }
+
+    #[test]
+    fn normalize_cwd_strips_extended_prefixes_and_cwds_match_rejects_unc() {
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                normalize_cwd_str(r"\\?\C:\Users\Alice\proj\"),
+                r"c:\users\alice\proj"
+            );
+            assert_eq!(
+                normalize_cwd_str(r"\\?\UNC\Server\Share\proj\"),
+                r"\\server\share\proj"
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                normalize_cwd_str(r"\\?\C:\Users\Alice\proj\"),
+                r"C:\Users\Alice\proj"
+            );
+            assert_eq!(
+                normalize_cwd_str(r"\\?\UNC\Server\Share\proj\"),
+                r"\\Server\Share\proj"
+            );
+        }
+        assert!(cwds_match(
+            r"\\?\C:\Users\Alice\proj",
+            r"C:\Users\Alice\proj\"
+        ));
+        assert!(!cwds_match(r"\\server\share\a", r"\\server\share\b"));
+        assert!(!cwds_match(
+            r"\\?\UNC\server\share\a",
+            r"C:\Users\Alice\proj"
+        ));
+        assert!(!cwds_match(r"\\.\PhysicalDrive0", r"C:\Users\Alice\proj"));
+
+        // Unix 上对真实目录构造 `//<path>` 双斜杠 UNC 形态, 验证不会回退 canonicalize 误匹配
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let real = dir.path().to_str().unwrap();
+            let unc_like = format!("/{real}");
+            assert!(unc_like.starts_with("//"));
+            assert!(!cwds_match(&unc_like, real));
+        }
     }
 }

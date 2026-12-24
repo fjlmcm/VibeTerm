@@ -36,6 +36,25 @@ where
     })?
 }
 
+/// 打开配置目录(在 Finder / Explorer / 文件管理器中展示)。
+#[tauri::command]
+pub(crate) async fn open_config_dir(window: tauri::WebviewWindow) -> IpcResult<()> {
+    require_main_window(&window)?;
+    tokio::task::spawn_blocking(|| {
+        let dir = vibeterm_config::config_dir().map_err(|e| IpcError::Unknown {
+            trace_id: format!("open_config_dir:dir:{e}"),
+        })?;
+        let dir = vibeterm_config::canonicalize_clean(&dir).unwrap_or(dir);
+        tauri_plugin_opener::open_path(&dir, None::<&str>).map_err(|e| IpcError::Unknown {
+            trace_id: format!("open_config_dir:open:{e}"),
+        })
+    })
+    .await
+    .map_err(|e| IpcError::Unknown {
+        trace_id: format!("open_config_dir:join:{e}"),
+    })?
+}
+
 #[tauri::command]
 pub(crate) async fn get_config() -> IpcResult<Config> {
     tokio::task::spawn_blocking(|| {
@@ -368,7 +387,9 @@ pub(crate) async fn execute_action(
             })?;
             let mut payload = action.command.into_bytes();
             if matches!(action.mode, ActionMode::CurrentTerminal) {
-                payload.push(b'\n');
+                // 使用 \r(CR)而非 \n(LF):POSIX PTY 下 ICRNL 自动转回车,Windows PowerShell/ConPTY 与
+                // raw-mode agent TUI 也均将 \r 识别为提交键。
+                payload.push(b'\r');
             }
             if !payload.is_empty() {
                 let det = state

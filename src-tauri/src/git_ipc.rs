@@ -26,8 +26,8 @@ pub(crate) async fn build_worktree_ref(
 ) -> Result<vibeterm_ipc::WorktreeRef, vibeterm_git::GitError> {
     let st = vibeterm_git::worktree_status(worktree_path).await?;
     Ok(vibeterm_ipc::WorktreeRef {
-        repo_path: repo_path.to_string_lossy().into_owned(),
-        worktree_path: worktree_path.to_string_lossy().into_owned(),
+        repo_path: vibeterm_config::strip_verbatim_drive(&repo_path.to_string_lossy()),
+        worktree_path: vibeterm_config::strip_verbatim_drive(&worktree_path.to_string_lossy()),
         branch: st.branch.clone(),
         head: st.head,
         is_dirty: st.is_dirty,
@@ -98,7 +98,9 @@ pub(crate) async fn git_add_worktree(
     let new = if expanded.is_absolute() {
         expanded
     } else {
-        repo.join(expanded)
+        std::path::PathBuf::from(vibeterm_config::strip_verbatim_drive(
+            &repo.join(expanded).to_string_lossy(),
+        ))
     };
     let entry = vibeterm_git::add_worktree(repo, &new, spec)
         .await
@@ -138,7 +140,7 @@ pub(crate) fn validated_worktree_path(raw: &str) -> Option<std::path::PathBuf> {
         tracing::warn!(path = raw, "worktree path rejected (UNC/device/NUL)");
         return None;
     }
-    match std::fs::canonicalize(raw) {
+    match vibeterm_config::canonicalize_clean(std::path::Path::new(raw)) {
         Ok(p) => Some(p),
         Err(e) => {
             tracing::warn!(path = raw, err = %e, "worktree path canonicalize failed, skipping");
@@ -160,7 +162,7 @@ pub(crate) fn safe_cwd(cwd: &str) -> Option<std::path::PathBuf> {
         return None;
     }
     let p = std::path::PathBuf::from(cwd);
-    let canon = std::fs::canonicalize(&p).ok()?;
+    let canon = vibeterm_config::canonicalize_clean(&p).ok()?;
     if !canon.is_dir() {
         return None;
     }
@@ -262,6 +264,11 @@ pub(crate) async fn gh_pr_status(
         return Ok(None);
     };
     let mut cmd = tokio::process::Command::new("gh");
+    #[cfg(windows)]
+    {
+        // CREATE_NO_WINDOW: 防止后台刷新 PR 状态时闪烁控制台窗口。
+        cmd.creation_flags(0x0800_0000);
+    }
     cmd.args([
         "pr",
         "view",

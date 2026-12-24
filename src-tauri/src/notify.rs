@@ -138,6 +138,23 @@ pub(crate) fn refresh_dock_badge(app: &AppHandle, tasks: &TaskRegistry) {
     }
 }
 
+/// 完成归属守门判定(供 unpinned claude 换绑/首绑 与 codex 轮询共用):
+///   - 本终端无近期输出 → 拒绝(避免同 cwd 外部 agent 答完误归属)
+///   - 历史上见过标题 braille spinner → 严格要求窗口内见过 spinner(挡键入回显/空闲重绘)
+///   - 从未见过标题 spinner(如 Windows OEM 代码页转码或 tmux 不透传)→ 允许保守降级
+pub(crate) fn should_allow_completion_poll(
+    recent_output: bool,
+    since_last_spinner_ms: Option<u128>,
+) -> bool {
+    if !recent_output {
+        return false;
+    }
+    match since_last_spinner_ms {
+        Some(ms) => ms <= AGENT_COMPLETION_OUTPUT_WINDOW_MS,
+        None => true,
+    }
+}
+
 /// 3s 轮询兜底:对**一个 agent 终端**,用它自己的 cwd 读 transcript 完成态,据此 set_agent_turn_done
 /// 并按需发完成通知。**per-terminal**:一个 task 可分屏多个 agent,逐终端各自检测(task_id+term_id
 /// 已知,无需按 cwd 反查 task)—— 旧逻辑只认第一个 agent,后开的 agent 完成检测不到、不通知、答完误判黄圈。
@@ -149,8 +166,24 @@ pub(crate) fn poll_agent_turn_for_terminal(
     task_id: vibeterm_ipc::TaskId,
     term_id: TerminalId,
     kind: &str,
-    cwd: &str,
+    agent_pid: Option<u32>,
 ) {
+    // Windows 下 PowerShell 的进程 PEB cwd 停留在启动目录,但子进程(claude/codex)会继承
+    // PowerShell 真实的当前 $PWD;故 Windows 优先读 agent 自身内核 cwd,再回退 terminal_cwd_for。
+    #[cfg(target_os = "windows")]
+    let cwd = agent_pid
+        .and_then(crate::kernel_cwd_of)
+        .and_then(crate::sanitize_cwd)
+        .or_else(|| crate::terminal_cwd_for(state, term_id));
+    #[cfg(not(target_os = "windows"))]
+    let cwd = {
+        let _ = agent_pid;
+        crate::terminal_cwd_for(state, term_id)
+    };
+    let Some(cwd) = cwd else {
+        return;
+    };
+    let cwd = cwd.as_str();
     if cwd.is_empty() {
         return;
     }
@@ -163,25 +196,21 @@ pub(crate) fn poll_agent_turn_for_terminal(
         .lock()
         .ok()
         .and_then(|m| m.get(&term_id).cloned());
-    let (recent_output, spinner_recent) = detector
+    let (recent_output, since_last_spinner_ms) = detector
         .as_ref()
         .and_then(|d| {
             d.lock().ok().map(|det| {
                 (
                     det.since_last_chunk_ms() <= AGENT_COMPLETION_OUTPUT_WINDOW_MS,
-                    // 强归属判据:窗口内见过标题 braille spinner = 本终端 agent 真在生成。
-                    // recent_output 会把键入回显 / codex 空闲状态栏重绘也算"有产出",
-                    // 不足以支撑「目录最新会话就是本终端写的」这一换绑/首绑前提。
-                    det.since_last_spinner_ms()
-                        .map(|ms| ms <= AGENT_COMPLETION_OUTPUT_WINDOW_MS)
-                        .unwrap_or(false),
+                    det.since_last_spinner_ms(),
                 )
             })
         })
-        .unwrap_or((false, false));
+        .unwrap_or((false, None));
     if !recent_output {
         return;
     }
+    let allow_unpinned_poll = should_allow_completion_poll(recent_output, since_last_spinner_ms);
     let (done, turn_id) = match kind {
         "claude" => {
             use vibeterm_agent_watch::claude::project as cproj;
@@ -204,11 +233,9 @@ pub(crate) fn poll_agent_turn_for_terminal(
                     cproj::read_for_session(cwd, &sid)
                 }
                 _ => {
-                    // 换绑/首绑要求强判据(窗口内见过 spinner):「本终端此刻在产出 ⇒ 目录最新
-                    // 会话是它写的」在产出只是回显时不成立——同 cwd 外部 claude 答完会被错绑进来,
-                    // 此后每次键入回显都持续误归属。无 spinner 则跳过本轮,保持现有 pin 不动。
-                    // 代价:标题不透传的环境(tmux 默认)换绑保守延迟到下一次真生成。
-                    if !spinner_recent {
+                    // 换绑/首绑在标题 spinner 可用时要求窗口内见过 spinner,防止键入回显误绑外部会话;
+                    // 若本终端从未见过 spinner(如 Windows OEM 代码页转码/tmux),允许保守降级。
+                    if !allow_unpinned_poll {
                         return;
                     }
                     let newest = cproj::read_for_cwd(cwd);
@@ -228,10 +255,8 @@ pub(crate) fn poll_agent_turn_for_terminal(
         }
         "codex" => {
             // codex rollout 按日期平铺、`read_for_cwd` 按文件内 session_meta.cwd **精确**匹配,
-            // 不存在 claude 那种"cwd 有损编码把别项目并进同目录"的跨项目漏判。无 session 绑定,
-            // 归属全靠守门——但 codex 空闲时底部状态栏持续重绘,recent_output 恒 true 形同虚设,
-            // 同 cwd 外部 codex 的完成会被误归属;故要求强判据(窗口内见过 spinner)。
-            if !spinner_recent {
+            // 归属守门优先用 spinner;若标题 spinner 不可用(从未见过),允许在 recent_output 守门下保守轮询。
+            if !allow_unpinned_poll {
                 return;
             }
             let Some(snap) = vibeterm_agent_watch::codex::session::read_for_cwd(cwd) else {
@@ -395,7 +420,7 @@ pub(crate) fn is_bundled_sound(app: &AppHandle, name: &str) -> bool {
     let Ok(res_dir) = app.path().resource_dir() else {
         return false;
     };
-    resolve_sound_in_dir(&res_dir.join("resources/sounds"), name, "mp3").is_some()
+    resolve_sound_in_dir(&res_dir.join("resources").join("sounds"), name, "mp3").is_some()
 }
 
 /// 在聚合状态跃迁时弹系统通知。
@@ -552,41 +577,100 @@ pub(crate) fn send_notification(
 pub(crate) static AUDIO_TX: std::sync::OnceLock<std::sync::mpsc::SyncSender<std::path::PathBuf>> =
     std::sync::OnceLock::new();
 
+/// Windows Toast 通知在 dev 或无快捷方式启动时依赖注册表
+/// `HKCU\Software\Classes\AppUserModelId\com.vibeterm.desktop` 下的 `DisplayName`。
+/// 启动时幂等写入,失败静默忽略。
+#[cfg(target_os = "windows")]
+pub(crate) fn register_windows_aumid() {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,
+        REG_OPTION_NON_VOLATILE, REG_SZ,
+    };
+
+    let subkey: Vec<u16> = OsStr::new(r"Software\Classes\AppUserModelId\com.vibeterm.desktop")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let value_name: Vec<u16> = OsStr::new("DisplayName")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let value_data: Vec<u16> = OsStr::new("VibeTerm")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let byte_len = (value_data.len() * std::mem::size_of::<u16>()) as u32;
+
+    let mut hkey: HKEY = std::ptr::null_mut();
+    // SAFETY: 宽字符串以 NUL 结尾,hkey 为有效栈上输出指针且随后由 RegCloseKey 释放。
+    let status = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            std::ptr::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            std::ptr::null(),
+            &mut hkey,
+            std::ptr::null_mut(),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        tracing::debug!(status, "register_windows_aumid: RegCreateKeyExW failed");
+        return;
+    }
+    // SAFETY: hkey 具备 KEY_SET_VALUE 权限;value_data 含结尾 NUL,byte_len 为精确字节数。
+    let set_status = unsafe {
+        RegSetValueExW(
+            hkey,
+            value_name.as_ptr(),
+            0,
+            REG_SZ,
+            value_data.as_ptr().cast::<u8>(),
+            byte_len,
+        )
+    };
+    if set_status != ERROR_SUCCESS {
+        tracing::debug!(set_status, "register_windows_aumid: RegSetValueExW failed");
+    }
+    // SAFETY: hkey 由本函数成功打开。
+    unsafe {
+        RegCloseKey(hkey);
+    }
+}
+
 /// 启动常驻音频线程(持有 rodio OutputStream)。app 启动时调用一次。
 /// 启动期若无音频设备不永久退出线程,而是在后续收到播放请求时惰性重试初始化。
+/// Windows WASAPI 每次播放按需打开并立即释放 OutputStream,避免耳机插拔/设备切换后
+/// 钉死在失效的 IMMDevice 上;同时用 16s 硬超时轮询替代无界 sleep_until_end。
 pub(crate) fn init_audio_thread() {
     const AUDIO_QUEUE_CAP: usize = 4;
+    const PLAYBACK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(16);
     let (tx, rx) = std::sync::mpsc::sync_channel::<std::path::PathBuf>(AUDIO_QUEUE_CAP);
     let spawned = std::thread::Builder::new()
         .name("vibeterm-audio".into())
         .spawn(move || {
             let mut output: Option<(rodio::OutputStream, rodio::OutputStreamHandle)> =
-                match rodio::OutputStream::try_default() {
-                    Ok(s) => {
-                        tracing::info!("audio: OutputStream 就绪(常驻)");
-                        Some(s)
-                    }
-                    Err(e) => {
-                        tracing::warn!(err = %e, "audio: 启动时无默认输出设备,将在播放时重试");
-                        None
-                    }
-                };
-            // _stream 在本线程常驻 alive。串行播放:每条通知开一个 Sink,append 后
-            // sleep_until_end 同步播到完再释放 —— 不用 detach(detach 连续播放常哑)。
-            while let Ok(path) = rx.recv() {
-                tracing::info!(path = %path.display(), "audio: 收到播放请求");
-                if output.is_none() {
+                if cfg!(target_os = "windows") {
+                    None
+                } else {
                     match rodio::OutputStream::try_default() {
                         Ok(s) => {
-                            tracing::info!("audio: OutputStream 延迟初始化就绪");
-                            output = Some(s);
+                            tracing::info!("audio: OutputStream 就绪(常驻)");
+                            Some(s)
                         }
                         Err(e) => {
-                            tracing::warn!(err = %e, "audio: 无默认输出设备,跳过本次播放");
-                            continue;
+                            tracing::warn!(err = %e, "audio: 启动时无默认输出设备,将在播放时重试");
+                            None
                         }
                     }
-                }
+                };
+            while let Ok(path) = rx.recv() {
+                tracing::info!(path = %path.display(), "audio: 收到播放请求");
                 let src = match std::fs::File::open(&path) {
                     Ok(f) => {
                         let meta_ok = f
@@ -613,6 +697,18 @@ pub(crate) fn init_audio_thread() {
                         continue;
                     }
                 };
+                if output.is_none() {
+                    match rodio::OutputStream::try_default() {
+                        Ok(s) => {
+                            tracing::info!("audio: OutputStream 初始化就绪");
+                            output = Some(s);
+                        }
+                        Err(e) => {
+                            tracing::warn!(err = %e, "audio: 无默认输出设备,跳过本次播放");
+                            continue;
+                        }
+                    }
+                }
                 let sink_res = output.as_ref().map(|(_, h)| rodio::Sink::try_new(h));
                 match sink_res {
                     Some(Ok(sink)) => {
@@ -620,14 +716,28 @@ pub(crate) fn init_audio_thread() {
                         // 硬上限 15s:防止超长或恶意构造的音频占死常驻串行音频线程。
                         sink.append(src.take_duration(std::time::Duration::from_secs(15)));
                         tracing::info!("audio: 开始播放(Sink)");
-                        sink.sleep_until_end(); // 同步播到完,本线程串行
-                        tracing::info!("audio: 播放结束");
+                        let start = std::time::Instant::now();
+                        while !sink.empty() && start.elapsed() < PLAYBACK_DEADLINE {
+                            std::thread::sleep(std::time::Duration::from_millis(25));
+                        }
+                        let timed_out = !sink.empty();
+                        drop(sink);
+                        if timed_out {
+                            tracing::warn!("audio: 播放超时(音频设备可能已断开),重置 OutputStream");
+                            output = None;
+                        } else {
+                            tracing::info!("audio: 播放结束");
+                        }
                     }
                     Some(Err(e)) => {
                         tracing::warn!(err = %e, "audio: Sink 创建失败,重置 OutputStream 待下次重试");
                         output = None;
                     }
                     None => {}
+                }
+                // Windows WASAPI:每次通知播完即释放 OutputStream,确保下次命中最新默认音频设备。
+                if cfg!(target_os = "windows") {
+                    output = None;
                 }
             }
             tracing::warn!("audio: 播放线程退出(channel 关闭)");
@@ -810,9 +920,9 @@ pub(crate) fn resolve_sound_in_dir(
     if !is_safe_sound_name(stem) {
         return None;
     }
-    let dir_canon = std::fs::canonicalize(dir).ok()?;
+    let dir_canon = vibeterm_config::canonicalize_clean(dir).ok()?;
     let candidate = dir_canon.join(format!("{stem}.{ext}"));
-    let canon = std::fs::canonicalize(&candidate).ok()?;
+    let canon = vibeterm_config::canonicalize_clean(&candidate).ok()?;
     if canon.is_file() && canon.starts_with(&dir_canon) {
         Some(canon)
     } else {
@@ -826,7 +936,7 @@ pub(crate) fn resolve_user_sound_path(
     raw_path: &std::path::Path,
     home_dir: Option<&std::path::Path>,
 ) -> Option<std::path::PathBuf> {
-    let canon = match std::fs::canonicalize(raw_path) {
+    let canon = match vibeterm_config::canonicalize_clean(raw_path) {
         Ok(c) => c,
         Err(e) => {
             tracing::warn!(path = %raw_path.display(), err = %e, "notify sound canonicalize failed");
@@ -842,7 +952,7 @@ pub(crate) fn resolve_user_sound_path(
     }
     // HOME 也 canonicalize,避免 /var → /private/var 等符号链接导致合法路径被误拒。
     let home_ok = home_dir.and_then(|h| {
-        let home_canon = std::fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf());
+        let home_canon = vibeterm_config::canonicalize_clean(h).unwrap_or_else(|_| h.to_path_buf());
         canon.starts_with(&home_canon).then_some(())
     });
     if home_ok.is_some() {
@@ -876,7 +986,7 @@ pub(crate) fn resolve_sound_to_path(app: &AppHandle, sound: &str) -> Option<std:
     }
     // 自带:打包资源里 resources/sounds/<id>.mp3
     if let Ok(res_dir) = app.path().resource_dir() {
-        if let Some(p) = resolve_sound_in_dir(&res_dir.join("resources/sounds"), s, "mp3") {
+        if let Some(p) = resolve_sound_in_dir(&res_dir.join("resources").join("sounds"), s, "mp3") {
             return Some(p);
         }
     }
@@ -1012,7 +1122,7 @@ pub(crate) async fn list_builtin_sounds(
         let Ok(res_dir) = app.path().resource_dir() else {
             return Vec::new();
         };
-        let path = res_dir.join("resources/sounds/sounds.json");
+        let path = res_dir.join("resources").join("sounds").join("sounds.json");
         let Ok(s) = std::fs::read_to_string(&path) else {
             tracing::debug!(?path, "sounds.json not found");
             return Vec::new();
@@ -1208,5 +1318,22 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn completion_poll_allows_fallback_when_spinner_unavailable() {
+        assert!(!should_allow_completion_poll(false, None));
+        assert!(!should_allow_completion_poll(false, Some(100)));
+        // 从未见过标题 spinner(Windows OEM 转码 / tmux)且近期有输出 → 允许保守降级
+        assert!(should_allow_completion_poll(true, None));
+        // 见过 spinner → 严格要求窗口内见过 spinner
+        assert!(should_allow_completion_poll(
+            true,
+            Some(AGENT_COMPLETION_OUTPUT_WINDOW_MS)
+        ));
+        assert!(!should_allow_completion_poll(
+            true,
+            Some(AGENT_COMPLETION_OUTPUT_WINDOW_MS + 1)
+        ));
     }
 }
