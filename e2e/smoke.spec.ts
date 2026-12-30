@@ -704,6 +704,53 @@ test.describe("VibeTerm Web Smoke", () => {
     expect(overlaps).toBe(0);
   });
 
+  test("PTY resize:浮窗 attach 挂载即自动同步 PTY 尺寸(无需手动点击聚焦)", async ({ page }) => {
+    await page.setViewportSize({ width: 720, height: 420 });
+    await page.addInitScript(() => {
+      const w = window as MockWindow;
+      w.__ptyResizes__ = [];
+      const internals = w.__TAURI_INTERNALS__!;
+      const orig = internals.invoke;
+      internals.invoke = (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === "list_tasks") {
+          return Promise.resolve([
+            {
+              id: 1,
+              name: "float-sync",
+              cwd: "/tmp/float",
+              status: "running",
+              terminal_ids: [1],
+              location: { kind: "Floating", label: "floating-1" },
+              split_tree: { kind: "leaf", slot_id: 0 },
+              notify_muted: false,
+            },
+          ]);
+        }
+        if (cmd === "spawn_terminal_in_task") {
+          return Promise.resolve({ terminal_id: 1, sink_id: 42 });
+        }
+        if (cmd === "resize_pty") {
+          w.__ptyResizes__!.push([args!.rows as number, args!.cols as number]);
+          return Promise.resolve(null);
+        }
+        return orig(cmd, args);
+      };
+    });
+    await page.goto("/floating.html?taskId=1");
+    await page.locator('[data-terminal-id="1"]').waitFor({ state: "attached", timeout: 10_000 });
+    await expect(async () => {
+      const resizes = await page.evaluate(() => (window as MockWindow).__ptyResizes__!);
+      expect(resizes.length).toBeGreaterThan(0);
+      const [rows, cols] = await page.evaluate(() => {
+        const host = document.querySelector('[data-terminal-id="1"]') as HTMLElement & {
+          __vibeterm_term__: { rows: number; cols: number };
+        };
+        return [host.__vibeterm_term__.rows, host.__vibeterm_term__.cols];
+      });
+      expect(resizes[resizes.length - 1]).toEqual([rows, cols]);
+    }).toPass({ timeout: 5000 });
+  });
+
   test("任务右键菜单:Portal 到 body 且整体留在视口内", async ({ page }) => {
     await page.addInitScript(() => {
       const internals = (window as MockWindow).__TAURI_INTERNALS__!;

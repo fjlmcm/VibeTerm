@@ -412,27 +412,39 @@ export function Terminal(props: TerminalProps) {
       });
   };
 
-  // 瞬态守门:PTY resize 走 120ms trailing debounce,回调时读 xterm **当时**的尺寸。
-  // 布局动画 / 渲染层重建窗口期的中间尺寸不产生 SIGWINCH —— TUI 不会按瞬态宽度
-  // 重绘出永久残迹;只有稳定值才下发。xterm 视图本身仍即时 resize(软折行可逆,
-  // 无持久伤害),被平滑的只有 PTY 侧。也统一承担「断言当前尺寸」语义(onBecameVisible
-  // /聚焦对账调用;后端同尺寸幂等,不会多余 SIGWINCH)。
-  let resizeDebounce: ReturnType<typeof setTimeout> | null = null;
-  const queuePtyResize = () => {
-    if (resizeDebounce !== null) clearTimeout(resizeDebounce);
-    resizeDebounce = setTimeout(() => {
-      resizeDebounce = null;
-      if (disposed || terminalId === null || !term) return;
-      if (term.cols < 20) {
-        console.warn("[terminal] narrow PTY resize", {
-          terminalId,
-          rows: term.rows,
-          cols: term.cols,
-          hostW: hostEl?.offsetWidth,
-        });
-      }
-      sendPtyResize(term.rows, term.cols);
-    }, 120);
+  // xterm ↔ PTY 锁步同步:
+  // 过去把 120ms trailing debounce 放在 fit.fit() **之后**(xterm 0ms 即时改列数,PTY 120ms 后才改),
+  // 导致拖拽侧边栏/窗口期间出现长达数百毫秒的「窄 xterm + 宽 PTY」失同步窗口:内联式 Agent TUI
+  // (Claude Code / Codex / Gemini / Antigravity 等后台任务计时刷新)按旧宽吐行、被窄 xterm 多折行后,
+  // 相对光标上移 ESC[nA] 少算行数,光标下移漂移且内联 TUI 不走全屏清屏而把错位固化。
+  //
+  // 现改为:将防抖前置到 ResizeObserver(scheduleResizeFit,80ms trailing),使瞬态布局抖动与拖拽过程
+  // 中 xterm 与 PTY 始终保持同一旧列宽;一旦 tryFit() 落地修改 xterm 行列,onResize 立即调用
+  // syncPtySize() 同步下发 resizePty(零时间差 + resizeInflight 串行化)。
+  // 同时守卫隐藏视图(offsetWidth/Height <= 0,如主窗在任务弹出浮窗后变 display:none)绝不抢写共享 PTY 尺寸。
+  let resizeFitTimer: ReturnType<typeof setTimeout> | null = null;
+  const RESIZE_SETTLE_MS = 80;
+  let suppressAutoPtySync = false;
+  const scheduleResizeFit = () => {
+    if (resizeFitTimer !== null) clearTimeout(resizeFitTimer);
+    resizeFitTimer = setTimeout(() => {
+      resizeFitTimer = null;
+      if (!disposed) requestAnimationFrame(tryFit);
+    }, RESIZE_SETTLE_MS);
+  };
+
+  const syncPtySize = () => {
+    if (suppressAutoPtySync || disposed || terminalId === null || !term) return;
+    if (!hostEl || hostEl.offsetWidth <= 0 || hostEl.offsetHeight <= 0) return;
+    if (term.cols < 20) {
+      console.warn("[terminal] narrow PTY resize", {
+        terminalId,
+        rows: term.rows,
+        cols: term.cols,
+        hostW: hostEl.offsetWidth,
+      });
+    }
+    sendPtyResize(term.rows, term.cols);
   };
 
   // 聚焦对账:用户点进终端(focusin)或 app 窗口焦点回归时,重新 fit 并断言 PTY 尺寸。
@@ -441,7 +453,7 @@ export function Terminal(props: TerminalProps) {
   const reconcileSize = () => {
     if (disposed || terminalId === null) return;
     tryFit();
-    queuePtyResize();
+    syncPtySize();
   };
   const onWinFocus = () => {
     // 延后 250ms:窗口 focus 同刻触发渲染层整层重建(repairTick),重建窗口期字形
@@ -504,21 +516,24 @@ export function Terminal(props: TerminalProps) {
   // 计算错位,把 banner 等内容重叠进 buffer。返回可见时 fit 是 no-op、app 又按浮窗宽度残留 →
   // 主窗顶部出现重复 banner。
   //
-  // 修法(不碰 reflow —— 用户确认拉伸窗口本身重排是正确的):变可见时先比对 PTY 当前尺寸与本
-  // 视图尺寸;若不一致(= 隐藏期被别的视图改过、buffer 已污染)则清当前屏(ESC[2J + 光标归位,
-  // 保留 scrollback、不 reset 以免丢 app 的 cursor-keys / bracketed-paste 等模式),再 queuePtyResize
-  // 把 PTY 断言回本视图尺寸 → app 收 SIGWINCH 在干净屏上重绘,消除重叠。尺寸一致(普通切任务)
-  // 则跳过清屏,零副作用。
-  // 已知竞态(可接受):隐藏期主窗被拉伸时,tryFit() 触发 xterm onResize → 异步 resizePty,
-  // 与下面的 terminalSize() 读取无顺序保证;读到旧尺寸会误判污染、多清一次屏。后果只是
-  // TUI 多重绘一帧(普通 shell 可能丢可见区几行),概率低且收 SIGWINCH 后即恢复,不加锁串行化。
+  // 修法(不碰 reflow —— 用户确认拉伸窗口本身重排是正确的):变可见时先静默 fit 本视图尺寸
+  // (suppressAutoPtySync 暂停 onResize 自动下发,避免抢在 terminalSize 读取前改写后端尺寸),
+  // 再比对 PTY 当前尺寸与本视图尺寸;若不一致(= 隐藏期被别的视图改过、buffer 已污染)则先清当前屏
+  // (ESC[2J + 光标归位,保留 scrollback、不 reset 以免丢 app 的 cursor-keys / bracketed-paste 等模式),
+  // 最后 syncPtySize 把 PTY 断言回本视图尺寸 → app 收 SIGWINCH 在干净屏上重绘,消除重叠。
+  // 尺寸一致(普通切任务)则跳过清屏,零副作用。
   const onBecameVisible = async () => {
     if (disposed || !isVisible) return;
     const xt = term;
     if (!xt) return;
     if (!renderer) attachRenderer();
     if (terminalId === null) return;
-    tryFit();
+    suppressAutoPtySync = true;
+    try {
+      tryFit();
+    } finally {
+      suppressAutoPtySync = false;
+    }
     try {
       const [ptyRows, ptyCols] = await terminalSize(terminalId);
       if (disposed || !isVisible || term !== xt) return;
@@ -534,7 +549,7 @@ export function Terminal(props: TerminalProps) {
       console.warn("[terminal] visible-resync size check failed", e);
     }
     if (disposed || !isVisible || term !== xt) return;
-    queuePtyResize();
+    syncPtySize();
     resyncScroll();
   };
 
@@ -1005,6 +1020,12 @@ export function Terminal(props: TerminalProps) {
       // 50ms 窗口内组件可能已卸载;此刻 onCleanup 已执行(terminalId 仍为 null,
       // 它清理不到尚未分配的 PTY),直接退出,避免注册永不释放的资源。
       if (disposed || !term) return;
+      // 50ms 等待期间 WebGL 挂载与父容器 flex/grid 可能刚稳定,spawn 前再 fit 一次确保首帧尺寸准确。
+      try {
+        tryFit();
+      } catch (e) {
+        console.warn("[terminal] pre-spawn tryFit failed", e);
+      }
       let pendingChunks: Uint8Array[] | null = [];
       const channel = new Channel<number[] | Uint8Array>();
       channel.onmessage = (data: number[] | Uint8Array) => {
@@ -1083,8 +1104,17 @@ export function Terminal(props: TerminalProps) {
           });
         });
         onResizeDispose = xterm.onResize(() => {
-          queuePtyResize();
+          syncPtySize();
         });
+        // 挂载后立即对账一次:
+        //   1. await spawnTerminalInTask 期间若布局改变(彼时 onResize 尚未注册),tryFit() 捕获最新尺寸;
+        //   2. sinkId !== null(如浮窗 attach 已有共享 PTY)时后端 attach_sink 不按 opts 改 PTY 尺寸,
+        //      且首次 IntersectionObserver 因 terminalId===null 早退 —— 此处若本视图可见则立即同步 PTY,
+        //      消除首次点击前的前后端列数失同步窗口。
+        tryFit();
+        if (sinkId !== null || xterm.rows !== opts.rows || xterm.cols !== opts.cols) {
+          syncPtySize();
+        }
 
         // Tauri 2 native drag-drop — 仅处理 drop 事件;事件全 webview 广播,
         // 按 hostEl 的 viewport 矩形过滤,确保多终端布局下命中正确实例
@@ -1134,7 +1164,7 @@ export function Terminal(props: TerminalProps) {
     });
 
     resizeObserver = new ResizeObserver(() => {
-      requestAnimationFrame(tryFit);
+      scheduleResizeFit();
     });
     resizeObserver.observe(hostEl);
 
@@ -1253,9 +1283,9 @@ export function Terminal(props: TerminalProps) {
       clearTimeout(fitRetryTimer);
       fitRetryTimer = null;
     }
-    if (resizeDebounce !== null) {
-      clearTimeout(resizeDebounce);
-      resizeDebounce = null;
+    if (resizeFitTimer !== null) {
+      clearTimeout(resizeFitTimer);
+      resizeFitTimer = null;
     }
     onDataDispose?.dispose();
     onResizeDispose?.dispose();
