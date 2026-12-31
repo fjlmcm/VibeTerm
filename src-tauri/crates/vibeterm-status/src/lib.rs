@@ -519,7 +519,7 @@ impl StatusDetector {
 
             // OSC 0/1/2 = icon/window title. claude/codex 把工作态写进标题
             // (braille spinner=working / 静态=idle). 单独处理: 走独立翻转限速, 不计入 133/633 限速.
-            if rest.len() >= 2 && matches!(rest[0], b'0' | b'1' | b'2') && rest[1] == b';' {
+            if rest.len() >= 2 && matches!(rest[0], b'0'..=b'2') && rest[1] == b';' {
                 has_non_unknown_osc_bytes = true;
                 let payload_start = i + 4;
                 match find_osc_terminator(&buf[payload_start..]) {
@@ -629,7 +629,7 @@ impl StatusDetector {
                     _ => {}
                 }
 
-                let is_state_osc = matches!(kind_byte, b'A' | b'B' | b'C' | b'D');
+                let is_state_osc = matches!(kind_byte, b'A'..=b'D');
                 // 限速:仅限速状态变更类 A/B/C/D(不限元数据 633;P/E/F/G);超额时跳过本条但继续扫后续标题 OSC
                 if is_state_osc && self.osc_recent_count >= OSC_RATE_LIMIT {
                     match find_osc_terminator(&buf[kind_idx + 1..]) {
