@@ -228,12 +228,81 @@ function getSplitNodeAt(root: SplitNode, path: number[]): SplitNode | null {
   return cur;
 }
 
+export type SplitDirection = "left" | "right" | "up" | "down";
+
+/** 按二维几何布局查找指定方向上最近的分屏 slot(用于键盘方向切分屏焦点)。 */
+export function findNeighborSlot(
+  node: SplitNode,
+  currentSlot: number,
+  dir: SplitDirection,
+): number | null {
+  const { leaves } = layoutTree(node);
+  const cur = leaves.get(currentSlot);
+  if (!cur || leaves.size <= 1) return null;
+
+  const curCx = cur.x + cur.w / 2;
+  const curCy = cur.y + cur.h / 2;
+  const EPS = 0.05;
+
+  let bestSlot: number | null = null;
+  let bestHasOverlap = false;
+  let bestPrimaryDist = Infinity;
+  let bestOrthoDist = Infinity;
+
+  for (const [slotId, r] of leaves) {
+    if (slotId === currentSlot) continue;
+    let primaryDist = 0;
+    let overlap = 0;
+    let orthoDist = 0;
+
+    if (dir === "left") {
+      if (r.x + r.w > cur.x + EPS) continue;
+      primaryDist = Math.max(0, cur.x - (r.x + r.w));
+      overlap = Math.min(cur.y + cur.h, r.y + r.h) - Math.max(cur.y, r.y);
+      orthoDist = Math.abs(r.y + r.h / 2 - curCy);
+    } else if (dir === "right") {
+      if (r.x < cur.x + cur.w - EPS) continue;
+      primaryDist = Math.max(0, r.x - (cur.x + cur.w));
+      overlap = Math.min(cur.y + cur.h, r.y + r.h) - Math.max(cur.y, r.y);
+      orthoDist = Math.abs(r.y + r.h / 2 - curCy);
+    } else if (dir === "up") {
+      if (r.y + r.h > cur.y + EPS) continue;
+      primaryDist = Math.max(0, cur.y - (r.y + r.h));
+      overlap = Math.min(cur.x + cur.w, r.x + r.w) - Math.max(cur.x, r.x);
+      orthoDist = Math.abs(r.x + r.w / 2 - curCx);
+    } else {
+      if (r.y < cur.y + cur.h - EPS) continue;
+      primaryDist = Math.max(0, r.y - (cur.y + cur.h));
+      overlap = Math.min(cur.x + cur.w, r.x + r.w) - Math.max(cur.x, r.x);
+      orthoDist = Math.abs(r.x + r.w / 2 - curCx);
+    }
+
+    const hasOverlap = overlap > EPS;
+    const isBetter =
+      (hasOverlap && !bestHasOverlap) ||
+      (hasOverlap === bestHasOverlap &&
+        (primaryDist < bestPrimaryDist - EPS ||
+          (Math.abs(primaryDist - bestPrimaryDist) <= EPS && orthoDist < bestOrthoDist)));
+
+    if (isBetter) {
+      bestSlot = slotId;
+      bestHasOverlap = hasOverlap;
+      bestPrimaryDist = primaryDist;
+      bestOrthoDist = orthoDist;
+    }
+  }
+
+  return bestSlot;
+}
+
 // ---- 渲染 ----
 export interface SplitViewProps {
   node: SplitNode;
   renderLeaf: (slotId: number) => JSX.Element;
-  /** 拖动 splitter 时回调,父组件用 setRatiosAt 写回 splitTrees 信号 */
+  /** 拖动或双击 splitter 时回调,父组件用 setRatiosAt 写回 splitTrees 信号 */
   onRatiosChange?: (path: number[], ratios: number[]) => void;
+  /** 临时放大到占满工作区的 slotId(Ghostty toggle_split_zoom 同款,不卸载其它终端) */
+  zoomedSlotId?: number | null;
 }
 
 export const SplitView: Component<SplitViewProps> = (props) => {
@@ -251,12 +320,29 @@ export const SplitView: Component<SplitViewProps> = (props) => {
   });
   const layout = createMemo(() => layoutTree(effectiveNode()));
   const slotIds = createMemo(() => collectSlots(props.node));
+  const activeZoomSlot = createMemo<number | null>(() => {
+    const z = props.zoomedSlotId ?? null;
+    const ids = slotIds();
+    return z !== null && ids.length > 1 && ids.includes(z) ? z : null;
+  });
 
   let cleanupDrag: (() => void) | null = null;
   onCleanup(() => {
     cleanupDrag?.();
     cleanupDrag = null;
   });
+
+  // 双击分隔条一键恢复该层所有子分屏等比均分(50/50)
+  const equalizeSplit = (s: SplitterInfo, e: MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const parent = getSplitNodeAt(props.node, s.nodePath);
+    if (!parent || parent.kind !== "split") return;
+    const n = parent.children.length;
+    if (n < 2) return;
+    setDragOverride(null);
+    props.onRatiosChange?.(s.nodePath, new Array(n).fill(1 / n));
+  };
 
   const startDrag = (s: SplitterInfo, e: MouseEvent) => {
     e.preventDefault();
@@ -320,35 +406,44 @@ export const SplitView: Component<SplitViewProps> = (props) => {
         background: "var(--color-bg)",
       }}
     >
-      {/* 所有 leaf 按 slotId key 扁平渲染 — 树重塑不引起 unmount */}
+      {/* 所有 leaf 按 slotId key 扁平渲染 — 树重塑或 zoom 切换均不引起 unmount */}
       <For each={slotIds()}>
         {(slotId) => (
           <Show when={layout().leaves.get(slotId)}>
-            {(rect) => (
-              <div
-                style={{
-                  position: "absolute",
-                  left: `${rect().x}%`,
-                  top: `${rect().y}%`,
-                  width: `${rect().w}%`,
-                  height: `${rect().h}%`,
-                  "min-width": 0,
-                  "min-height": 0,
-                }}
-              >
-                {props.renderLeaf(slotId)}
-              </div>
-            )}
+            {(rect) => {
+              const isZoomed = () => activeZoomSlot() === slotId;
+              const isHiddenByZoom = () => activeZoomSlot() !== null && activeZoomSlot() !== slotId;
+              return (
+                <div
+                  data-zoomed={isZoomed() ? "true" : "false"}
+                  style={{
+                    position: "absolute",
+                    left: isZoomed() ? "0%" : `${rect().x}%`,
+                    top: isZoomed() ? "0%" : `${rect().y}%`,
+                    width: isZoomed() ? "100%" : `${rect().w}%`,
+                    height: isZoomed() ? "100%" : `${rect().h}%`,
+                    display: isHiddenByZoom() ? "none" : "block",
+                    "z-index": isZoomed() ? 4 : "auto",
+                    "min-width": 0,
+                    "min-height": 0,
+                  }}
+                >
+                  {props.renderLeaf(slotId)}
+                </div>
+              );
+            }}
           </Show>
         )}
       </For>
 
-      {/* Splitter handles — 4px 透明命中区 + 1px 居中视觉线 (absolute 内层, 顶满父宽/高) */}
+      {/* Splitter handles — 4px 透明命中区 + 1px 居中视觉线(双击恢复均分;zoom 期间隐藏) */}
+      <Show when={activeZoomSlot() === null}>
       <For each={layout().splitters}>
         {(s) => (
           <div
             data-testid="split-divider"
             onMouseDown={(e) => startDrag(s, e)}
+            onDblClick={(e) => equalizeSplit(s, e)}
             style={
               s.orientation === "h"
                 ? {
@@ -401,6 +496,7 @@ export const SplitView: Component<SplitViewProps> = (props) => {
           </div>
         )}
       </For>
+      </Show>
     </div>
   );
 };

@@ -31,10 +31,12 @@ import {
   isKeybindingRecording,
   focusTerminal,
   rightmostBottomSlot,
+  findNeighborSlot,
   StatusBar,
   playNotifySound,
   disposeNotifyAudio,
   shouldConfirmCloseTask,
+  terminalDimInactiveSplits,
   loadSavedScrollback,
   startScrollbackAutosave,
   isMacPlatform,
@@ -44,13 +46,23 @@ import {
   performSelectAll,
   performFindInTerminal,
   type SplitNode,
+  type SplitDirection,
 } from "@vibeterm/ui-core";
-import { Plus, X, Settings as SettingsIcon, SplitSquareHorizontal, SplitSquareVertical } from "lucide-solid";
+import {
+  Plus,
+  X,
+  Settings as SettingsIcon,
+  SplitSquareHorizontal,
+  SplitSquareVertical,
+  Maximize2,
+  Minimize2,
+  CircleHelp,
+} from "lucide-solid";
 import { check as checkUpdate } from "@tauri-apps/plugin-updater";
 import type { TaskDto, Theme, LayoutTemplate } from "@vibeterm/ipc-types";
 import { CommandPalette } from "./command-palette";
 import { DiffViewer } from "./diff-viewer";
-import { Settings } from "./settings";
+import { Settings, type SettingsTabId } from "./settings";
 import { PromptPicker } from "./prompt-picker";
 import { NewTaskDialog, ConfirmCloseDialog } from "./dialogs";
 // Terminal 组件持有真 PTY 句柄;HMR 不能仅重 mount(会导致旧 PTY 孤儿 + 新 PTY 重复 spawn)
@@ -151,8 +163,36 @@ function App() {
   const [missingClis, setMissingClis] = createSignal<string[]>([]);
   const [cliBannerDismissed, setCliBannerDismissed] = createSignal(false);
   const [settingsOpen, setSettingsOpen] = createSignal(false);
-  // 菜单"检查更新"/"切换主题"/"快捷键列表"→ 打开设置并定位到对应页
-  const [settingsInitialTab, setSettingsInitialTab] = createSignal<"theme" | "keys" | "about" | "update" | undefined>(undefined);
+  // 菜单"检查更新"/"切换主题"/"快捷键列表"/"小技巧"→ 打开设置并定位到对应页
+  const [settingsInitialTab, setSettingsInitialTab] = createSignal<SettingsTabId | undefined>(undefined);
+  // 最近一次激活的任务 id(供 jump_last_task 乒乓往返切换)
+  const [lastActiveTaskId, setLastActiveTaskId] = createSignal<number | null>(null);
+  createEffect<number | null>((prev) => {
+    const cur = activeTaskId();
+    if (prev !== null && cur !== null && prev !== cur) {
+      setLastActiveTaskId(prev);
+    }
+    return cur;
+  }, null);
+  // 单分屏临时放大(taskId → zoomedSlotId)
+  const [zoomedSlotByTask, setZoomedSlotByTask] = createSignal<Map<number, number>>(new Map());
+  const zoomedSlotOf = (tid: number): number | null => zoomedSlotByTask().get(tid) ?? null;
+  const clearZoomForTask = (tid: number) => {
+    setZoomedSlotByTask((m) => {
+      if (!m.has(tid)) return m;
+      const nx = new Map(m);
+      nx.delete(tid);
+      return nx;
+    });
+  };
+  // 新建分屏继承父分屏实时 cwd:slotKey → Promise<string | null>,Terminal 挂载时消费一次
+  const inheritedCwdPromises = new Map<string, Promise<string | null>>();
+  const consumeInheritedCwd = (taskId: number, slotId: number): Promise<string | null> | null => {
+    const key = slotKey(taskId, slotId);
+    const p = inheritedCwdPromises.get(key) ?? null;
+    if (p) inheritedCwdPromises.delete(key);
+    return p;
+  };
   const [promptPickerOpen, setPromptPickerOpen] = createSignal(false);
   // Diff 查看器:打开时存目标 cwd(null = 关闭)
   const [diffCwd, setDiffCwd] = createSignal<string | null>(null);
@@ -287,6 +327,65 @@ function App() {
     if (next >= 0 && next < order.length) setActiveTaskId(order[next].id);
   };
 
+  // 一键跳到下一个等待确认(waiting_input 优先,其次 stalled)的任务
+  const jumpAttentionTask = () => {
+    const list = tasks();
+    if (list.length === 0) return;
+    const curIdx = list.findIndex((t) => t.id === activeTaskId());
+    const base = Math.max(0, curIdx);
+    for (const targetStatus of ["waiting_input", "stalled"] as const) {
+      for (let step = 1; step <= list.length; step++) {
+        const candidate = list[(base + step) % list.length];
+        if (candidate && candidate.status === targetStatus) {
+          setActiveTaskId(candidate.id);
+          return;
+        }
+      }
+    }
+  };
+
+  // 在最近两个激活任务之间乒乓回跳
+  const jumpLastTask = () => {
+    const last = lastActiveTaskId();
+    if (last === null || last === activeTaskId()) return;
+    if (tasks().some((t) => t.id === last)) {
+      setActiveTaskId(last);
+    }
+  };
+
+  const toggleActiveSplitZoom = () => {
+    const tid = activeTaskId();
+    if (tid === null || isActiveTaskInFloating()) return;
+    const tree = getSplitTree(tid);
+    if (!tree || collectSlots(tree).length <= 1) return;
+    const slot = resolveActiveSlot(tid);
+    if (slot === null) return;
+    setZoomedSlotByTask((m) => {
+      const nx = new Map(m);
+      if (nx.get(tid) === slot) nx.delete(tid);
+      else nx.set(tid, slot);
+      return nx;
+    });
+  };
+
+  const focusActiveSplit = (dir: SplitDirection) => {
+    const tid = activeTaskId();
+    if (tid === null || isActiveTaskInFloating()) return;
+    const tree = getSplitTree(tid);
+    if (!tree) return;
+    const curSlot = resolveActiveSlot(tid);
+    if (curSlot === null) return;
+    const nextSlot = findNeighborSlot(tree, curSlot, dir);
+    if (nextSlot === null) return;
+    clearZoomForTask(tid);
+    setActiveSlotFor(tid, nextSlot);
+    const termId = slotToTerm().get(slotKey(tid, nextSlot));
+    if (termId !== undefined) {
+      setActiveTerminalId(termId);
+      requestAnimationFrame(() => focusTerminal(termId));
+    }
+  };
+
   // 全局快捷键 — 从 keybindings.toml 路由 (用户改 toml / 设置 UI 立刻生效).
   const globalDispatcher = createKeybindingDispatcher({
     command_palette: () => setPaletteOpen((v) => !v),
@@ -298,8 +397,15 @@ function App() {
     close_split: () => closeActiveSlot(),
     split_horizontal: () => splitActive("h"),
     split_vertical: () => splitActive("v"),
+    focus_split_left: () => focusActiveSplit("left"),
+    focus_split_right: () => focusActiveSplit("right"),
+    focus_split_up: () => focusActiveSplit("up"),
+    focus_split_down: () => focusActiveSplit("down"),
+    toggle_split_zoom: () => toggleActiveSplitZoom(),
     next_task: () => cycleTask(1),
     prev_task: () => cycleTask(-1),
+    jump_attention_task: () => jumpAttentionTask(),
+    jump_last_task: () => jumpLastTask(),
   });
 
   const scheduleWriteCommand = (termId: number, cmd: string) => {
@@ -509,6 +615,16 @@ function App() {
       case "open_shortcuts":
         setSettingsInitialTab("keys");
         setSettingsOpen(true);
+        break;
+      case "open_tips":
+        setSettingsInitialTab("tips");
+        setSettingsOpen(true);
+        break;
+      case "jump_attention_task":
+        jumpAttentionTask();
+        break;
+      case "jump_last_task":
+        jumpLastTask();
         break;
       case "check_update":
         setSettingsInitialTab("update");
@@ -847,7 +963,15 @@ function App() {
     if (!tree) return;
     const slot = resolveActiveSlot(tid);
     if (slot === null) return;
+    clearZoomForTask(tid);
+    const parentTermId = slotToTerm().get(slotKey(tid, slot));
     const { root, newSlot } = splitLeaf(tree, slot, orientation);
+    if (parentTermId !== undefined) {
+      inheritedCwdPromises.set(
+        slotKey(tid, newSlot),
+        ipc.getTerminalCwd(parentTermId).catch(() => null),
+      );
+    }
     writeSplitTree(tid, root);
     setActiveSlot(newSlot);
   };
@@ -858,6 +982,7 @@ function App() {
     // 任务在浮窗中:resolveActiveSlot 会 fallback 到 slots[0],在主窗按
     // close_terminal 会静默杀掉浮窗里正在用的第一个 pane 连同 PTY
     if (isActiveTaskInFloating()) return;
+    clearZoomForTask(tid);
     const tree = getSplitTree(tid);
     if (!tree) return;
     const slot = resolveActiveSlot(tid);
@@ -914,6 +1039,26 @@ function App() {
         left={<strong style={{ "font-size": "12px" }}>VibeTerm</strong>}
         right={
           <div style={{ display: "flex", "align-items": "center", gap: "4px" }}>
+            <button
+              data-testid="tips-btn"
+              onClick={() => {
+                setSettingsInitialTab("tips");
+                setSettingsOpen(true);
+              }}
+              title={t("settings.tab.tips")}
+              style={{
+                background: "transparent",
+                color: "var(--color-text-2)",
+                border: "none",
+                "border-radius": "4px",
+                padding: "3px 6px",
+                cursor: "pointer",
+                display: "flex",
+                "align-items": "center",
+              }}
+            >
+              <CircleHelp size={13} />
+            </button>
             <button
               data-testid="settings-btn"
               onClick={() => setSettingsOpen(true)}
@@ -1109,6 +1254,30 @@ function App() {
           >
             <StatusBar activeTerminalId={activeTerminalId()} activeTask={activeTask() ?? null} />
             <div style={{ flex: 1, "min-width": 0 }} />
+            <Show
+              when={(() => {
+                const tid = activeTaskId();
+                const tr = tid !== null ? getSplitTree(tid) : undefined;
+                return tr !== undefined && collectSlots(tr).length > 1;
+              })()}
+            >
+              <button
+                data-testid="split-zoom-btn"
+                onClick={() => toggleActiveSplitZoom()}
+                title={t("tooltip.split_zoom", {
+                  key: chordHint("toggle_split_zoom", "Mod+Shift+Enter", "Ctrl+Shift+Enter"),
+                })}
+                style={tabBtnStyle(
+                  activeTaskId() !== null && zoomedSlotOf(activeTaskId()!) !== null,
+                )}
+              >
+                {activeTaskId() !== null && zoomedSlotOf(activeTaskId()!) !== null ? (
+                  <Minimize2 size={12} />
+                ) : (
+                  <Maximize2 size={12} />
+                )}
+              </button>
+            </Show>
             <button
               data-testid="split-h-btn"
               onClick={() => splitActive("h")}
@@ -1171,6 +1340,7 @@ function App() {
                       <div style={{ "min-height": 0, position: "relative", height: "100%" }}>
                       <SplitView
                         node={tree()}
+                        zoomedSlotId={zoomedSlotOf(taskId)}
                         onRatiosChange={(path, ratios) => {
                           const cur = getSplitTree(taskId);
                           if (!cur) return;
@@ -1178,9 +1348,16 @@ function App() {
                         }}
                         renderLeaf={(slotId) => {
                           // activeSlot 按 task 区分 — slot_id 不同 task 间可能重复(默认都是 0)
-                          const isActiveSlot = () => activeSlotOf(taskId) === slotId;
+                          const isActiveSlot = () => resolveActiveSlot(taskId) === slotId;
+                          const isMultiSplit = () => collectSlots(tree()).length > 1;
+                          const shouldDim = () =>
+                            terminalDimInactiveSplits() &&
+                            isMultiSplit() &&
+                            zoomedSlotOf(taskId) === null &&
+                            !isActiveSlot();
                           // 只有触底叶子才跟外框圆角对齐;其他位置 (中间 / 顶部分屏) 直角
-                          const isBottomRight = () => rightmostBottomSlot(tree()) === slotId;
+                          const isBottomRight = () =>
+                            zoomedSlotOf(taskId) === slotId || rightmostBottomSlot(tree()) === slotId;
                           // 激活边框只在 macOS 主窗口右下角保留圆角,Windows/Linux 保持直角。
                           const activeRadius = () =>
                             isMacPlatform() && isActiveSlot() && isBottomRight() ? "0 0 17px 0" : "0";
@@ -1201,12 +1378,15 @@ function App() {
                               background: "var(--color-bg)",
                               position: "relative",
                               "z-index": isActiveSlot() ? 2 : "auto",
+                              opacity: shouldDim() ? 0.78 : 1,
+                              transition: "opacity 120ms ease",
                             }}
                           >
                             <Terminal
                               taskId={taskId}
                               slotId={slotId}
                               theme={currentTheme() ?? undefined}
+                              resolveInitialCwd={() => consumeInheritedCwd(taskId, slotId)}
                               onReady={(termId) => {
                                 setSlotToTerm((m) => {
                                   const nx = new Map(m);
@@ -1311,6 +1491,17 @@ function App() {
           onCreateTask={handleCreateTask}
           onOpenSettings={() => {
             setPaletteOpen(false);
+            setSettingsInitialTab(undefined);
+            setSettingsOpen(true);
+          }}
+          onOpenShortcuts={() => {
+            setPaletteOpen(false);
+            setSettingsInitialTab("keys");
+            setSettingsOpen(true);
+          }}
+          onOpenTips={() => {
+            setPaletteOpen(false);
+            setSettingsInitialTab("tips");
             setSettingsOpen(true);
           }}
           onOpenDiff={openDiff}

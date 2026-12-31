@@ -235,9 +235,12 @@ pub(crate) fn is_allowed_global_action(action: &str) -> bool {
             | "new_task"
             | "next_task"
             | "prev_task"
+            | "jump_attention_task"
+            | "jump_last_task"
             | "prompt_picker"
             | "switch_theme"
             | "open_shortcuts"
+            | "open_tips"
     )
 }
 
@@ -362,18 +365,33 @@ pub(crate) fn chrono_label() -> String {
     format!("{ms}-{seq}")
 }
 
-/// 校验并解析 `open_external` 的本地路径参数:
-/// 先拒绝 NUL 与 UNC/设备命名空间(防止 Windows 在 canonicalize 阶段触发 SMB 外连认证),
-/// 再经 `vibeterm_config::expand_user_path` 统一展开 `~`/`~/`/`~\`,要求为绝对路径且真实存在。
-pub(crate) fn resolve_external_fs_path(target: &str) -> Option<std::path::PathBuf> {
-    let trimmed = target.trim();
-    if trimmed.is_empty()
-        || trimmed.contains('\0')
-        || vibeterm_config::is_unc_or_device_path(trimmed)
-    {
-        return None;
+/// 剥离路径末尾单段 `:line` 或双段 `:line:col`(保留 Windows 盘符前缀如 `C:\...`)。
+fn strip_line_col_suffix(s: &str) -> Option<&str> {
+    fn strip_once(input: &str) -> Option<&str> {
+        let (head, tail) = input.rsplit_once(':')?;
+        if tail.is_empty() || !tail.bytes().all(|b| b.is_ascii_digit()) || head.len() <= 1 {
+            return None;
+        }
+        Some(head)
     }
-    let expanded = vibeterm_config::expand_user_path(trimmed);
+    let once = strip_once(s)?;
+    Some(strip_once(once).unwrap_or(once))
+}
+
+/// 剥离 CLI 输出路径末尾的截断省略号(`...` 或 `…`)。
+/// 注意仅匹配 3 个及以上连续点 `...`(不触碰 `..` 父目录段)。
+fn strip_truncation_ellipsis(s: &str) -> Option<&str> {
+    if let Some(stem) = s.strip_suffix('…') {
+        return Some(stem);
+    }
+    if s.ends_with("...") {
+        return Some(s.trim_end_matches('.'));
+    }
+    None
+}
+
+/// 将经 `expand_user_path` 展开的绝对路径做 UNC/设备拦截与 `canonicalize_clean`。
+fn canonicalize_safe_expanded(expanded: &std::path::Path) -> Option<std::path::PathBuf> {
     let expanded_str = expanded.to_string_lossy();
     if expanded_str.contains('\0')
         || vibeterm_config::is_unc_or_device_path(&expanded_str)
@@ -381,7 +399,464 @@ pub(crate) fn resolve_external_fs_path(target: &str) -> Option<std::path::PathBu
     {
         return None;
     }
-    vibeterm_config::canonicalize_clean(&expanded).ok()
+    let canon = vibeterm_config::canonicalize_clean(expanded).ok()?;
+    if vibeterm_config::is_unc_or_device_path(&canon.to_string_lossy()) {
+        return None;
+    }
+    Some(canon)
+}
+
+/// 解析被 CLI 以 `...`/`…` 截断的本地路径(如 `/Users/mt/dev/TeraHi...`):
+/// 1. 若省略号紧跟路径分隔符(如 `/Users/mt/dev/...`),直接打开该已存在目录;
+/// 2. 否则在已存在的父目录中按残缺前缀匹配(上限 2048 项防大目录卡顿):
+///    - 唯一命中 1 项 → 直达该目标(目录打开文件夹、文件在文件管理器中定位);
+///    - 命中多项(前缀歧义) → 回退打开父目录;
+///    - 命中 0 项(如临时文件已被清理) → 若父目录非磁盘根目录(`/` 或 `C:\`)则回退打开父目录,
+///      若父目录已是根目录则拒绝(避免无意义路径如 `/nonexistent...` 误开根目录)。
+fn resolve_truncated_fs_path(stem_raw: &str) -> Option<std::path::PathBuf> {
+    if stem_raw.is_empty() || vibeterm_config::is_unc_or_device_path(stem_raw) {
+        return None;
+    }
+    let expanded = vibeterm_config::expand_user_path(stem_raw);
+    let expanded_str = expanded.to_string_lossy();
+    if expanded_str.contains('\0')
+        || vibeterm_config::is_unc_or_device_path(&expanded_str)
+        || !expanded.is_absolute()
+    {
+        return None;
+    }
+    if expanded_str.ends_with('/') || expanded_str.ends_with('\\') {
+        return canonicalize_safe_expanded(&expanded);
+    }
+    let parent = expanded.parent()?;
+    let prefix = expanded.file_name()?.to_str()?;
+    if prefix.is_empty() || prefix == "." || prefix == ".." {
+        return None;
+    }
+    let canon_parent = canonicalize_safe_expanded(parent)?;
+    if !canon_parent.is_dir() {
+        return None;
+    }
+
+    let entries = std::fs::read_dir(&canon_parent).ok()?;
+    #[cfg(windows)]
+    let prefix_lower = prefix.to_lowercase();
+    let mut matched: Option<std::path::PathBuf> = None;
+    let mut match_count = 0usize;
+
+    for entry in entries.take(2048).flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        #[cfg(windows)]
+        let hits = name.to_lowercase().starts_with(&prefix_lower);
+        #[cfg(not(windows))]
+        let hits = name.starts_with(prefix);
+
+        if hits {
+            match_count += 1;
+            if match_count == 1 {
+                matched = Some(entry.path());
+            } else {
+                // 多个候选命中同一前缀 → 回退打开父目录让用户直接看到所有候选
+                return Some(canon_parent);
+            }
+        }
+    }
+
+    if let Some(only) = matched {
+        if let Some(canon_match) = canonicalize_safe_expanded(&only) {
+            return Some(canon_match);
+        }
+    }
+
+    canon_parent.parent().is_some().then_some(canon_parent)
+}
+
+/// 校验并解析 `open_external` 的本地路径参数(支持本机 `file://` URI、绝对/`~` 路径、`:line:col` 后缀
+/// 以及末尾 `...`/`…` 截断路径的唯一前缀/父目录回退):
+/// 先拒绝 NUL、远端 `file://` host 与 UNC/设备命名空间(防止 Windows 在 canonicalize 阶段触发 SMB 外连认证),
+/// 再经 `vibeterm_config::expand_user_path` 统一展开 `~`/`~/`/`~\`,要求为绝对路径且真实存在。
+pub(crate) fn resolve_external_fs_path(target: &str) -> Option<std::path::PathBuf> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    let normalized =
+        if trimmed.len() >= 7 && trimmed.as_bytes()[..7].eq_ignore_ascii_case(b"file://") {
+            vibeterm_status::parse_local_file_uri(trimmed)?
+        } else {
+            trimmed.to_string()
+        };
+    let raw = normalized.trim();
+    if raw.is_empty() || raw.contains('\0') || vibeterm_config::is_unc_or_device_path(raw) {
+        return None;
+    }
+
+    let expanded = vibeterm_config::expand_user_path(raw);
+    if let Some(canon) = canonicalize_safe_expanded(&expanded) {
+        return Some(canon);
+    }
+
+    if let Some(without_loc) = strip_line_col_suffix(raw) {
+        let expanded_loc = vibeterm_config::expand_user_path(without_loc);
+        if let Some(canon) = canonicalize_safe_expanded(&expanded_loc) {
+            return Some(canon);
+        }
+        if let Some(stem) = strip_truncation_ellipsis(without_loc) {
+            return resolve_truncated_fs_path(stem);
+        }
+    }
+
+    if let Some(stem) = strip_truncation_ellipsis(raw) {
+        return resolve_truncated_fs_path(stem);
+    }
+
+    None
+}
+
+/// 从原始 target(含 `file://...#L42`、`#42:10`、`?line=42&column=10` 或末尾 `:42:10`)提取 1-based `(line, col)`。
+pub(crate) fn extract_target_location(target: &str) -> (Option<u32>, Option<u32>) {
+    let trimmed = target.trim();
+    if trimmed.len() >= 7 && trimmed.as_bytes()[..7].eq_ignore_ascii_case(b"file://") {
+        if let Some((_, frag)) = trimmed.split_once('#') {
+            let first_part = frag.split('-').next().unwrap_or(frag);
+            let clean = first_part
+                .strip_prefix('L')
+                .or_else(|| first_part.strip_prefix('l'))
+                .unwrap_or(first_part);
+            if let Some((l_str, c_str)) = clean
+                .split_once('C')
+                .or_else(|| clean.split_once('c'))
+                .or_else(|| clean.split_once(':'))
+            {
+                if let Ok(line) = l_str.parse::<u32>() {
+                    let col = c_str.parse::<u32>().ok().filter(|&c| c > 0);
+                    if line > 0 {
+                        return (Some(line), col);
+                    }
+                }
+            } else if let Ok(line) = clean.parse::<u32>() {
+                if line > 0 {
+                    return (Some(line), None);
+                }
+            }
+        }
+        if let Some((_, query)) = trimmed.split('?').nth(1).map(|q| ("", q)) {
+            let q = query.split('#').next().unwrap_or(query);
+            let mut line = None;
+            let mut col = None;
+            for kv in q.split('&') {
+                if let Some((k, v)) = kv.split_once('=') {
+                    if k.eq_ignore_ascii_case("line") {
+                        line = v.parse::<u32>().ok().filter(|&n| n > 0);
+                    } else if k.eq_ignore_ascii_case("column") || k.eq_ignore_ascii_case("col") {
+                        col = v.parse::<u32>().ok().filter(|&n| n > 0);
+                    }
+                }
+            }
+            if line.is_some() {
+                return (line, col);
+            }
+        }
+    }
+
+    let path_part = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    if let Some((head, tail1)) = path_part.rsplit_once(':') {
+        if !tail1.is_empty() && tail1.bytes().all(|b| b.is_ascii_digit()) && head.len() > 1 {
+            if let Ok(n1) = tail1.parse::<u32>() {
+                if let Some((head2, tail2)) = head.rsplit_once(':') {
+                    if !tail2.is_empty()
+                        && tail2.bytes().all(|b| b.is_ascii_digit())
+                        && head2.len() > 1
+                    {
+                        if let Ok(n2) = tail2.parse::<u32>() {
+                            if n2 > 0 {
+                                return (Some(n2), (n1 > 0).then_some(n1));
+                            }
+                        }
+                    }
+                }
+                if n1 > 0 {
+                    return (Some(n1), None);
+                }
+            }
+        }
+    }
+    (None, None)
+}
+
+/// 结合可选的终端实时 `cwd` 解析本地路径(支持相对路径、`./`、`../` 及 `git diff` 的 `a/...` / `b/...` 前缀)。
+pub(crate) fn resolve_external_fs_path_with_cwd(
+    target: &str,
+    cwd: Option<&str>,
+) -> Option<std::path::PathBuf> {
+    if let Some(direct) = resolve_external_fs_path(target) {
+        return Some(direct);
+    }
+    let cwd_raw = cwd?.trim();
+    if cwd_raw.is_empty() {
+        return None;
+    }
+    let trimmed = target.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.contains("://")
+        || vibeterm_config::is_unc_or_device_path(trimmed)
+    {
+        return None;
+    }
+    let canon_cwd = resolve_external_fs_path(cwd_raw)?;
+    if !canon_cwd.is_dir() {
+        return None;
+    }
+
+    let stripped = strip_line_col_suffix(trimmed).unwrap_or(trimmed);
+    let mut candidates = vec![stripped];
+    if let Some(git_rel) = stripped
+        .strip_prefix("a/")
+        .or_else(|| stripped.strip_prefix("b/"))
+        .or_else(|| stripped.strip_prefix(r"a\"))
+        .or_else(|| stripped.strip_prefix(r"b\"))
+    {
+        if !git_rel.is_empty() {
+            candidates.push(git_rel);
+        }
+    }
+
+    for rel in candidates {
+        if rel.is_empty() || vibeterm_config::is_unc_or_device_path(rel) {
+            continue;
+        }
+        let joined = canon_cwd.join(rel);
+        if let Some(canon) = canonicalize_safe_expanded(&joined) {
+            return Some(canon);
+        }
+        if let Some(stem) = strip_truncation_ellipsis(rel) {
+            let joined_stem = canon_cwd.join(stem);
+            if let Some(canon) = resolve_truncated_fs_path(&joined_stem.to_string_lossy()) {
+                return Some(canon);
+            }
+        }
+    }
+    None
+}
+
+/// 判断文件在 `"system"` 默认关联模式下是否具有直接执行风险(脚本、二进制、安装包、macOS bundle 等)。
+pub(crate) fn is_potentially_executable(path: &std::path::Path) -> bool {
+    if is_macos_package(path) {
+        return true;
+    }
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        let lower = ext.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "app"
+                | "command"
+                | "tool"
+                | "workflow"
+                | "action"
+                | "pkg"
+                | "dmg"
+                | "sh"
+                | "bash"
+                | "zsh"
+                | "fish"
+                | "csh"
+                | "ksh"
+                | "exe"
+                | "msi"
+                | "bat"
+                | "cmd"
+                | "com"
+                | "scr"
+                | "pif"
+                | "ps1"
+                | "psm1"
+                | "vbs"
+                | "vbe"
+                | "js"
+                | "jse"
+                | "wsf"
+                | "wsh"
+                | "hta"
+                | "cpl"
+                | "jar"
+                | "py"
+                | "rb"
+                | "pl"
+                | "bin"
+                | "run"
+                | "appimage"
+                | "desktop"
+        ) {
+            return true;
+        }
+    } else {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(path) {
+                if meta.permissions().mode() & 0o111 != 0 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditorKind {
+    Vscode,
+    Cursor,
+    Windsurf,
+    Zed,
+    Xcode,
+}
+
+impl EditorKind {
+    fn from_opt(s: Option<&str>) -> Option<Self> {
+        match s?.trim().to_ascii_lowercase().as_str() {
+            "vscode" => Some(Self::Vscode),
+            "cursor" => Some(Self::Cursor),
+            "windsurf" => Some(Self::Windsurf),
+            "zed" => Some(Self::Zed),
+            "xcode" => Some(Self::Xcode),
+            _ => None,
+        }
+    }
+}
+
+fn find_editor_binary(kind: EditorKind) -> Option<std::path::PathBuf> {
+    let bin_name = match kind {
+        EditorKind::Vscode => "code",
+        EditorKind::Cursor => "cursor",
+        EditorKind::Windsurf => "windsurf",
+        EditorKind::Zed => "zed",
+        EditorKind::Xcode => "xed",
+    };
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut mac_candidates: Vec<std::path::PathBuf> = Vec::new();
+        let app_rel = match kind {
+            EditorKind::Vscode => Some("Visual Studio Code.app/Contents/Resources/app/bin/code"),
+            EditorKind::Cursor => Some("Cursor.app/Contents/Resources/app/bin/cursor"),
+            EditorKind::Windsurf => Some("Windsurf.app/Contents/Resources/app/bin/windsurf"),
+            EditorKind::Zed => Some("Zed.app/Contents/MacOS/cli"),
+            EditorKind::Xcode => None,
+        };
+        if let Some(rel) = app_rel {
+            mac_candidates.push(std::path::PathBuf::from("/Applications").join(rel));
+            if let Some(home) = dirs::home_dir() {
+                mac_candidates.push(home.join("Applications").join(rel));
+            }
+        }
+        mac_candidates.push(std::path::PathBuf::from("/opt/homebrew/bin").join(bin_name));
+        mac_candidates.push(std::path::PathBuf::from("/usr/local/bin").join(bin_name));
+        if matches!(kind, EditorKind::Xcode) {
+            mac_candidates.push(std::path::PathBuf::from("/usr/bin/xed"));
+        }
+        for c in mac_candidates {
+            if c.is_file() {
+                return Some(c);
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if matches!(kind, EditorKind::Xcode) {
+            return None;
+        }
+        let mut win_candidates: Vec<std::path::PathBuf> = Vec::new();
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let base = std::path::PathBuf::from(local).join("Programs");
+            match kind {
+                EditorKind::Vscode => {
+                    win_candidates.push(base.join("Microsoft VS Code").join("Code.exe"))
+                }
+                EditorKind::Cursor => win_candidates.push(base.join("cursor").join("Cursor.exe")),
+                EditorKind::Windsurf => {
+                    win_candidates.push(base.join("Windsurf").join("Windsurf.exe"))
+                }
+                EditorKind::Zed => win_candidates.push(base.join("Zed").join("Zed.exe")),
+                EditorKind::Xcode => {}
+            }
+        }
+        for c in win_candidates {
+            if c.is_file() {
+                return Some(c);
+            }
+        }
+        let search_path = crate::agent_ipc::build_windows_search_path();
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        if let Ok(found) = which::which_in(bin_name, Some(&search_path), &cwd) {
+            return Some(found);
+        }
+    }
+
+    which::which(bin_name).ok()
+}
+
+fn try_open_in_editor(
+    kind: EditorKind,
+    path: &std::path::Path,
+    line: Option<u32>,
+    col: Option<u32>,
+) -> bool {
+    let path_str = path.to_string_lossy();
+    if path_str.starts_with('-') {
+        return false;
+    }
+    let Some(bin) = find_editor_binary(kind) else {
+        return false;
+    };
+    let mut cmd = std::process::Command::new(bin);
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    match kind {
+        EditorKind::Vscode | EditorKind::Cursor | EditorKind::Windsurf => {
+            if let Some(l) = line {
+                let loc = match col {
+                    Some(c) => format!("{path_str}:{l}:{c}"),
+                    None => format!("{path_str}:{l}"),
+                };
+                cmd.arg("--goto").arg(loc);
+            } else {
+                cmd.arg("--").arg(path.as_os_str());
+            }
+        }
+        EditorKind::Zed => {
+            if let Some(l) = line {
+                let loc = match col {
+                    Some(c) => format!("{path_str}:{l}:{c}"),
+                    None => format!("{path_str}:{l}"),
+                };
+                cmd.arg(loc);
+            } else {
+                cmd.arg(path.as_os_str());
+            }
+        }
+        EditorKind::Xcode => {
+            if let Some(l) = line {
+                cmd.arg("--line").arg(l.to_string());
+            }
+            cmd.arg(path.as_os_str());
+        }
+    }
+
+    cmd.spawn().is_ok()
 }
 
 // ============================
@@ -390,16 +865,17 @@ pub(crate) fn resolve_external_fs_path(target: &str) -> Option<std::path::PathBu
 //
 // 单一 command:open_external,先判断是 URL 还是 fs path:
 //   - URL 白名单:https:// / http://localhost / http://127.0.0.1 / http://[::1]
-//   - 文件路径:只收绝对路径或 `~/`/`~\` 前缀(后端展开 HOME),拒绝 UNC/设备路径后 canonicalize 必须实际存在。
-//     普通目录 → 系统文件管理器打开;普通文件及 macOS package/bundle(.app 等)→ 只在文件管理器里
-//     **定位**(reveal),不直接执行。终端输出可被 agent / 远程程序伪造,Cmd+Click 一个
-//     .app/.dmg/.command 若直接 open 就是任意代码执行。
-// 三平台统一走 tauri_plugin_opener 的 Rust API(macOS NSWorkspace / Windows ShellExecuteW /
-// Linux xdg-open),不经过 cmd.exe 等 shell,URL 里的 & | ^ 不会被当命令分隔符。
-//
-// 不放行 file:// URL:确需 file:// 的调用方先剥前缀再传路径,走上面的 fs path 分支。
+//   - 文件路径 / 本机 file:// URI(OSC 8 超链接):支持本机 file://、绝对/`~` 路径以及结合终端 `cwd` 的相对路径,
+//     拒绝远端主机与 UNC/设备路径后 canonicalize 必须实际存在(含 `...`/`…` 截断路径回退)。
+//     普通目录 → 系统文件管理器打开;普通文件默认在文件管理器中**定位**(reveal),
+//     若用户显式选择了受白名单管控的外部编辑器(VS Code / Cursor / Windsurf / Zed / Xcode)则直接跳对应 `:line:col`,
+//     未安装或失败自动回退 reveal;macOS package(.app 等)与可执行脚本/二进制一律强制只 reveal 不直接执行。
 #[tauri::command]
-pub(crate) async fn open_external(target: String) -> IpcResult<()> {
+pub(crate) async fn open_external(
+    target: String,
+    cwd: Option<String>,
+    editor: Option<String>,
+) -> IpcResult<()> {
     tokio::task::spawn_blocking(move || {
         if is_allowed_external_url(&target) {
             return tauri_plugin_opener::open_url(&target, None::<&str>).map_err(|e| {
@@ -408,20 +884,39 @@ pub(crate) async fn open_external(target: String) -> IpcResult<()> {
                 }
             });
         }
-        let Some(path) = resolve_external_fs_path(&target) else {
+        let (line, col) = extract_target_location(&target);
+        let Some(path) = resolve_external_fs_path_with_cwd(&target, cwd.as_deref()) else {
             tracing::warn!(target, "rejected open_external — not in whitelist");
             return Err(IpcError::PermissionDenied {
-                reason:
-                    "target not in whitelist (need https / localhost / existing absolute fs path)"
-                        .into(),
+                reason: "target not in whitelist (need https / localhost / existing local fs path)"
+                    .into(),
             });
         };
-        let result = if path.is_dir() && !is_macos_package(&path) {
-            tauri_plugin_opener::open_path(&path, None::<&str>)
-        } else {
-            tauri_plugin_opener::reveal_item_in_dir(&path)
-        };
-        result.map_err(|e| IpcError::Unknown {
+        if path.is_dir() && !is_macos_package(&path) {
+            return tauri_plugin_opener::open_path(&path, None::<&str>).map_err(|e| {
+                IpcError::Unknown {
+                    trace_id: format!("open_external: {e}"),
+                }
+            });
+        }
+        if !path.is_dir() && !is_macos_package(&path) {
+            if let Some(kind) = EditorKind::from_opt(editor.as_deref()) {
+                if try_open_in_editor(kind, &path, line, col) {
+                    return Ok(());
+                }
+            } else if editor
+                .as_deref()
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("system"))
+                && !is_potentially_executable(&path)
+            {
+                return tauri_plugin_opener::open_path(&path, None::<&str>).map_err(|e| {
+                    IpcError::Unknown {
+                        trace_id: format!("open_external: {e}"),
+                    }
+                });
+            }
+        }
+        tauri_plugin_opener::reveal_item_in_dir(&path).map_err(|e| IpcError::Unknown {
             trace_id: format!("open_external: {e}"),
         })
     })
@@ -495,7 +990,108 @@ mod tests {
         assert!(resolve_external_fs_path(r"\\?\C:\Windows").is_none());
         assert!(resolve_external_fs_path("/tmp/foo\0bar").is_none());
         assert!(resolve_external_fs_path("relative/path").is_none());
+        assert!(resolve_external_fs_path("file://remote.example.invalid/etc/passwd").is_none());
+        assert!(
+            resolve_external_fs_path("/definitely_nonexistent_vibeterm_root_9999...").is_none()
+        );
         assert!(resolve_external_fs_path("~").is_some());
+    }
+
+    #[test]
+    fn external_fs_path_supports_local_file_uri_line_col_and_truncated_paths() {
+        let base = std::env::temp_dir().join(format!("vibeterm-ext-path-{}", chrono_label()));
+        let unique_dir = base.join("TeraHive");
+        let ambig_a = base.join(" multi-a");
+        let ambig_b = base.join(" multi-b");
+        let sub_file = unique_dir.join("main file.rs");
+        std::fs::create_dir_all(&unique_dir).unwrap();
+        std::fs::create_dir_all(&ambig_a).unwrap();
+        std::fs::create_dir_all(&ambig_b).unwrap();
+        std::fs::write(&sub_file, "fn main() {}\n").unwrap();
+
+        let canon_base = vibeterm_config::canonicalize_clean(&base).unwrap();
+        let canon_unique = vibeterm_config::canonicalize_clean(&unique_dir).unwrap();
+        let canon_file = vibeterm_config::canonicalize_clean(&sub_file).unwrap();
+
+        // 1. `:line:col` 后缀自动剥离并定位真实文件
+        let with_loc = format!("{}:42:10", sub_file.display());
+        assert_eq!(
+            resolve_external_fs_path(&with_loc),
+            Some(canon_file.clone())
+        );
+
+        // 2. OSC 8 本机 `file://` URI(含 %20 空格编码 + #L42 fragment)
+        let raw_file_slash = sub_file.to_string_lossy().replace('\\', "/");
+        let encoded_path = raw_file_slash.replace(' ', "%20");
+        let file_uri = if encoded_path.starts_with('/') {
+            format!("file://localhost{encoded_path}#L42")
+        } else {
+            format!("file://localhost/{encoded_path}#L42")
+        };
+        assert_eq!(resolve_external_fs_path(&file_uri), Some(canon_file));
+
+        // 3. `...` 与 `…` 截断路径:唯一前缀匹配直达 TeraHive
+        let trunc_ascii = format!("{}/TeraHi...", base.display());
+        let trunc_unicode = format!("{}/TeraHi…", base.display());
+        assert_eq!(
+            resolve_external_fs_path(&trunc_ascii),
+            Some(canon_unique.clone())
+        );
+        assert_eq!(
+            resolve_external_fs_path(&trunc_unicode),
+            Some(canon_unique.clone())
+        );
+
+        // 4. 分隔符后直接 `...` (如 `/path/to/TeraHive/...`) 直接打开该目录
+        let trunc_dir_slash = format!("{}/...", unique_dir.display());
+        assert_eq!(
+            resolve_external_fs_path(&trunc_dir_slash),
+            Some(canon_unique.clone())
+        );
+
+        // 5. 多候选前缀歧义 → 回退打开已存在的父目录
+        let trunc_ambig = format!("{}/ multi-...", base.display());
+        assert_eq!(resolve_external_fs_path(&trunc_ambig), Some(canon_base));
+
+        // 6. 非根已存在目录下的已删除/不存在子项截断 → 回退打开该非根父目录
+        let trunc_deleted = format!("{}/deleted_temp_script...", unique_dir.display());
+        assert_eq!(
+            resolve_external_fs_path(&trunc_deleted),
+            Some(canon_unique.clone())
+        );
+
+        // 7. 结合 cwd 的相对路径 + git diff `a/...` / `b/...` 前缀 + `:line:col` 提取
+        assert_eq!(
+            resolve_external_fs_path_with_cwd(
+                "TeraHive/main file.rs:18:5",
+                Some(&base.to_string_lossy()),
+            ),
+            Some(vibeterm_config::canonicalize_clean(&sub_file).unwrap())
+        );
+        assert_eq!(
+            resolve_external_fs_path_with_cwd(
+                "b/TeraHive/main file.rs:18",
+                Some(&base.to_string_lossy()),
+            ),
+            Some(vibeterm_config::canonicalize_clean(&sub_file).unwrap())
+        );
+        assert_eq!(
+            extract_target_location("file://localhost/Users/a/b.rs#L42C7"),
+            (Some(42), Some(7))
+        );
+        assert_eq!(
+            extract_target_location("C:\\Users\\alice\\main.rs:120:4"),
+            (Some(120), Some(4))
+        );
+        assert!(is_potentially_executable(std::path::Path::new(
+            "/tmp/run.sh"
+        )));
+        assert!(is_potentially_executable(std::path::Path::new(
+            "C:\\a\\run.bat"
+        )));
+        assert!(!is_potentially_executable(&sub_file));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

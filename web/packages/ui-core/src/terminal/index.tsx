@@ -6,7 +6,7 @@
 import { For, onCleanup, onMount, createEffect, createSignal, Show } from "solid-js";
 import { Portal } from "solid-js/web";
 
-import { Terminal as XTerm } from "@xterm/xterm";
+import { Terminal as XTerm, type IMarker } from "@xterm/xterm";
 // xterm 自带样式随依赖图打包(此前 index.html/floating.html 用
 // `/node_modules/@xterm/xterm/css/xterm.css` 裸链接,生产构建解析不到该路径时
 // 原样保留 → 运行时 404 → 终端无样式渲染成空白)。
@@ -42,6 +42,7 @@ import {
   pasteClipboard,
   writeClipboardText,
   openExternal,
+  getTerminalCwd,
 } from "../ipc";
 import {
   createKeybindingDispatcher as kbCreateDispatcher,
@@ -51,6 +52,9 @@ import {
   resetDoubleTap,
 } from "../keybindings";
 import { shellQuotePaths } from "./shell-quote";
+import { computeClickMoveSequence, type PromptBoundary } from "./click-cursor";
+import { scanBufferLineLinks } from "./links";
+import { QuickSelectOverlay, scanQuickSelectHints, type QuickSelectHint } from "./quick-select";
 import {
   terminalFontFamily,
   terminalLineHeight,
@@ -58,6 +62,11 @@ import {
   terminalCursorBlink,
   terminalPaddingX,
   terminalPaddingY,
+  terminalClickMovesCursor,
+  terminalCopyOnSelect,
+  terminalPasteProtection,
+  terminalMinContrast,
+  terminalExternalEditor,
   readNum,
   write,
 } from "./prefs";
@@ -101,13 +110,6 @@ if (typeof window !== "undefined") {
     }
   });
 }
-
-// 文件路径 link matcher — POSIX 绝对路径 / ~ / Windows 盘符路径(C:\... 或 D:/...)，
-// 同时拒绝 UNC 路径(// 或 \\ 前缀);相对路径 ./ ../ 不识别(前缀集不含 ".")。
-// CJK 一等公民:路径主体用 Unicode 属性转义 \p{L}\p{M}\p{N} + /u flag,
-// 以匹配中/日/韩等目录名(含组合标记);\w 在非 Unicode 模式下只命中 ASCII,会截断 CJK 路径。
-const FILE_PATH_REGEX =
-  /(?:^|[\s'"`(])((?:[A-Za-z]:[\\/]|~?[\\/])(?![\\/])[\p{L}\p{M}\p{N}._\-\\/]+(?::\d+(?::\d+)?)?)/gu;
 
 // 窗口级终端动作路由(供 macOS 原生菜单 Cmd+C / Cmd+A / Cmd+F 调用)。
 // 优先级:① 普通输入框(排除 xterm 隐藏 textarea)→ ② 当前聚焦终端 → ③ 页面 DOM 选区(Copy) →
@@ -236,6 +238,8 @@ export interface TerminalProps {
   slotId?: number;
   /** 主题(改变时立即重新 apply xterm.options.theme) */
   theme?: Theme;
+  /** 新建分屏时可选传入父分屏的实时工作目录(返回 null 则回退任务默认 cwd) */
+  resolveInitialCwd?: () => string | null | Promise<string | null>;
   onReady?: (id: number) => void;
   /** 附加到终端右键菜单底部的扩展项(如浮窗的命令面板 / 返回主窗口) */
   extraMenuItems?: Array<{ label: string; onClick: () => void; testid?: string }>;
@@ -268,6 +272,10 @@ export function Terminal(props: TerminalProps) {
   let sinkId: number | null = null;
   let onDataDispose: { dispose(): void } | null = null;
   let onResizeDispose: { dispose(): void } | null = null;
+  let onScrollDispose: { dispose(): void } | null = null;
+  let onWriteParsedDispose: { dispose(): void } | null = null;
+  let onSelectionDispose: { dispose(): void } | null = null;
+  let osc133Dispose: { dispose(): void } | null = null;
   let dragDropUnlisten: UnlistenFn | null = null;
   // focus registry 注销函数 — 必须在同步 onCleanup 里调用
   //   (在异步 rAF 回调里调 onCleanup 时 owner 已丢失,注册会被静默忽略)
@@ -276,14 +284,50 @@ export function Terminal(props: TerminalProps) {
   //   onCleanup 同步置 true;每个 await 后检查,确保 PTY / 监听器无论何时卸载都被清理.
   let disposed = false;
 
-  // Cmd+F 搜索浮层(每个终端独立 UI)
+  // OSC 133 命令边界追踪(用于:① 单击输入行移光标的左边界保护;② 上下跳命令;③ 一键复制某次命令输出)
+  interface CommandBlock {
+    promptMarker: IMarker;
+    outputStartMarker: IMarker | null;
+    outputEndMarker: IMarker | null;
+  }
+  const MAX_COMMAND_BLOCKS = 300;
+  const commandBlocks: CommandBlock[] = [];
+  let osc133PromptEnd: PromptBoundary | null = null;
+  let lastJumpedPromptLine: number | null = null;
+  const [promptFlashTopPx, setPromptFlashTopPx] = createSignal<number | null>(null);
+  let promptFlashTimer: ReturnType<typeof setTimeout> | null = null;
+
+  // 上翻历史时的「↓ 回到底部 / 新输出」悬浮胶囊状态
+  const [scrolledUp, setScrolledUp] = createSignal(false);
+  const [hasUnreadBelow, setHasUnreadBelow] = createSignal(false);
+
+  // QuickSelect 屏幕角标提取状态
+  const [quickSelectState, setQuickSelectState] = createSignal<{
+    hints: QuickSelectHint[];
+    cellWidth: number;
+    cellHeight: number;
+    offsetLeft: number;
+    offsetTop: number;
+  } | null>(null);
+
+  // 非 Bracketed-Paste 多行粘贴防误执行确认框
+  const [pendingPasteText, setPendingPasteText] = createSignal<string | null>(null);
+
+  // Cmd+F 搜索浮层(每个终端独立 UI,支持区分大小写 Aa 与正则 .*)
   const [searchOpen, setSearchOpen] = createSignal(false);
   const [searchTerm, setSearchTerm] = createSignal("");
+  const [searchCaseSensitive, setSearchCaseSensitive] = createSignal(false);
+  const [searchRegex, setSearchRegex] = createSignal(false);
   const [searchCounter, setSearchCounter] = createSignal<{ idx: number; total: number } | null>(null);
   let searchInputEl: HTMLInputElement | undefined;
 
-  // 右键菜单:位置 + 当前是否有选区(决定 Copy 是否可用)
-  const [ctxMenu, setCtxMenu] = createSignal<{ x: number; y: number; hasSel: boolean } | null>(null);
+  // 右键菜单:位置 + 当前是否有选区 + 光标下命中的可复制命令输出
+  const [ctxMenu, setCtxMenu] = createSignal<{
+    x: number;
+    y: number;
+    hasSel: boolean;
+    cmdOutput: string | null;
+  } | null>(null);
   const closeCtxMenu = () => setCtxMenu(null);
   const openSearchOverlay = () => {
     setSearchOpen(true);
@@ -294,14 +338,17 @@ export function Terminal(props: TerminalProps) {
   };
 
   // 搜索结果高亮配色 — 主题感知:用 var(--color-accent) 当前 / 半透明当背景
-  const SEARCH_OPTS = {
-    decorations: {
-      matchBackground: "rgba(255, 200, 0, 0.25)",
-      activeMatchBackground: "#ffcc00",
-      matchOverviewRuler: "#ffcc00",
-      activeMatchColorOverviewRuler: "#ffaa00",
-    },
+  const SEARCH_DECORATIONS = {
+    matchBackground: "rgba(255, 200, 0, 0.25)",
+    activeMatchBackground: "#ffcc00",
+    matchOverviewRuler: "#ffcc00",
+    activeMatchColorOverviewRuler: "#ffaa00",
   } as const;
+  const buildSearchOpts = () => ({
+    caseSensitive: searchCaseSensitive(),
+    regex: searchRegex(),
+    decorations: SEARCH_DECORATIONS,
+  });
 
   const closeSearch = () => {
     setSearchOpen(false);
@@ -555,11 +602,193 @@ export function Terminal(props: TerminalProps) {
 
   const findNext = () => {
     const q = searchTerm();
-    if (q && search) search.findNext(q, SEARCH_OPTS);
+    if (q && search) {
+      try {
+        search.findNext(q, buildSearchOpts());
+      } catch {
+        setSearchCounter(null);
+      }
+    }
   };
   const findPrev = () => {
     const q = searchTerm();
-    if (q && search) search.findPrevious(q, SEARCH_OPTS);
+    if (q && search) {
+      try {
+        search.findPrevious(q, buildSearchOpts());
+      } catch {
+        setSearchCounter(null);
+      }
+    }
+  };
+
+  const getScreenMetrics = () => {
+    if (!hostEl || !term) return null;
+    const screenEl = hostEl.querySelector(".xterm-screen") as HTMLElement | null;
+    const targetEl = screenEl ?? hostEl;
+    const screenRect = targetEl.getBoundingClientRect();
+    const wrapperRect = hostEl.parentElement?.getBoundingClientRect() ?? screenRect;
+    if (screenRect.width <= 0 || screenRect.height <= 0 || term.cols <= 0 || term.rows <= 0) {
+      return null;
+    }
+    return {
+      screenRect,
+      cellWidth: screenRect.width / term.cols,
+      cellHeight: screenRect.height / term.rows,
+      offsetLeft: screenRect.left - wrapperRect.left,
+      offsetTop: screenRect.top - wrapperRect.top,
+    };
+  };
+
+  const pruneDisposedBlocks = () => {
+    for (let i = commandBlocks.length - 1; i >= 0; i--) {
+      if (commandBlocks[i].promptMarker.isDisposed) {
+        commandBlocks.splice(i, 1);
+      }
+    }
+  };
+
+  const flashViewportRow = (viewRow0: number) => {
+    const m = getScreenMetrics();
+    if (!m) return;
+    if (viewRow0 < 0 || viewRow0 >= (term?.rows ?? 0)) return;
+    setPromptFlashTopPx(m.offsetTop + viewRow0 * m.cellHeight);
+    if (promptFlashTimer !== null) clearTimeout(promptFlashTimer);
+    promptFlashTimer = setTimeout(() => {
+      promptFlashTimer = null;
+      setPromptFlashTopPx(null);
+    }, 650);
+  };
+
+  // Ghostty / VS Code 同款:按 OSC 133;A 锚点在上下命令之间秒跳
+  const jumpToPrompt = (dir: -1 | 1) => {
+    if (!term) return;
+    pruneDisposedBlocks();
+    const lines = Array.from(
+      new Set(
+        commandBlocks
+          .map((b) => b.promptMarker.line)
+          .filter((ln) => ln >= 0),
+      ),
+    ).sort((a, b) => a - b);
+    if (lines.length === 0) return;
+
+    const buf = term.buffer.active;
+    const anchor =
+      lastJumpedPromptLine !== null &&
+      lastJumpedPromptLine >= buf.viewportY &&
+      lastJumpedPromptLine < buf.viewportY + term.rows
+        ? lastJumpedPromptLine
+        : dir < 0
+          ? buf.viewportY + Math.min(2, Math.floor(term.rows / 4))
+          : buf.viewportY;
+
+    if (dir < 0) {
+      let target: number | null = null;
+      for (let i = lines.length - 1; i >= 0; i--) {
+        if (lines[i] < anchor) {
+          target = lines[i];
+          break;
+        }
+      }
+      if (target !== null) {
+        lastJumpedPromptLine = target;
+        const scrollTarget = Math.max(0, target - 1);
+        term.scrollToLine(scrollTarget);
+        flashViewportRow(target - term.buffer.active.viewportY);
+      }
+    } else {
+      let target: number | null = null;
+      for (let i = 0; i < lines.length; i++) {
+        if (lines[i] > anchor) {
+          target = lines[i];
+          break;
+        }
+      }
+      if (target !== null) {
+        lastJumpedPromptLine = target;
+        const scrollTarget = Math.max(0, target - 1);
+        term.scrollToLine(scrollTarget);
+        flashViewportRow(target - term.buffer.active.viewportY);
+      } else {
+        lastJumpedPromptLine = null;
+        term.scrollToBottom();
+      }
+    }
+  };
+
+  // 提取右键所在位置(或最近一条已完成命令)的输出文本(自动合并软折行)
+  const extractCommandOutputAt = (clickAbsRow: number | null): string | null => {
+    if (!term) return null;
+    pruneDisposedBlocks();
+    const buf = term.buffer.active;
+    const candidates = commandBlocks.filter(
+      (b) => b.outputStartMarker !== null && !b.outputStartMarker.isDisposed,
+    );
+    if (candidates.length === 0) return null;
+
+    let chosen: CommandBlock | null = null;
+    if (clickAbsRow !== null) {
+      for (let i = candidates.length - 1; i >= 0; i--) {
+        const b = candidates[i];
+        const pLine = b.promptMarker.line;
+        const eLine =
+          b.outputEndMarker && !b.outputEndMarker.isDisposed
+            ? b.outputEndMarker.line
+            : buf.baseY + buf.cursorY;
+        if (clickAbsRow >= pLine && clickAbsRow <= eLine) {
+          chosen = b;
+          break;
+        }
+      }
+    }
+    if (!chosen) {
+      chosen = candidates[candidates.length - 1];
+    }
+
+    let promptEndRow = chosen.promptMarker.line;
+    while (promptEndRow + 1 < buf.length && buf.getLine(promptEndRow + 1)?.isWrapped) {
+      promptEndRow++;
+    }
+    const rawStart = chosen.outputStartMarker!.line;
+    // PowerShell 在 AcceptLine 换行前发 133;C,zsh preexec 在换行后发 133;C —— 两边自适应
+    const startLine = rawStart <= promptEndRow ? promptEndRow + 1 : rawStart;
+    const endLine =
+      chosen.outputEndMarker && !chosen.outputEndMarker.isDisposed
+        ? chosen.outputEndMarker.line - 1
+        : buf.baseY + buf.cursorY;
+    if (endLine < startLine) return null;
+
+    const paragraphs: string[] = [];
+    for (let r = startLine; r <= endLine && r < buf.length; r++) {
+      const line = buf.getLine(r);
+      if (!line) continue;
+      const piece = line.translateToString(true);
+      if (line.isWrapped && paragraphs.length > 0) {
+        paragraphs[paragraphs.length - 1] += piece;
+      } else {
+        paragraphs.push(piece);
+      }
+    }
+    while (paragraphs.length > 0 && paragraphs[paragraphs.length - 1].trim() === "") {
+      paragraphs.pop();
+    }
+    const joined = paragraphs.join("\n");
+    return joined.trim().length > 0 ? joined : null;
+  };
+
+  const openQuickSelect = () => {
+    if (!term || terminalId === null) return;
+    const m = getScreenMetrics();
+    if (!m) return;
+    const hints = scanQuickSelectHints(term);
+    if (hints.length === 0) return;
+    setQuickSelectState({
+      hints,
+      cellWidth: m.cellWidth,
+      cellHeight: m.cellHeight,
+      offsetLeft: m.offsetLeft,
+      offsetTop: m.offsetTop,
+    });
   };
 
   // 粘贴图片/文本注入。
@@ -594,6 +823,14 @@ export function Terminal(props: TerminalProps) {
         // 等价于"拖拽文件入终端"。见 anthropics/claude-code#4705 / #27904 / #62208。
         term.paste(r.path);
       } else if (r.kind === "text") {
+        if (
+          terminalPasteProtection() &&
+          /[\r\n]/.test(r.text) &&
+          !term.modes.bracketedPasteMode
+        ) {
+          setPendingPasteText(r.text);
+          return;
+        }
         term.paste(r.text);
       }
       // 粘贴后把键盘焦点交回 xterm —— 右键菜单粘贴会让 activeElement 漂到菜单,
@@ -605,21 +842,21 @@ export function Terminal(props: TerminalProps) {
   };
 
   // per-terminal 命令通过 keybindings dispatcher 路由 (用户改 toml 立即生效).
-  //   find_in_terminal / font_size_up/down/reset / scroll_to_bottom
-  // 之前这几个硬编码在 onWinKeydown 里, 用户改 keybindings.toml 不会生效 — 现在统一走 store.
   const perTerminalDispatcher = kbCreateDispatcher({
     find_in_terminal: () => {
       if (terminalId === null || !term) return;
-      setSearchOpen(true);
-      requestAnimationFrame(() => {
-        searchInputEl?.focus();
-        searchInputEl?.select();
-      });
+      openSearchOverlay();
     },
     font_size_up: () => setTerminalFontSize(fontSize() + 1),
     font_size_down: () => setTerminalFontSize(fontSize() - 1),
     font_size_reset: () => setTerminalFontSize(FONT_DEFAULT),
-    scroll_to_bottom: () => term?.scrollToBottom(),
+    scroll_to_bottom: () => {
+      lastJumpedPromptLine = null;
+      term?.scrollToBottom();
+    },
+    jump_prev_prompt: () => jumpToPrompt(-1),
+    jump_next_prompt: () => jumpToPrompt(1),
+    quick_select: () => openQuickSelect(),
   });
 
   // Win32 Input Mode 孤儿 keyup 防护:onWinKeydown 或 customKeyEventHandler 拦截 keydown 后,
@@ -783,12 +1020,57 @@ export function Terminal(props: TerminalProps) {
     e.clipboardData.setData("text/plain", normalizeGraphemes(sel));
   };
 
+  // 鼠标左键单击输入行移动光标:记录 mousedown 起点与时间以排除拖拽选区
+  let mouseDownInfo: { x: number; y: number; t: number; button: number } | null = null;
+  const onHostMouseDown = (e: MouseEvent) => {
+    if (e.button === 0) {
+      mouseDownInfo = { x: e.clientX, y: e.clientY, t: e.timeStamp, button: e.button };
+    } else {
+      mouseDownInfo = null;
+    }
+  };
+  const onHostMouseUp = (e: MouseEvent) => {
+    const info = mouseDownInfo;
+    mouseDownInfo = null;
+    if (!info || !term || terminalId === null) return;
+    if (!terminalClickMovesCursor() && !e.altKey) return;
+    if (e.button !== 0 || e.detail !== 1) return;
+    if (e.metaKey || e.ctrlKey || e.shiftKey) return;
+    if (e.timeStamp - info.t > 450) return;
+    if (Math.hypot(e.clientX - info.x, e.clientY - info.y) >= 5) return;
+    if (term.hasSelection() || ctxMenu()) return;
+
+    const m = getScreenMetrics();
+    if (!m) return;
+    const relX = e.clientX - m.screenRect.left;
+    const relY = e.clientY - m.screenRect.top;
+    if (relX < 0 || relY < 0 || relX > m.screenRect.width || relY > m.screenRect.height) return;
+
+    const col0 = Math.floor(relX / m.cellWidth);
+    const row0 = Math.floor(relY / m.cellHeight);
+    const seq = computeClickMoveSequence(term, col0, row0, osc133PromptEnd);
+    if (seq) {
+      writePty(terminalId, ENCODER.encode(seq)).catch((err) =>
+        console.error("[terminal] click-move writePty failed", err),
+      );
+    }
+  };
+
   // 终端区右键 — 阻止系统默认菜单(macOS Cut/Copy/Spelling 等),弹自定义菜单
   const onHostContextMenu = (e: MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
     const sel = term?.getSelection() ?? "";
-    setCtxMenu({ x: e.clientX, y: e.clientY, hasSel: sel.length > 0 });
+    let clickAbsRow: number | null = null;
+    const m = getScreenMetrics();
+    if (m && term) {
+      const relY = e.clientY - m.screenRect.top;
+      if (relY >= 0 && relY <= m.screenRect.height) {
+        clickAbsRow = term.buffer.active.viewportY + Math.floor(relY / m.cellHeight);
+      }
+    }
+    const cmdOutput = extractCommandOutputAt(clickAbsRow);
+    setCtxMenu({ x: e.clientX, y: e.clientY, hasSel: sel.length > 0, cmdOutput });
   };
   // E2E:暴露 terminal_id + term 实例 给测试用
   const setHostAttrs = (id: number | null) => {
@@ -846,11 +1128,20 @@ export function Terminal(props: TerminalProps) {
       scrollback: 10000,
       cursorStyle: terminalCursorStyle(),
       cursorBlink: terminalCursorBlink(),
+      // 关闭 xterm 内置的按 cell 计数 altClickMovesCursor(中文宽字符会错位一倍且误点历史乱发方向键),
+      // 改用 VibeTerm 自身的字素级 click-cursor 实现
+      altClickMovesCursor: false,
+      // 允许按住 Option/Alt 在 vim/tmux 鼠标捕获模式下强制拉取普通文本选区
+      macOptionClickForcesSelection: true,
+      minimumContrastRatio: terminalMinContrast(),
       allowProposedApi: true,
       linkHandler: {
         activate(event, uri) {
           if (event.metaKey || event.ctrlKey) {
-            openExternal(uri).catch((err) => console.warn("[terminal] openExternal failed", err));
+            const ed = terminalExternalEditor();
+            openExternal(uri, ed !== "reveal" ? { editor: ed } : undefined).catch((err) =>
+              console.warn("[terminal] openExternal failed", err),
+            );
           }
         },
       },
@@ -888,62 +1179,93 @@ export function Terminal(props: TerminalProps) {
     });
     term.loadAddon(webLinks);
 
-    // 文件路径 link provider — 同样要求 Cmd/Ctrl + Click
+    // OSC 133 命令边界注册:记录 prompt 锚点、prompt 结束列(133;B)与输出起止行(133;C / 133;D)
+    osc133Dispose = term.parser.registerOscHandler(133, (data) => {
+      if (!term) return true;
+      const kind = data[0];
+      if (kind === "A") {
+        pruneDisposedBlocks();
+        const prev = commandBlocks[commandBlocks.length - 1];
+        if (prev && prev.outputStartMarker && !prev.outputEndMarker) {
+          prev.outputEndMarker = term.registerMarker(0) ?? null;
+        }
+        const pm = term.registerMarker(0);
+        if (pm) {
+          commandBlocks.push({
+            promptMarker: pm,
+            outputStartMarker: null,
+            outputEndMarker: null,
+          });
+          if (commandBlocks.length > MAX_COMMAND_BLOCKS) {
+            const dropped = commandBlocks.shift();
+            dropped?.promptMarker.dispose();
+            dropped?.outputStartMarker?.dispose();
+            dropped?.outputEndMarker?.dispose();
+          }
+        }
+      } else if (kind === "B") {
+        const buf = term.buffer.active;
+        osc133PromptEnd = {
+          absRow: buf.baseY + buf.cursorY,
+          col0: buf.cursorX,
+        };
+      } else if (kind === "C") {
+        const m = term.registerMarker(0);
+        if (m) {
+          const cur = commandBlocks[commandBlocks.length - 1];
+          if (cur && !cur.outputStartMarker) {
+            cur.outputStartMarker = m;
+          } else {
+            const pm = term.registerMarker(0);
+            if (pm) {
+              commandBlocks.push({
+                promptMarker: pm,
+                outputStartMarker: m,
+                outputEndMarker: null,
+              });
+            } else {
+              m.dispose();
+            }
+          }
+        }
+      } else if (kind === "D") {
+        const cur = commandBlocks[commandBlocks.length - 1];
+        if (cur && cur.outputStartMarker && !cur.outputEndMarker) {
+          cur.outputEndMarker = term.registerMarker(0) ?? null;
+        }
+      }
+      return true;
+    });
+
+    // 文件路径(绝对 / ~ / Windows 盘符 / 相对路径)与跨折行 URL link provider — 要求 Cmd/Ctrl + Click
     term.registerLinkProvider({
       provideLinks(bufferLineNumber, callback) {
         if (!term) return callback(undefined);
-        const line = term.buffer.active.getLine(bufferLineNumber - 1);
-        if (!line) return callback(undefined);
-        // CJK 一等公民:link provider 的 range.x 是 1-based 显示列(cell),而正则的
-        // m.index 是 UTF-16 code unit 下标 —— CJK 宽字符 1 code unit 占 2 cell,emoji /
-        // 代理对 2 code unit 占 2 cell,ZWJ 序列多 code unit 占 1 个 cell。
-        // xterm 5.5 内部 BufferLine.translateToString 有 outColumns 参数正好给出这张
-        // "code unit → 0-based 起始 cell" 表,但公共 BufferLineApiView 不转发它,
-        // 故按同样逻辑自建:逐 cell 取 getChars()(空 cell 补空格),按 width 前进,
-        // 末尾推一个哨兵(= 行末 cell),使 cols[endIdx + 1] 恒为"最后 code unit 之后的 cell"。
-        const cols: number[] = [];
-        let text = "";
-        let cell = 0;
-        for (; cell < line.length; ) {
-          const c = line.getCell(cell);
-          const chars = c?.getChars() || " ";
-          text += chars;
-          for (let i = 0; i < chars.length; i++) cols.push(cell);
-          cell += (c?.getWidth() ?? 1) || 1; // 与 translateToString 一致:至少前进 1
-        }
-        cols.push(cell);
-        const links: {
-          range: { start: { x: number; y: number }; end: { x: number; y: number } };
-          text: string;
-          activate: (e: MouseEvent, t: string) => void;
-        }[] = [];
-        FILE_PATH_REGEX.lastIndex = 0;
-        for (let m = FILE_PATH_REGEX.exec(text); m !== null; m = FILE_PATH_REGEX.exec(text)) {
-          const path = m[1];
-          // path 在字符串中的起始/结束字符索引
-          const startCharIdx = (m.index ?? 0) + (m[0].length - path.length);
-          const endCharIdx = startCharIdx + path.length - 1;
-          // 映射到 1-based 显示列:start 取首 code unit 所在 cell;end 取最后 code unit
-          // 之后的 cell 号(0-based)== 最后 cell 的 1-based 列(含宽字符的第 2 列)
-          const startCol = cols[startCharIdx] + 1;
-          const endCol = cols[endCharIdx + 1];
-          // 去掉 `:line:col` 后缀传给 OS open(open 不识别这种语法)
-          const fsPath = path.replace(/:\d+(?::\d+)?$/, "");
-          links.push({
-            range: {
-              start: { x: startCol, y: bufferLineNumber },
-              end: { x: endCol, y: bufferLineNumber },
-            },
-            text: path,
-            activate: (e) => {
-              if (!(e.metaKey || e.ctrlKey)) return;
-              openExternal(fsPath).catch((err) =>
-                console.warn("[terminal] open path failed", err),
-              );
-            },
-          });
-        }
-        callback(links);
+        const links = scanBufferLineLinks(term, bufferLineNumber, (e, item) => {
+          if (!(e.metaKey || e.ctrlKey)) return;
+          void (async () => {
+            const ed = terminalExternalEditor();
+            const isUrl = /^https?:\/\//i.test(item.target);
+            if (isUrl) {
+              await openExternal(item.target);
+              return;
+            }
+            const target =
+              ed === "reveal" || ed === "system"
+                ? item.target.replace(/:\d+(?::\d+)?$/, "")
+                : item.target;
+            let cwd: string | null = null;
+            if (item.isRelative && terminalId !== null) {
+              cwd = await getTerminalCwd(terminalId).catch(() => null);
+            }
+            const opts =
+              cwd !== null || ed !== "reveal"
+                ? { cwd, editor: ed !== "reveal" ? ed : null }
+                : undefined;
+            await openExternal(target, opts);
+          })().catch((err) => console.warn("[terminal] open path failed", err));
+        });
+        callback(links.length > 0 ? links : undefined);
       },
     });
 
@@ -973,17 +1295,16 @@ export function Terminal(props: TerminalProps) {
         if (e.type === "keydown" && e.code) suppressedKeyCodes.add(e.code);
         return false;
       }
+      const xt = term as (XTerm & {
+        _core?: { coreService?: { kittyKeyboard?: { flags?: number } } };
+      }) | null;
+      const kittyFlags = xt?._core?.coreService?.kittyKeyboard?.flags ?? 0;
+      const enhancedKeys = Boolean(xt?.modes.win32InputMode) || (kittyFlags & 0b1011) !== 0;
+
       // Shift+Enter 换行:
       // - 若 TUI 已启用 Kitty Keyboard Protocol 或 Win32 Input Mode → 放行给 xterm 6.1 原生编码(如 CSI 13;2u)
       // - 否则(普通 shell / 未协商 Kitty 的 CLI)→ 发送行业通用 ESC+CR (\x1b\r)
       if (e.key === "Enter" && e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {
-        const xt = term as (XTerm & {
-          _core?: { coreService?: { kittyKeyboard?: { flags?: number } } };
-        }) | null;
-        const kittyFlags = xt?._core?.coreService?.kittyKeyboard?.flags ?? 0;
-        // Kitty 仅在 disambiguate(bit0) / report_event_types(bit1) / report_all_keys(bit3)
-        // 之一开启时才把 Shift+Enter 编码为 CSI 13;2u;仅开 bit2(alternate keys) 不编码
-        const enhancedKeys = Boolean(xt?.modes.win32InputMode) || (kittyFlags & 0b1011) !== 0;
         if (enhancedKeys) return true;
         if (e.type === "keydown") {
           if (e.code) suppressedKeyCodes.add(e.code);
@@ -991,6 +1312,53 @@ export function Terminal(props: TerminalProps) {
           term?.input("\x1b\r", true);
         }
         return false;
+      }
+
+      // 自然文本编辑键位(Ghostty / iTerm2 Natural Text Editing):
+      //   - macOS Cmd+Left / Cmd+Right / Cmd+Backspace → 跳行首(\x01) / 跳行尾(\x05) / 删至行首(\x15)
+      //   - Option/Alt+Left / Right / Backspace(非增强键盘协议、非 AltGr)→ 按词左移(\x1bb) / 右移(\x1bf) / 删词(\x1b\x7f)
+      if (isMacPlatform() && e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+        const cmdSeq =
+          e.key === "ArrowLeft"
+            ? "\x01"
+            : e.key === "ArrowRight"
+              ? "\x05"
+              : e.key === "Backspace"
+                ? "\x15"
+                : null;
+        if (cmdSeq !== null) {
+          if (e.type === "keydown") {
+            if (e.code) suppressedKeyCodes.add(e.code);
+            e.preventDefault();
+            term?.input(cmdSeq, true);
+          }
+          return false;
+        }
+      }
+      if (
+        !enhancedKeys &&
+        e.altKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.shiftKey &&
+        !e.getModifierState?.("AltGraph")
+      ) {
+        const altSeq =
+          e.key === "ArrowLeft"
+            ? "\x1bb"
+            : e.key === "ArrowRight"
+              ? "\x1bf"
+              : e.key === "Backspace"
+                ? "\x1b\x7f"
+                : null;
+        if (altSeq !== null) {
+          if (e.type === "keydown") {
+            if (e.code) suppressedKeyCodes.add(e.code);
+            e.preventDefault();
+            term?.input(altSeq, true);
+          }
+          return false;
+        }
       }
       if (e.type === "keydown" && e.code) suppressedKeyCodes.delete(e.code);
       return true;
@@ -1006,6 +1374,26 @@ export function Terminal(props: TerminalProps) {
     // 直送监听挂 hostEl capture(不挂 textarea):见 onHostInputCapture 注释。
     // 附带的好处:renderer 整层重建(repairTick)不触碰 hostEl,监听天然存活。
     hostEl.addEventListener("input", onHostInputCapture, true);
+    hostEl.addEventListener("mousedown", onHostMouseDown);
+    hostEl.addEventListener("mouseup", onHostMouseUp);
+
+    // 跟踪滚动状态(驱动「↓ 回到底部 / 新输出」悬浮胶囊)与选中自动复制
+    const syncScrollState = () => {
+      if (!term) return;
+      const buf = term.buffer.active;
+      const up = buf.baseY - buf.viewportY > 1;
+      setScrolledUp(up);
+      if (!up) setHasUnreadBelow(false);
+    };
+    onScrollDispose = term.onScroll(() => syncScrollState());
+    onWriteParsedDispose = term.onWriteParsed(() => syncScrollState());
+    onSelectionDispose = term.onSelectionChange(() => {
+      if (!terminalCopyOnSelect() || !term) return;
+      const sel = term.getSelection();
+      if (sel) {
+        writeClipboardText(normalizeGraphemes(sel)).catch(console.error);
+      }
+    });
 
     requestAnimationFrame(async () => {
       if (disposed) return;
@@ -1033,6 +1421,7 @@ export function Terminal(props: TerminalProps) {
         if (pendingChunks !== null) {
           pendingChunks.push(bytes);
         } else {
+          if (scrolledUp()) setHasUnreadBelow(true);
           term?.write(bytes);
         }
       };
@@ -1045,10 +1434,19 @@ export function Terminal(props: TerminalProps) {
         // 全新 PTY 先写本地快照再 flush 缓冲 chunk;attach 命中则跳过本地快照直接 flush ring 回放。
         const snapKey = props.slotId !== undefined ? `${props.taskId}:${props.slotId}` : null;
         const restored = snapKey ? peekScrollback(snapKey) : null;
+        let initialCwd: string | null = null;
+        if (props.resolveInitialCwd) {
+          try {
+            initialCwd = (await props.resolveInitialCwd()) ?? null;
+          } catch {
+            initialCwd = null;
+          }
+        }
+        if (disposed || !term) return;
         const opts = {
           rows: xt.rows,
           cols: xt.cols,
-          cwd: null,
+          cwd: initialCwd,
           command: null,
           args: null,
           env: null,
@@ -1242,13 +1640,15 @@ export function Terminal(props: TerminalProps) {
     }
   });
 
-  // 光标样式 / 闪烁变化:不影响布局,直接改 options
+  // 光标样式 / 闪烁 / 最小对比度变化:不影响布局,直接改 options
   createEffect(() => {
     const style = terminalCursorStyle();
     const blink = terminalCursorBlink();
+    const contrast = terminalMinContrast();
     if (!term) return;
     term.options.cursorStyle = style;
     term.options.cursorBlink = blink;
+    term.options.minimumContrastRatio = contrast;
   });
 
   // GPU 渲染层自愈:订阅 module 级 repairTick(触发源与"为什么是整层重建
@@ -1287,8 +1687,22 @@ export function Terminal(props: TerminalProps) {
       clearTimeout(resizeFitTimer);
       resizeFitTimer = null;
     }
+    if (promptFlashTimer !== null) {
+      clearTimeout(promptFlashTimer);
+      promptFlashTimer = null;
+    }
     onDataDispose?.dispose();
     onResizeDispose?.dispose();
+    onScrollDispose?.dispose();
+    onWriteParsedDispose?.dispose();
+    onSelectionDispose?.dispose();
+    osc133Dispose?.dispose();
+    for (const b of commandBlocks) {
+      b.promptMarker.dispose();
+      b.outputStartMarker?.dispose();
+      b.outputEndMarker?.dispose();
+    }
+    commandBlocks.length = 0;
     dragDropUnlisten?.();
     unregisterFocus?.();
     unregisterSnapshot?.();
@@ -1298,6 +1712,8 @@ export function Terminal(props: TerminalProps) {
     hostEl?.removeEventListener("contextmenu", onHostContextMenu);
     hostEl?.removeEventListener("copy", onHostCopy, true);
     hostEl?.removeEventListener("focusin", reconcileSize);
+    hostEl?.removeEventListener("mousedown", onHostMouseDown);
+    hostEl?.removeEventListener("mouseup", onHostMouseUp);
     term?.textarea?.removeEventListener("compositionstart", onCompositionStart);
     term?.textarea?.removeEventListener("compositionend", onCompositionEnd);
     term?.textarea?.removeEventListener("compositioncancel", onCompositionReset);
@@ -1377,8 +1793,13 @@ export function Terminal(props: TerminalProps) {
               const v = e.currentTarget.value;
               setSearchTerm(v);
               // 增量搜索:每次按键即时找一次(addon 内部 debounced)
-              if (v && search) search.findNext(v, SEARCH_OPTS);
-              else {
+              if (v && search) {
+                try {
+                  search.findNext(v, buildSearchOpts());
+                } catch {
+                  setSearchCounter(null);
+                }
+              } else {
                 search?.clearDecorations();
                 setSearchCounter(null);
               }
@@ -1391,9 +1812,46 @@ export function Terminal(props: TerminalProps) {
               outline: "none",
               color: "var(--color-text)",
               "font-size": "12px",
-              width: "180px",
+              width: "168px",
             }}
           />
+          <button
+            type="button"
+            data-testid="terminal-search-case"
+            title={t("terminal.search.match_case")}
+            onClick={() => {
+              setSearchCaseSensitive((v) => !v);
+              findNext();
+            }}
+            style={{
+              ...searchBtnStyle(),
+              "font-weight": 600,
+              color: searchCaseSensitive() ? "var(--color-accent)" : "var(--color-text-2)",
+              background: searchCaseSensitive() ? "var(--color-accent-subtle)" : "transparent",
+              "border-radius": "3px",
+            }}
+          >
+            Aa
+          </button>
+          <button
+            type="button"
+            data-testid="terminal-search-regex"
+            title={t("terminal.search.regex")}
+            onClick={() => {
+              setSearchRegex((v) => !v);
+              findNext();
+            }}
+            style={{
+              ...searchBtnStyle(),
+              "font-family": "var(--font-mono)",
+              "font-weight": 600,
+              color: searchRegex() ? "var(--color-accent)" : "var(--color-text-2)",
+              background: searchRegex() ? "var(--color-accent-subtle)" : "transparent",
+              "border-radius": "3px",
+            }}
+          >
+            .*
+          </button>
           <Show when={searchCounter()}>
             {(c) => (
               <span
@@ -1435,6 +1893,228 @@ export function Terminal(props: TerminalProps) {
             ×
           </button>
         </div>
+      </Show>
+
+      {/* OSC 133 命令跳转视觉定位高亮条 */}
+      <Show when={promptFlashTopPx()}>
+        {(topPx) => (
+          <div
+            aria-hidden="true"
+            style={{
+              position: "absolute",
+              left: "4px",
+              right: "14px",
+              top: `${topPx()}px`,
+              height: "20px",
+              background: "var(--color-accent-subtle)",
+              "border-left": "3px solid var(--color-accent)",
+              "border-radius": "2px",
+              "pointer-events": "none",
+              "z-index": 4,
+            }}
+          />
+        )}
+      </Show>
+
+      {/* 上翻历史时的「↓ 回到底部 / 新输出」悬浮小胶囊 */}
+      <Show when={scrolledUp()}>
+        <button
+          type="button"
+          data-testid="terminal-scroll-bottom-pill"
+          onClick={() => {
+            lastJumpedPromptLine = null;
+            term?.scrollToBottom();
+            setScrolledUp(false);
+            setHasUnreadBelow(false);
+            term?.focus();
+          }}
+          style={{
+            position: "absolute",
+            bottom: "12px",
+            right: "18px",
+            display: "inline-flex",
+            "align-items": "center",
+            gap: "6px",
+            padding: "4px 10px",
+            background: "var(--color-surface)",
+            color: hasUnreadBelow() ? "var(--color-accent)" : "var(--color-text)",
+            border: `1px solid ${hasUnreadBelow() ? "var(--color-accent)" : "var(--color-border)"}`,
+            "border-radius": "999px",
+            "font-size": "11px",
+            "font-weight": 500,
+            cursor: "pointer",
+            "box-shadow": "0 4px 12px rgba(0,0,0,0.35)",
+            "z-index": 5,
+          }}
+        >
+          {hasUnreadBelow() && (
+            <span
+              style={{
+                width: "6px",
+                height: "6px",
+                "border-radius": "50%",
+                background: "var(--color-accent)",
+              }}
+            />
+          )}
+          <span>↓ {hasUnreadBelow() ? t("terminal.scroll.new_output") : t("terminal.scroll.to_bottom")}</span>
+        </button>
+      </Show>
+
+      {/* QuickSelect 无鼠标角标提取浮层 */}
+      <Show when={quickSelectState()} keyed>
+        {(qs) => (
+          <QuickSelectOverlay
+            hints={qs.hints}
+            cellWidth={qs.cellWidth}
+            cellHeight={qs.cellHeight}
+            offsetLeft={qs.offsetLeft}
+            offsetTop={qs.offsetTop}
+            onPick={(picked, mode) => {
+              setQuickSelectState(null);
+              if (mode === "insert") {
+                term?.paste(picked);
+              } else {
+                writeClipboardText(normalizeGraphemes(picked)).catch(console.error);
+              }
+              requestAnimationFrame(() => term?.focus());
+            }}
+            onClose={() => {
+              setQuickSelectState(null);
+              requestAnimationFrame(() => term?.focus());
+            }}
+          />
+        )}
+      </Show>
+
+      {/* 非 Bracketed-Paste 多行粘贴安全确认框 */}
+      <Show when={pendingPasteText()} keyed>
+        {(raw) => {
+          const lineCount = () => raw.split(/\r\n|\r|\n/).length;
+          const preview = () =>
+            raw
+              .split(/\r\n|\r|\n/)
+              .slice(0, 4)
+              .join("\n");
+          const closeConfirm = () => {
+            setPendingPasteText(null);
+            requestAnimationFrame(() => term?.focus());
+          };
+          return (
+            <div
+              data-testid="terminal-paste-confirm"
+              onClick={closeConfirm}
+              style={{
+                position: "absolute",
+                inset: 0,
+                background: "rgba(0,0,0,0.45)",
+                display: "flex",
+                "align-items": "center",
+                "justify-content": "center",
+                "z-index": 9,
+              }}
+            >
+              <div
+                onClick={(e) => e.stopPropagation()}
+                style={{
+                  background: "var(--color-surface)",
+                  border: "1px solid var(--color-border)",
+                  "border-radius": "8px",
+                  padding: "14px 16px",
+                  width: "min(420px, calc(100% - 24px))",
+                  "box-shadow": "0 10px 28px rgba(0,0,0,0.5)",
+                  display: "flex",
+                  "flex-direction": "column",
+                  gap: "10px",
+                }}
+              >
+                <div style={{ "font-size": "13px", "font-weight": 600, color: "var(--color-text)" }}>
+                  {t("terminal.paste_confirm.title", { count: String(lineCount()) })}
+                </div>
+                <div style={{ "font-size": "11px", color: "var(--color-text-2)", "line-height": "1.5" }}>
+                  {t("terminal.paste_confirm.desc")}
+                </div>
+                <pre
+                  style={{
+                    margin: 0,
+                    padding: "8px",
+                    background: "var(--color-bg)",
+                    border: "1px solid var(--color-border)",
+                    "border-radius": "4px",
+                    "font-family": "var(--font-mono)",
+                    "font-size": "11px",
+                    color: "var(--color-text)",
+                    "max-height": "88px",
+                    overflow: "auto",
+                    "white-space": "pre-wrap",
+                    "word-break": "break-all",
+                  }}
+                >
+                  {preview()}
+                </pre>
+                <div style={{ display: "flex", "justify-content": "flex-end", gap: "8px" }}>
+                  <button
+                    type="button"
+                    onClick={closeConfirm}
+                    style={{
+                      padding: "4px 10px",
+                      background: "transparent",
+                      color: "var(--color-text-2)",
+                      border: "1px solid var(--color-border)",
+                      "border-radius": "4px",
+                      cursor: "pointer",
+                      "font-size": "12px",
+                    }}
+                  >
+                    {t("dialog.cancel")}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="terminal-paste-trim-btn"
+                    onClick={() => {
+                      const trimmed = raw.replace(/[\r\n]+$/, "");
+                      setPendingPasteText(null);
+                      if (trimmed) term?.paste(trimmed);
+                      requestAnimationFrame(() => term?.focus());
+                    }}
+                    style={{
+                      padding: "4px 10px",
+                      background: "transparent",
+                      color: "var(--color-text)",
+                      border: "1px solid var(--color-border)",
+                      "border-radius": "4px",
+                      cursor: "pointer",
+                      "font-size": "12px",
+                    }}
+                  >
+                    {t("terminal.paste_confirm.paste_trimmed")}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="terminal-paste-anyway-btn"
+                    onClick={() => {
+                      setPendingPasteText(null);
+                      term?.paste(raw);
+                      requestAnimationFrame(() => term?.focus());
+                    }}
+                    style={{
+                      padding: "4px 10px",
+                      background: "var(--color-accent)",
+                      color: "var(--color-bg)",
+                      border: "none",
+                      "border-radius": "4px",
+                      cursor: "pointer",
+                      "font-size": "12px",
+                      "font-weight": 600,
+                    }}
+                  >
+                    {t("terminal.paste_confirm.paste_anyway")}
+                  </button>
+                </div>
+              </div>
+            </div>
+          );
+        }}
       </Show>
       {/* keyed:每次右键都重建菜单 DOM,ref 里的视口夹取才会对新坐标重跑 */}
       <Show when={ctxMenu()} keyed>
@@ -1501,12 +2181,31 @@ export function Terminal(props: TerminalProps) {
                   closeCtxMenu();
                 }}
               />
+              <CtxItem
+                testid="ctxmenu-copy-cmd-output"
+                label={t("ctxmenu.terminal.copy_output")}
+                disabled={!m.cmdOutput}
+                onClick={() => {
+                  if (m.cmdOutput) {
+                    writeClipboardText(normalizeGraphemes(m.cmdOutput)).catch(console.error);
+                  }
+                  closeCtxMenu();
+                }}
+              />
               <CtxSep />
               <CtxItem
                 label={t("ctxmenu.terminal.find")}
                 onClick={() => {
                   closeCtxMenu();
                   openSearchOverlay();
+                }}
+              />
+              <CtxItem
+                testid="ctxmenu-quick-select"
+                label={t("ctxmenu.terminal.quick_select")}
+                onClick={() => {
+                  closeCtxMenu();
+                  openQuickSelect();
                 }}
               />
               <CtxItem

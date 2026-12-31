@@ -108,6 +108,28 @@ async function installTauriMock(page: Page) {
         { command: "command_palette", keys: "Mod+K", when: null },
         { command: "open_settings", keys: "Mod+,", when: null },
         { command: "new_task", keys: "Mod+N", when: null },
+        { command: "new_terminal", keys: "Mod+T", when: null },
+        { command: "close_terminal", keys: "Mod+W", when: null },
+        { command: "next_task", keys: "Mod+]", when: null },
+        { command: "prev_task", keys: "Mod+[", when: null },
+        { command: "jump_attention_task", keys: "Mod+Shift+U", when: null },
+        { command: "jump_last_task", keys: "Mod+Shift+J", when: null },
+        { command: "split_horizontal", keys: "Mod+D", when: null },
+        { command: "split_vertical", keys: "Mod+Shift+D", when: null },
+        { command: "close_split", keys: "Mod+Shift+W", when: null },
+        { command: "focus_split_left", keys: "Alt+Shift+ArrowLeft", when: null },
+        { command: "focus_split_right", keys: "Alt+Shift+ArrowRight", when: null },
+        { command: "focus_split_up", keys: "Alt+Shift+ArrowUp", when: null },
+        { command: "focus_split_down", keys: "Alt+Shift+ArrowDown", when: null },
+        { command: "toggle_split_zoom", keys: "Ctrl+Shift+Enter", when: null },
+        { command: "font_size_up", keys: "Mod+=", when: null },
+        { command: "font_size_down", keys: "Mod+-", when: null },
+        { command: "font_size_reset", keys: "Mod+0", when: null },
+        { command: "find_in_terminal", keys: "Mod+F", when: null },
+        { command: "jump_prev_prompt", keys: "Ctrl+Shift+ArrowUp", when: null },
+        { command: "jump_next_prompt", keys: "Ctrl+Shift+ArrowDown", when: null },
+        { command: "quick_select", keys: "Ctrl+Shift+H", when: null },
+        { command: "scroll_to_bottom", keys: "Mod+End", when: null },
         { command: "prompt_picker", keys: "DoubleTap+Mod", when: null },
       ],
     };
@@ -1382,7 +1404,7 @@ test.describe("Windows UA 兼容与回归", () => {
       term.reset();
       await new Promise<void>((r) =>
         term.write(
-          "err C:\\Users\\alice\\proj\\src\\main.rs:42:10 unc \\\\server\\share\\foo\r\n",
+          "err C:\\Users\\alice\\proj\\src\\main.rs:42:10 unc \\\\server\\share\\foo (/Users/mt/dev/TeraHi... · [/Users/mt/dev/TeraHi…] saved /tmp/report.txt.\r\n",
           r,
         ),
       );
@@ -1393,17 +1415,39 @@ test.describe("Windows UA 兼容与回归", () => {
         >((resolve) => provider.provideLinks(1, resolve));
         if (res) found.push(...res);
       }
-      const winLink = found.find((l) => l.text === "C:\\Users\\alice\\proj\\src\\main.rs:42:10");
-      if (winLink) {
-        winLink.activate(new MouseEvent("click", { ctrlKey: true }), winLink.text);
+      for (const expected of [
+        "C:\\Users\\alice\\proj\\src\\main.rs:42:10",
+        "/Users/mt/dev/TeraHi...",
+        "/Users/mt/dev/TeraHi…",
+        "/tmp/report.txt",
+      ]) {
+        const hit = found.find((l) => l.text === expected);
+        if (hit) hit.activate(new MouseEvent("click", { ctrlKey: true }), hit.text);
       }
+      // OSC 8 linkHandler:本机 file:// 超链接在按住 Ctrl/Cmd 点击时转发给 open_external
+      const osc8Term = term as unknown as {
+        options?: { linkHandler?: { activate?: (e: MouseEvent, uri: string) => void } };
+      };
+      osc8Term.options?.linkHandler?.activate?.(
+        new MouseEvent("click", { ctrlKey: true }),
+        "file:///Users/mt/dev/TeraHive/README.md#L12",
+      );
       return found.map((l) => l.text);
     });
     expect(linkResult).toContain("C:\\Users\\alice\\proj\\src\\main.rs:42:10");
+    expect(linkResult).toContain("/Users/mt/dev/TeraHi...");
+    expect(linkResult).toContain("/Users/mt/dev/TeraHi…");
+    expect(linkResult).toContain("/tmp/report.txt");
     expect(linkResult.some((t) => t.includes("server") || t.includes("share"))).toBe(false);
     await expect(async () => {
       const opened = await page.evaluate(() => (window as MockWindow).__openExternalCalls__ ?? []);
-      expect(opened).toEqual(["C:\\Users\\alice\\proj\\src\\main.rs"]);
+      expect(opened).toEqual([
+        "C:\\Users\\alice\\proj\\src\\main.rs",
+        "/Users/mt/dev/TeraHi...",
+        "/Users/mt/dev/TeraHi…",
+        "/tmp/report.txt",
+        "file:///Users/mt/dev/TeraHive/README.md#L12",
+      ]);
     }).toPass({ timeout: 3000 });
   });
 
@@ -1489,5 +1533,233 @@ test.describe("Windows UA 兼容与回归", () => {
       timeout: 3000,
     });
     await expect(page.locator('[data-testid="notify-dock-badge-toggle"]')).toHaveCount(0);
+  });
+
+  test("单击输入行移光标(中文宽字符字素级精准步数 + 历史区忽略)与自然按词编辑键位", async ({
+    page,
+  }) => {
+    await installTerminalWithPtyCapture(page, { taskName: "click-cursor" });
+    await page.goto("/");
+    await page.locator('[data-terminal-id="1"]').waitFor({ state: "attached", timeout: 10_000 });
+
+    // 写入 1 行历史 + 1 行带 OSC 133;B 的中文输入行(5 个汉字 = 10 cell,但应只发 3 次 ESC[D 移到第 3 个汉字前)
+    await page.evaluate(async () => {
+      const host = document.querySelector('[data-terminal-id="1"]') as HTMLElement & {
+        __vibeterm_term__: { reset: () => void; write: (s: string, cb?: () => void) => void };
+      };
+      const term = host.__vibeterm_term__;
+      term.reset();
+      await new Promise<void>((r) =>
+        term.write("history line output\r\n\x1b]133;A\x07> \x1b]133;B\x07你好世界呀", r),
+      );
+    });
+
+    // 1. 点击第 0 行(历史输出行):不得发出任何方向键
+    await page.evaluate(() => {
+      const screen = document.querySelector(".xterm-screen") as HTMLElement;
+      const rect = screen.getBoundingClientRect();
+      const x = rect.left + 30;
+      const y = rect.top + 4;
+      screen.dispatchEvent(
+        new MouseEvent("mousedown", { button: 0, clientX: x, clientY: y, bubbles: true }),
+      );
+      screen.dispatchEvent(
+        new MouseEvent("mouseup", { button: 0, detail: 1, clientX: x, clientY: y, bubbles: true }),
+      );
+    });
+    await page.waitForTimeout(80);
+    expect(await decodedPtyWrites(page)).toBe("");
+
+    // 2. 点击第 1 行(当前输入行 `> 你好世界呀` 中 `世` 所在的第 6 列: `> `[2] + `你好`[4] = col 6):
+    // 当前光标在末尾(`> `[2] + 5 个汉字[10] = col 12),距离 `世` 共 3 个汉字(`世界呀`) → 应只发 3 个 `\x1b[D`(而非 6 个!)
+    await page.evaluate(() => {
+      const host = document.querySelector('[data-terminal-id="1"]') as HTMLElement & {
+        __vibeterm_term__: { cols: number; rows: number };
+      };
+      const term = host.__vibeterm_term__;
+      const screen = document.querySelector(".xterm-screen") as HTMLElement;
+      const rect = screen.getBoundingClientRect();
+      const cellW = rect.width / term.cols;
+      const cellH = rect.height / term.rows;
+      const x = rect.left + cellW * 6.3;
+      const y = rect.top + cellH * 1.4;
+      screen.dispatchEvent(
+        new MouseEvent("mousedown", { button: 0, clientX: x, clientY: y, bubbles: true }),
+      );
+      screen.dispatchEvent(
+        new MouseEvent("mouseup", { button: 0, detail: 1, clientX: x, clientY: y, bubbles: true }),
+      );
+    });
+    await expect(async () => {
+      expect(await decodedPtyWrites(page)).toBe("\x1b[D\x1b[D\x1b[D");
+    }).toPass({ timeout: 3000 });
+
+    // 3. 自然按词移动/删词键位:Alt+ArrowLeft → \x1bb, Alt+Backspace → \x1b\x7f
+    await page.evaluate(() => {
+      (window as MockWindow).__ptyWrites__!.length = 0;
+    });
+    await page.locator(".xterm-helper-textarea").focus();
+    await page.keyboard.press("Alt+ArrowLeft");
+    await page.keyboard.press("Alt+Backspace");
+    await expect(async () => {
+      expect(await decodedPtyWrites(page)).toBe("\x1bb\x1b\x7f");
+    }).toPass({ timeout: 3000 });
+  });
+
+  test("OSC 133 右键复制命令输出、QuickSelect 角标提取与结合实时 CWD 的相对路径点击", async ({
+    page,
+  }) => {
+    await installTerminalWithPtyCapture(page, { taskName: "osc133-quick" });
+    await installClipboardMock(page);
+    await page.addInitScript(() => {
+      const w = window as MockWindow;
+      const extCalls: Array<{ target: string; cwd: unknown }> = [];
+      (w as unknown as { __extFullCalls__: typeof extCalls }).__extFullCalls__ = extCalls;
+      const orig = w.__TAURI_INTERNALS__!.invoke;
+      w.__TAURI_INTERNALS__!.invoke = (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === "get_terminal_cwd") {
+          return Promise.resolve("/Users/mt/dev/VibeTerm");
+        }
+        if (cmd === "open_external") {
+          extCalls.push({ target: String(args?.target ?? ""), cwd: args?.cwd ?? null });
+          return Promise.resolve(null);
+        }
+        return orig(cmd, args);
+      };
+    });
+
+    await page.goto("/");
+    await page.locator('[data-terminal-id="1"]').waitFor({ state: "attached", timeout: 10_000 });
+
+    await page.evaluate(async () => {
+      const host = document.querySelector('[data-terminal-id="1"]') as HTMLElement & {
+        __vibeterm_term__: { reset: () => void; write: (s: string, cb?: () => void) => void };
+      };
+      const term = host.__vibeterm_term__;
+      term.reset();
+      await new Promise<void>((r) =>
+        term.write(
+          "\x1b]133;A\x07$ cargo test\x1b]133;B\x07\r\n\x1b]133;C\x07FAIL src/main.rs:88:4 commit d3ec65a\r\n\x1b]133;D;1\x07\x1b]133;A\x07$ \x1b]133;B\x07",
+          r,
+        ),
+      );
+    });
+
+    // 1. 右键菜单「复制该条命令输出」只复制纯净命令输出行
+    const host = page.locator('[data-terminal-id="1"]');
+    await host.click({ button: "right", position: { x: 40, y: 24 } });
+    await page.locator('[data-testid="ctxmenu-copy-cmd-output"]').click();
+    await expect(async () => {
+      const clips = await page.evaluate(() => (window as MockWindow).__clipboardWrites__ ?? []);
+      expect(clips).toEqual(["FAIL src/main.rs:88:4 commit d3ec65a"]);
+    }).toPass({ timeout: 3000 });
+
+    // 2. QuickSelect 浮层:打开后能识别路径与 commit hash,点击角标复制到剪贴板
+    await host.click({ button: "right", position: { x: 40, y: 24 } });
+    await page.locator('[data-testid="ctxmenu-quick-select"]').click();
+    await expect(page.locator('[data-testid="terminal-quick-select"]')).toBeVisible({
+      timeout: 3000,
+    });
+    await page.locator('[data-testid="quick-select-hint-a"]').click();
+    await expect(page.locator('[data-testid="terminal-quick-select"]')).toHaveCount(0);
+    await expect(async () => {
+      const clips = await page.evaluate(() => (window as MockWindow).__clipboardWrites__ ?? []);
+      expect(clips[clips.length - 1]).toBe("src/main.rs:88:4");
+    }).toPass({ timeout: 3000 });
+
+    // 3. 相对路径 `src/main.rs:88:4` Ctrl+Click 自动附带终端实时 CWD 调用 open_external
+    await page.evaluate(async () => {
+      const h = document.querySelector('[data-terminal-id="1"]') as HTMLElement & {
+        __vibeterm_term__: {
+          _core: {
+            _linkProviderService: {
+              linkProviders: Array<{
+                provideLinks: (
+                  y: number,
+                  cb: (
+                    links:
+                      | Array<{ text: string; activate: (e: MouseEvent, text: string) => void }>
+                      | undefined,
+                  ) => void,
+                ) => void;
+              }>;
+            };
+          };
+        };
+      };
+      const found: Array<{ text: string; activate: (e: MouseEvent, text: string) => void }> = [];
+      for (const p of h.__vibeterm_term__._core._linkProviderService.linkProviders) {
+        const res = await new Promise<
+          Array<{ text: string; activate: (e: MouseEvent, text: string) => void }> | undefined
+        >((resolve) => p.provideLinks(2, resolve));
+        if (res) found.push(...res);
+      }
+      const relHit = found.find((l) => l.text === "src/main.rs:88:4");
+      relHit?.activate(new MouseEvent("click", { ctrlKey: true }), relHit.text);
+    });
+    await expect(async () => {
+      const calls = await page.evaluate(
+        () =>
+          (window as unknown as { __extFullCalls__: Array<{ target: string; cwd: unknown }> })
+            .__extFullCalls__,
+      );
+      expect(calls).toEqual([{ target: "src/main.rs", cwd: "/Users/mt/dev/VibeTerm" }]);
+    }).toPass({ timeout: 3000 });
+  });
+
+  test("分屏增强(新分屏继承实时 CWD + 单分屏临时放大)及设置快捷键总览与小技巧页", async ({
+    page,
+  }) => {
+    await installTerminalWithPtyCapture(page, { taskName: "splits-tips" });
+    await page.addInitScript(() => {
+      const w = window as MockWindow;
+      const spawnedCwds: Array<string | null> = [];
+      (w as unknown as { __spawnedCwds__: typeof spawnedCwds }).__spawnedCwds__ = spawnedCwds;
+      let nextTid = 1;
+      const orig = w.__TAURI_INTERNALS__!.invoke;
+      w.__TAURI_INTERNALS__!.invoke = (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === "get_terminal_cwd") {
+          return Promise.resolve("/Users/mt/dev/VibeTerm/web");
+        }
+        if (cmd === "spawn_terminal_in_task") {
+          const opts = (args?.opts ?? {}) as { cwd?: string | null };
+          spawnedCwds.push(opts.cwd ?? null);
+          return Promise.resolve({ terminal_id: nextTid++, sink_id: null });
+        }
+        return orig(cmd, args);
+      };
+    });
+
+    await page.goto("/");
+    await page.locator('[data-terminal-id="1"]').waitFor({ state: "attached", timeout: 10_000 });
+
+    // 1. 点击水平分屏:新分屏自动继承当前焦点终端的实时子目录 `/Users/mt/dev/VibeTerm/web`
+    await page.locator('[data-testid="split-h-btn"]').click();
+    await page.locator('[data-terminal-id="2"]').waitFor({ state: "attached", timeout: 10_000 });
+    const spawnedCwds = await page.evaluate(
+      () => (window as unknown as { __spawnedCwds__: Array<string | null> }).__spawnedCwds__,
+    );
+    expect(spawnedCwds).toEqual([null, "/Users/mt/dev/VibeTerm/web"]);
+
+    // 2. 多分屏时出现「临时放大」按钮,点击将当前分屏铺满,再次点击还原
+    const zoomBtn = page.locator('[data-testid="split-zoom-btn"]');
+    await expect(zoomBtn).toBeVisible({ timeout: 3000 });
+    await zoomBtn.click();
+    await expect(page.locator('[data-zoomed="true"]')).toHaveCount(1);
+    await zoomBtn.click();
+    await expect(page.locator('[data-zoomed="true"]')).toHaveCount(0);
+
+    // 3. 顶部 `?` 按钮一键打开「使用小技巧」页,并可跳往「查看全部快捷键」看到内置快捷键分组与搜索过滤
+    await page.locator('[data-testid="tips-btn"]').click();
+    await expect(page.locator('[data-testid="settings-tips-view"]')).toBeVisible({
+      timeout: 3000,
+    });
+    await expect(page.locator('[data-testid="tip-card-click_cursor"]')).toBeVisible();
+    await page.locator('[data-testid="settings-tab-keys"]').click();
+    await expect(page.locator('[data-testid="keys-builtin-section"]')).toBeVisible();
+    await expect(page.locator('[data-testid="keys-builtin-click_cursor"]')).toBeVisible();
+    await page.locator('[data-testid="keys-search-input"]').fill("QuickSelect");
+    await expect(page.locator('[data-testid="keys-row-quick_select"]')).toBeVisible();
+    await expect(page.locator('[data-testid="keys-row-new_task"]')).toHaveCount(0);
   });
 });

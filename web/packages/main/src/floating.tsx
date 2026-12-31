@@ -41,9 +41,20 @@ import {
   setRatiosAt,
   rightmostBottomSlot,
   leftmostBottomSlot,
+  findNeighborSlot,
+  focusTerminal,
+  terminalDimInactiveSplits,
   type SplitNode,
+  type SplitDirection,
 } from "@vibeterm/ui-core";
-import { ArrowLeft, SplitSquareHorizontal, SplitSquareVertical, X } from "lucide-solid";
+import {
+  ArrowLeft,
+  Maximize2,
+  Minimize2,
+  SplitSquareHorizontal,
+  SplitSquareVertical,
+  X,
+} from "lucide-solid";
 import type { TaskDto, Theme } from "@vibeterm/ipc-types";
 
 // 平台标记:仅 macOS 启用圆角裁剪(Windows/Linux 保持 0px)
@@ -74,10 +85,17 @@ function FloatingApp() {
     );
   };
   const [activeSlot, setActiveSlot] = createSignal<number | null>(null);
+  const [zoomedSlot, setZoomedSlot] = createSignal<number | null>(null);
   // slot → terminalId 映射:本窗口本地缓存(浮窗启动后,首槽 = 首个 terminal_id;
   // 后续新分屏 leaf spawn 时回填)。主窗也有自己的 slotToTerm — 同 slot 在不同
   // 窗口可能映射到不同终端,但任务至多一处显示,实际同一时间只有一窗活跃。
   const [slotToTerm, setSlotToTerm] = createSignal<Map<number, number>>(new Map());
+  const inheritedCwds = new Map<number, Promise<string | null>>();
+  const consumeInheritedCwd = (slotId: number): Promise<string | null> | null => {
+    const p = inheritedCwds.get(slotId) ?? null;
+    if (p) inheritedCwds.delete(slotId);
+    return p;
+  };
 
   const resolveSlot = (): number | null => {
     const t = tree();
@@ -93,9 +111,37 @@ function FloatingApp() {
     if (!t) return;
     const slot = resolveSlot();
     if (slot === null) return;
+    setZoomedSlot(null);
+    const parentTerm = slotToTerm().get(slot);
     const { root, newSlot } = splitLeaf(t, slot, orientation);
+    if (parentTerm !== undefined) {
+      inheritedCwds.set(newSlot, ipc.getTerminalCwd(parentTerm).catch(() => null));
+    }
     writeTree(root);
     setActiveSlot(newSlot);
+  };
+
+  const toggleSplitZoom = () => {
+    const t = tree();
+    if (!t || collectSlots(t).length <= 1) return;
+    const slot = resolveSlot();
+    if (slot === null) return;
+    setZoomedSlot((cur) => (cur === slot ? null : slot));
+  };
+
+  const focusSplit = (dir: SplitDirection) => {
+    const t = tree();
+    if (!t) return;
+    const cur = resolveSlot();
+    if (cur === null) return;
+    const next = findNeighborSlot(t, cur, dir);
+    if (next === null) return;
+    setZoomedSlot(null);
+    setActiveSlot(next);
+    const termId = slotToTerm().get(next);
+    if (termId !== undefined) {
+      requestAnimationFrame(() => focusTerminal(termId));
+    }
   };
 
   const closeCurrentSlot = () => {
@@ -103,6 +149,7 @@ function FloatingApp() {
     if (!t) return;
     const slot = resolveSlot();
     if (slot === null) return;
+    setZoomedSlot(null);
     const next = removeLeaf(t, slot);
     writeTree(next ?? singleLeaf(newSlotId()));
     const term = slotToTerm().get(slot);
@@ -162,12 +209,23 @@ function FloatingApp() {
     prev_task: () => {
       ipc.invokeGlobalAction("prev_task").catch(console.error);
     },
+    jump_attention_task: () => {
+      ipc.invokeGlobalAction("jump_attention_task").catch(console.error);
+    },
+    jump_last_task: () => {
+      ipc.invokeGlobalAction("jump_last_task").catch(console.error);
+    },
     open_settings: () => {
       ipc.invokeGlobalAction("open_settings").catch(console.error);
     },
     split_horizontal: () => splitCurrent("h"),
     new_terminal: () => splitCurrent("h"),
     split_vertical: () => splitCurrent("v"),
+    focus_split_left: () => focusSplit("left"),
+    focus_split_right: () => focusSplit("right"),
+    focus_split_up: () => focusSplit("up"),
+    focus_split_down: () => focusSplit("down"),
+    toggle_split_zoom: () => toggleSplitZoom(),
     close_terminal: () => closeCurrentSlot(),
     close_split: () => closeCurrentSlot(),
   });
@@ -373,6 +431,18 @@ function FloatingApp() {
           <ArrowLeft size={11} />
           <span>{t("ctx.return_to_main")}</span>
         </button>
+        <Show when={tree() !== null && collectSlots(tree()!).length > 1}>
+          <button
+            data-testid="floating-split-zoom"
+            title={t("tooltip.split_zoom", {
+              key: chordHint("toggle_split_zoom", "Mod+Shift+Enter", "Ctrl+Shift+Enter"),
+            })}
+            onClick={() => toggleSplitZoom()}
+            style={toolBtn()}
+          >
+            {zoomedSlot() !== null ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
+          </button>
+        </Show>
         <button
           data-testid="floating-split-h"
           title={t("tooltip.split_h", { key: chordHint("split_horizontal", "Mod+D", "Ctrl+Shift+D") })}
@@ -418,18 +488,28 @@ function FloatingApp() {
         >
         <SplitView
           node={tree()!}
+          zoomedSlotId={zoomedSlot()}
           onRatiosChange={(path, ratios) => {
             const t = tree();
             if (t) writeTree(setRatiosAt(t, path, ratios));
           }}
           renderLeaf={(slotId) => {
+            const isActive = () => resolveSlot() === slotId;
+            const shouldDim = () =>
+              terminalDimInactiveSplits() &&
+              tree() !== null &&
+              collectSlots(tree()!).length > 1 &&
+              zoomedSlot() === null &&
+              !isActive();
             // 触底叶子 → 跟浮窗外框圆角对齐. macOS 浮窗系统圆角 ≈14px,
             // overlay 至 slot 边缘无 inset (slot padding 已去), 直接用同值.
             const isBottomRight = () => {
+              if (zoomedSlot() === slotId) return true;
               const t = tree();
               return t ? rightmostBottomSlot(t) === slotId : false;
             };
             const isBottomLeft = () => {
+              if (zoomedSlot() === slotId) return true;
               const t = tree();
               return t ? leftmostBottomSlot(t) === slotId : false;
             };
@@ -442,7 +522,7 @@ function FloatingApp() {
             return (
               <div
                 data-testid={`floating-slot-${slotId}`}
-                data-active={activeSlot() === slotId ? "true" : "false"}
+                data-active={isActive() ? "true" : "false"}
                 onClick={() => setActiveSlot(slotId)}
                 style={{
                   width: "100%",
@@ -450,7 +530,9 @@ function FloatingApp() {
                   "box-sizing": "border-box",
                   background: "var(--color-bg)",
                   position: "relative",
-                  "z-index": activeSlot() === slotId ? 2 : "auto",
+                  "z-index": isActive() ? 2 : "auto",
+                  opacity: shouldDim() ? 0.78 : 1,
+                  transition: "opacity 120ms ease",
                 }}
               >
                 {/* 后端按 (task, slot) 幂等:主窗已 spawn → 这里自动 attach 共享 PTY */}
@@ -458,6 +540,7 @@ function FloatingApp() {
                   taskId={taskId}
                   slotId={slotId}
                   theme={theme() ?? undefined}
+                  resolveInitialCwd={() => consumeInheritedCwd(slotId)}
                   extraMenuItems={[
                     {
                       testid: "floating-ctx-palette",

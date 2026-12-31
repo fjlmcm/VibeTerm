@@ -16,6 +16,12 @@ export {
   terminalPaddingX,
   terminalPaddingY,
   shouldConfirmCloseTask,
+  terminalClickMovesCursor,
+  terminalCopyOnSelect,
+  terminalPasteProtection,
+  terminalDimInactiveSplits,
+  terminalMinContrast,
+  terminalExternalEditor,
   setTerminalFontFamily,
   setTerminalLineHeight,
   setTerminalCursorStyle,
@@ -23,14 +29,34 @@ export {
   setTerminalPaddingX,
   setTerminalPaddingY,
   setConfirmCloseTask,
+  setTerminalClickMovesCursor,
+  setTerminalCopyOnSelect,
+  setTerminalPasteProtection,
+  setTerminalDimInactiveSplits,
+  setTerminalMinContrast,
+  setTerminalExternalEditor,
   resetTerminalPrefs,
   TERMINAL_PREF_DEFAULTS,
   type CursorStyle,
+  type ExternalEditor,
 } from "./terminal/prefs";
 export { TaskList } from "./tasklist";
 export { Titlebar } from "./titlebar";
-export { SplitView, splitLeaf, removeLeaf, normalize, collectSlots, singleLeaf, newSlotId, bumpSlotIdAtLeast, setRatiosAt, rightmostBottomSlot, leftmostBottomSlot } from "./split";
-export type { SplitNode, Orientation } from "./split";
+export {
+  SplitView,
+  splitLeaf,
+  removeLeaf,
+  normalize,
+  collectSlots,
+  singleLeaf,
+  newSlotId,
+  bumpSlotIdAtLeast,
+  setRatiosAt,
+  rightmostBottomSlot,
+  leftmostBottomSlot,
+  findNeighborSlot,
+} from "./split";
+export type { SplitNode, Orientation, SplitDirection } from "./split";
 export { StatusBar } from "./status-bar";
 export { WIDGETS, WIDGET_LIST, type WidgetMeta } from "./status-bar/widgets";
 export {

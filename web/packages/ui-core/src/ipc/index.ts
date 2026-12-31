@@ -483,9 +483,16 @@ export async function detectAiClis(): Promise<CliStatus[]> {
 }
 
 // ===== 打开外部 URL / 文件 =====
-// 后端白名单:https / localhost / 已存在的本地路径(file:// 不放行——终端里的链接可伪造)
-export async function openExternal(target: string): Promise<void> {
-  return invoke("open_external", { target });
+// 后端白名单:https / localhost / 本机 file:// / 已存在的本地路径(支持结合 cwd 的相对路径与受控编辑器跳转)
+export async function openExternal(
+  target: string,
+  opts?: { cwd?: string | null; editor?: string | null },
+): Promise<void> {
+  return invoke("open_external", {
+    target,
+    cwd: opts?.cwd ?? null,
+    editor: opts?.editor ?? null,
+  });
 }
 
 export async function openConfigDir(): Promise<void> {

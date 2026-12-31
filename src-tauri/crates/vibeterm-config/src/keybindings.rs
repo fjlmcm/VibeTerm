@@ -41,12 +41,34 @@ impl KeybindingsFile {
             return Self::default();
         }
         match std::fs::read_to_string(&p) {
-            Ok(s) => toml::from_str(&s).unwrap_or_else(|e| {
-                tracing::warn!(err = %e, "keybindings parse failed, fallback default");
-                Self::default()
-            }),
+            Ok(s) => match toml::from_str::<Self>(&s) {
+                Ok(loaded) => loaded.with_missing_defaults(),
+                Err(e) => {
+                    tracing::warn!(err = %e, "keybindings parse failed, fallback default");
+                    Self::default()
+                }
+            },
             Err(_) => Self::default(),
         }
+    }
+
+    /// 升级兼容:若老版本保存的 `keybindings.toml` 缺少新版本新增的 command,
+    /// 在不改动用户既有键位且不撞键的前提下自动补齐缺失默认项。
+    fn with_missing_defaults(mut self) -> Self {
+        let defaults = Self::default();
+        for def in defaults.bindings {
+            let has_cmd = self.bindings.iter().any(|b| b.command == def.command);
+            if !has_cmd {
+                let chord_taken = self
+                    .bindings
+                    .iter()
+                    .any(|b| b.keys.eq_ignore_ascii_case(&def.keys));
+                if !chord_taken {
+                    self.bindings.push(def);
+                }
+            }
+        }
+        self
     }
 
     pub fn save(&self) -> Result<(), super::ConfigError> {
@@ -73,13 +95,23 @@ fn default_macos_bindings() -> Vec<KeybindingEntry> {
         bind("close_terminal", "Mod+W"),
         bind("next_task", "Mod+]"),
         bind("prev_task", "Mod+["),
+        bind("jump_attention_task", "Mod+Shift+U"),
+        bind("jump_last_task", "Mod+Shift+J"),
         bind("split_horizontal", "Mod+D"),
         bind("split_vertical", "Mod+Shift+D"),
         bind("close_split", "Mod+Shift+W"),
+        bind("focus_split_left", "Mod+Alt+ArrowLeft"),
+        bind("focus_split_right", "Mod+Alt+ArrowRight"),
+        bind("focus_split_up", "Mod+Alt+ArrowUp"),
+        bind("focus_split_down", "Mod+Alt+ArrowDown"),
+        bind("toggle_split_zoom", "Mod+Shift+Enter"),
         bind("font_size_up", "Mod+="),
         bind("font_size_down", "Mod+-"),
         bind("font_size_reset", "Mod+0"),
         bind("find_in_terminal", "Mod+F"),
+        bind("jump_prev_prompt", "Mod+ArrowUp"),
+        bind("jump_next_prompt", "Mod+ArrowDown"),
+        bind("quick_select", "Mod+Shift+H"),
         bind("scroll_to_bottom", "Mod+End"),
         bind("open_settings", "Mod+,"),
         // prompt picker — 默认双击 Mod (macOS=Cmd / Win+Linux=Ctrl).
@@ -102,13 +134,23 @@ fn default_non_macos_bindings() -> Vec<KeybindingEntry> {
         bind("close_terminal", "Ctrl+Shift+W"),
         bind("next_task", "Ctrl+Shift+]"),
         bind("prev_task", "Ctrl+Shift+["),
+        bind("jump_attention_task", "Ctrl+Shift+U"),
+        bind("jump_last_task", "Ctrl+Shift+J"),
         bind("split_horizontal", "Ctrl+Shift+D"),
         bind("split_vertical", "Alt+Shift+D"),
         bind("close_split", "Alt+Shift+W"),
+        bind("focus_split_left", "Alt+Shift+ArrowLeft"),
+        bind("focus_split_right", "Alt+Shift+ArrowRight"),
+        bind("focus_split_up", "Alt+Shift+ArrowUp"),
+        bind("focus_split_down", "Alt+Shift+ArrowDown"),
+        bind("toggle_split_zoom", "Ctrl+Shift+Enter"),
         bind("font_size_up", "Mod+="),
         bind("font_size_down", "Mod+-"),
         bind("font_size_reset", "Mod+0"),
         bind("find_in_terminal", "Ctrl+Shift+F"),
+        bind("jump_prev_prompt", "Ctrl+Shift+ArrowUp"),
+        bind("jump_next_prompt", "Ctrl+Shift+ArrowDown"),
+        bind("quick_select", "Ctrl+Shift+H"),
         bind("scroll_to_bottom", "Mod+End"),
         bind("open_settings", "Mod+,"),
         bind("prompt_picker", "DoubleTap+Mod"),
@@ -165,5 +207,31 @@ mod tests {
             .collect();
         let non_mac_cmds: Vec<_> = bindings.into_iter().map(|b| b.command).collect();
         assert_eq!(mac_cmds, non_mac_cmds);
+    }
+
+    #[test]
+    fn backfill_adds_new_defaults_without_overwriting_user_chords() {
+        let partial = KeybindingsFile {
+            schema_version: 1,
+            bindings: vec![bind("command_palette", "Mod+Shift+P")],
+        };
+        let merged = partial.with_missing_defaults();
+        assert_eq!(
+            merged
+                .bindings
+                .iter()
+                .find(|b| b.command == "command_palette")
+                .map(|b| b.keys.as_str()),
+            Some("Mod+Shift+P")
+        );
+        assert!(merged.bindings.iter().any(|b| b.command == "quick_select"));
+        assert!(merged
+            .bindings
+            .iter()
+            .any(|b| b.command == "jump_prev_prompt"));
+        assert!(merged
+            .bindings
+            .iter()
+            .any(|b| b.command == "toggle_split_zoom"));
     }
 }

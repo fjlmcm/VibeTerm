@@ -993,6 +993,23 @@ fn is_local_osc7_host(host: &str) -> bool {
     local_hostnames().iter().any(|local| local == &h)
 }
 
+/// 解析本机 `file://` URI(供 OSC 8 超链接与 `open_external` 共用):
+/// - 校验 `file://` 前缀并拒绝控制字符与远端主机名(仅放行空 host / `localhost` / 本机 hostname);
+/// - 在百分号解码前剥离 URI `?query` 与 `#fragment`(如 `#L42` / `?line=10`),而编码态 `%23`/`%3F`
+///   仍能正常还原为文件名中的 `#`/`?`;
+/// - 解码 `%XX` UTF-8 字节,拒绝空路径、畸形编码、NUL,并剥离 Windows 盘符路径前导 `/`。
+pub fn parse_local_file_uri(uri: &str) -> Option<String> {
+    let trimmed = uri.trim();
+    if trimmed.len() < 7
+        || !trimmed.as_bytes()[..7].eq_ignore_ascii_case(b"file://")
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    let without_query_or_frag = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    parse_osc7_uri(without_query_or_frag.as_bytes())
+}
+
 /// 解析 OSC 7 payload: `file://<host><percent-encoded-path>` (支持 `file://localhost/path`、
 /// `file://<local-hostname>/path` 与 `file:///path`)。
 /// - 先在原始字节层面校验 ASCII `file://` 前缀, 防止多字节 UTF-8 在字节 7 切片 panic;
@@ -1896,6 +1913,24 @@ mod logic_fix_tests {
         let _ = d.feed(b"\x1b]7;file:///Users/example/");
         let _ = d.feed(b"split%20dir\x07");
         assert_eq!(d.current_cwd(), Some("/Users/example/split dir"));
+
+        // parse_local_file_uri: 剥离 #fragment / ?query,保留 %23,拒绝远端 host
+        assert_eq!(
+            parse_local_file_uri("file://localhost/Users/example/%E4%B8%AD%E6%96%87/a.rs#L42-L50"),
+            Some("/Users/example/中文/a.rs".to_string())
+        );
+        assert_eq!(
+            parse_local_file_uri("file:///Users/example/file%231.rs?line=10"),
+            Some("/Users/example/file#1.rs".to_string())
+        );
+        assert_eq!(
+            parse_local_file_uri("file:///C:/Users/alice/main.rs#42"),
+            Some("C:/Users/alice/main.rs".to_string())
+        );
+        assert_eq!(
+            parse_local_file_uri("file://evil.example.invalid/etc/passwd"),
+            None
+        );
     }
 
     /// M9a: 已终结的未知 OSC(OSC 8/10/11/52)绝不残留进 osc_carry;

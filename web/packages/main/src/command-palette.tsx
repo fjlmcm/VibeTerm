@@ -12,6 +12,8 @@ export interface CommandPaletteProps {
   onClose: () => void;
   onActivateTask: (id: number) => void;
   onOpenSettings?: () => void;
+  onOpenShortcuts?: () => void;
+  onOpenTips?: () => void;
   /** 打开当前任务的 diff 查看器 */
   onOpenDiff?: () => void;
   /** 应用布局模板(创建预设任务) */
@@ -197,6 +199,22 @@ export const CommandPalette: Component<CommandPaletteProps> = (props) => {
         ipc.openConfigDir().catch((e) => console.error("[palette] openConfigDir failed", e));
       },
     });
+
+    if (props.onOpenTips) {
+      items.push({
+        id: "cmd:open-tips",
+        label: t("palette.cmd.open_tips"),
+        action: () => props.onOpenTips?.(),
+      });
+    }
+
+    if (props.onOpenShortcuts) {
+      items.push({
+        id: "cmd:open-shortcuts",
+        label: t("palette.cmd.open_shortcuts"),
+        action: () => props.onOpenShortcuts?.(),
+      });
+    }
 
     if (props.onOpenSettings) {
       items.push({

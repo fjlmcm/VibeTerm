@@ -6,14 +6,16 @@
 //   - 快捷键(Keys):只读列表(加录入)
 //   - AI CLI:detect + 状态 + PATH 修复一键复制
 
-import { For, Index, Show, createEffect, createSignal, createMemo, onCleanup, onMount, untrack, type Component } from "solid-js";
+import { For, Index, Show, createEffect, createSignal, createMemo, onMount, untrack, type Component } from "solid-js";
 import { ArrowLeft, Check, Eye, EyeOff, RotateCcw, RefreshCw, Trash2, Plus } from "lucide-solid";
-import { ipc, t, Titlebar, promptDisplayName, isMacPlatform, formatChord, setKeybindingRecording, truncateGraphemes } from "@vibeterm/ui-core";
-import type { Theme, EnvFile, KeybindingsFile, CliStatus, PromptsFile, PromptEntry, PromptKind } from "@vibeterm/ipc-types";
+import { ipc, t, Titlebar, promptDisplayName, truncateGraphemes } from "@vibeterm/ui-core";
+import type { Theme, EnvFile, CliStatus, PromptsFile, PromptEntry, PromptKind } from "@vibeterm/ipc-types";
 import { ConfirmDialog, PromptDialog } from "./dialogs";
 import { StatuslineTab } from "./settings-statusline";
 import { NotifyTab } from "./settings-notify";
 import { TerminalTab } from "./settings-terminal";
+import { KeysTab } from "./settings-keys";
+import { TipsTab } from "./settings-tips";
 import { AboutTab } from "./settings-about";
 import { UpdateTab } from "./settings-update";
 import { LanguageTab } from "./settings-language";
@@ -21,7 +23,7 @@ import { LanguageTab } from "./settings-language";
 const strArrayEq = (a: string[], b: string[]) =>
   a.length === b.length && a.every((v, i) => v === b[i]);
 
-type Tab = "language" | "theme" | "terminal" | "env" | "keys" | "prompts" | "cli" | "privacy" | "statusline" | "notify" | "update" | "about";
+export type SettingsTabId = "language" | "theme" | "terminal" | "env" | "keys" | "tips" | "prompts" | "cli" | "privacy" | "statusline" | "notify" | "update" | "about";
 
 export interface SettingsProps {
   onClose: () => void;
@@ -29,11 +31,11 @@ export interface SettingsProps {
   /** 当前激活的 terminal id, 给状态栏标签 PREVIEW 用 */
   activeTerminalId?: number | null;
   /** 初始打开的 tab(菜单"检查更新"→ "update")。默认 theme。 */
-  initialTab?: Tab;
+  initialTab?: SettingsTabId;
 }
 
 export const Settings: Component<SettingsProps> = (props) => {
-  const [tab, setTab] = createSignal<Tab>(untrack(() => props.initialTab) ?? "theme");
+  const [tab, setTab] = createSignal<SettingsTabId>(untrack(() => props.initialTab) ?? "theme");
   createEffect(() => {
     if (props.initialTab) setTab(props.initialTab);
   });
@@ -105,6 +107,7 @@ export const Settings: Component<SettingsProps> = (props) => {
           <SidebarItem label={t("settings.tab.terminal")} tab="terminal" current={tab()} onSelect={setTab} testid="settings-tab-terminal" />
           <SidebarItem label={t("settings.tab.env")} tab="env" current={tab()} onSelect={setTab} testid="settings-tab-env" />
           <SidebarItem label={t("settings.tab.keys")} tab="keys" current={tab()} onSelect={setTab} testid="settings-tab-keys" />
+          <SidebarItem label={t("settings.tab.tips")} tab="tips" current={tab()} onSelect={setTab} testid="settings-tab-tips" />
           <SidebarItem label={t("settings.tab.prompts")} tab="prompts" current={tab()} onSelect={setTab} testid="settings-tab-prompts" />
           <SidebarItem label={t("settings.tab.statusline")} tab="statusline" current={tab()} onSelect={setTab} testid="settings-tab-statusline" />
           <SidebarItem label={t("settings.tab.notify")} tab="notify" current={tab()} onSelect={setTab} testid="settings-tab-notify" />
@@ -132,6 +135,9 @@ export const Settings: Component<SettingsProps> = (props) => {
           </Show>
           <Show when={tab() === "keys"}>
             <KeysTab />
+          </Show>
+          <Show when={tab() === "tips"}>
+            <TipsTab onNavigateTab={(next) => setTab(next)} />
           </Show>
           <Show when={tab() === "prompts"}>
             <PromptsTab />
@@ -162,9 +168,9 @@ export const Settings: Component<SettingsProps> = (props) => {
 
 const SidebarItem: Component<{
   label: string;
-  tab: Tab;
-  current: Tab;
-  onSelect: (t: Tab) => void;
+  tab: SettingsTabId;
+  current: SettingsTabId;
+  onSelect: (t: SettingsTabId) => void;
   testid?: string;
 }> = (p) => (
   <div
@@ -444,240 +450,6 @@ const ProxyRow: Component<{ label: string; value: string | null | undefined; onC
     />
   </div>
 );
-
-// ---- Keys tab(可录入)----
-const KeysTab: Component = () => {
-  const [file, setFile] = createSignal<KeybindingsFile | null>(null);
-  const [recording, setRecording] = createSignal<number | null>(null); // 录入中的行 idx
-  const [savedAt, setSavedAt] = createSignal(0);
-  const [saveErr, setSaveErr] = createSignal(false);
-  const [confirmResetOpen, setConfirmResetOpen] = createSignal(false);
-  // 双击修饰键检测 — 300ms 内连按两次同一修饰键识别为 DoubleTap
-  const DOUBLE_TAP_MS = 300;
-  let lastModTap: { key: string; t: number } | null = null;
-
-  // 录入期间屏蔽全局快捷键与原生菜单动作,卸载时必清理
-  createEffect(() => setKeybindingRecording(recording() !== null));
-  onCleanup(() => setKeybindingRecording(false));
-
-  onMount(async () => {
-    setFile(await ipc.getKeybindings().catch(() => null));
-  });
-
-  const startRecord = (i: number) => {
-    setRecording(i);
-    lastModTap = null;
-  };
-
-  const writeKeys = (i: number, newKeys: string) => {
-    const f = file();
-    if (!f) return;
-    const bindings = [...f.bindings];
-    bindings[i] = { ...bindings[i], keys: newKeys };
-    setFile({ ...f, bindings });
-    setRecording(null);
-  };
-
-  const captureKey = (e: KeyboardEvent, i: number) => {
-    if (e.isComposing || e.keyCode === 229) return;
-    e.preventDefault();
-    e.stopPropagation();
-    e.stopImmediatePropagation();
-    if (e.key === "AltGraph" || e.getModifierState?.("AltGraph")) {
-      lastModTap = null;
-      return;
-    }
-    if (e.key === "Escape") {
-      setRecording(null);
-      lastModTap = null;
-      return;
-    }
-    const isMac = isMacPlatform();
-    // 双击修饰键识别 (DoubleTap+Mod / +Control / +Shift / +Alt)
-    if (["Meta", "Control", "Shift", "Alt"].includes(e.key)) {
-      if (e.repeat) return;
-      const now = Date.now();
-      if (lastModTap && lastModTap.key === e.key && now - lastModTap.t < DOUBLE_TAP_MS) {
-        const tag =
-          e.key === "Meta" ? (isMac ? "Mod" : "Meta") :
-          e.key === "Control" ? (isMac ? "Control" : "Mod") :
-          e.key;
-        writeKeys(i, `DoubleTap+${tag}`);
-        lastModTap = null;
-        return;
-      }
-      lastModTap = { key: e.key, t: now };
-      return;
-    }
-    lastModTap = null;
-    // 至少包含主修饰键(Mod/Ctrl/Alt/Meta),或 Shift+非打印键,或 F1-F12;拒绝裸字母/Enter/Space
-    const isFnKey = /^F([1-9]|1[0-2])$/.test(e.key);
-    const hasPrimaryMod = e.metaKey || e.ctrlKey || e.altKey;
-    const isNonPrintable = e.key.length > 1 && e.key !== " ";
-    if (!hasPrimaryMod && !isFnKey && !(e.shiftKey && isNonPrintable)) {
-      return;
-    }
-    // 组装 "Mod+Shift+K" 风格 chord,区分 Mod 与平台次修饰键(Mac: Control / 非Mac: Meta)
-    const parts: string[] = [];
-    if (isMac) {
-      if (e.metaKey) parts.push("Mod");
-      if (e.ctrlKey) parts.push("Control");
-    } else {
-      if (e.ctrlKey) parts.push("Mod");
-      if (e.metaKey) parts.push("Meta");
-    }
-    if (e.shiftKey) parts.push("Shift");
-    if (e.altKey) parts.push("Alt");
-    let key = e.key;
-    if (isMac && e.altKey && /^Key[A-Z]$/.test(e.code)) {
-      key = e.code.slice(3);
-    } else if (e.shiftKey && e.code === "BracketLeft") {
-      key = "[";
-    } else if (e.shiftKey && e.code === "BracketRight") {
-      key = "]";
-    } else if (key.length === 1) {
-      key = key.toUpperCase();
-    }
-    parts.push(key);
-    writeKeys(i, parts.join("+"));
-  };
-
-  const reset = async (cmd: string) => {
-    setRecording(null);
-    try {
-      const defaults = await ipc.getDefaultKeybindings();
-      const def = defaults.bindings.find((b) => b.command === cmd);
-      if (!def) return;
-      setFile((cur) => {
-        if (!cur) return cur;
-        return {
-          ...cur,
-          bindings: cur.bindings.map((b) => (b.command === cmd ? { ...b, keys: def.keys } : b)),
-        };
-      });
-    } catch (e) {
-      console.error("[settings] reset keybinding failed", e);
-    }
-  };
-
-  const save = async () => {
-    const f = file();
-    if (!f) return;
-    try {
-      await ipc.saveKeybindings(f);
-      setSaveErr(false);
-      setSavedAt(Date.now());
-      setTimeout(() => setSavedAt(0), 3000);
-    } catch (e) {
-      console.error("[settings] save keybindings failed", e);
-      setSaveErr(true);
-    }
-  };
-
-  // 删 keybindings.toml 让默认值生效, 主要兜底 "用户之前 save 过自定义,
-  // 后续默认值改了拿不到新默认" 的场景.
-  const doResetAll = async () => {
-    setConfirmResetOpen(false);
-    try {
-      const fresh = await ipc.resetKeybindings();
-      setFile(fresh);
-      setSavedAt(Date.now());
-    } catch (e) {
-      console.error("[settings] reset keybindings failed", e);
-    }
-  };
-
-  return (
-    <div>
-      <div style={{ display: "flex", "align-items": "center", "justify-content": "space-between", "margin-bottom": "12px" }}>
-        <h3 style={{ margin: 0, "font-size": "14px" }}>{t("settings.keys.title")}</h3>
-        <div style={{ display: "flex", gap: "6px" }}>
-          <button data-testid="keys-reset-all-btn" onClick={() => setConfirmResetOpen(true)} style={btnStyle()} title={t("settings.keys.reset_all")}>
-            <span style={{ display: "flex", "align-items": "center", gap: "4px" }}>
-              <RotateCcw size={11} />
-              {t("settings.keys.reset_all")}
-            </span>
-          </button>
-          <button data-testid="keys-save-btn" onClick={save} style={btnStyle()}>
-            <span style={{ display: "flex", "align-items": "center", gap: "4px" }}>
-              {t("settings.keys.save")} {savedAt() > 0 ? <Check size={11} /> : null}
-              {saveErr() ? <span style={{ color: "var(--color-danger, #e5484d)" }}>{t("settings.save_failed")}</span> : null}
-            </span>
-          </button>
-        </div>
-      </div>
-      <div style={{ color: "var(--color-text-2)", "font-size": "11px", "margin-bottom": "12px" }}>
-        {t("settings.keys.hint")}
-      </div>
-      <Show when={file()}>
-        {(f) => (
-          <For each={f().bindings}>
-            {(b, i) => (
-              <div
-                data-testid={`keys-row-${b.command}`}
-                data-keys={b.keys}
-                style={{
-                  display: "grid",
-                  "grid-template-columns": "180px 1fr auto auto",
-                  gap: "8px",
-                  padding: "6px 8px",
-                  "border-bottom": "1px solid var(--color-border)",
-                  "font-size": "12px",
-                  "align-items": "center",
-                }}
-              >
-                <div style={{ display: "flex", "align-items": "center", gap: "6px" }}>
-                  <span style={{ "font-family": "inherit", color: "var(--color-text)", "font-size": "12px" }}>
-                    {t(`kb.command.${b.command}`)}
-                  </span>
-                </div>
-                <Show
-                  when={recording() === i()}
-                  fallback={
-                    <code style={{ "font-family": "var(--font-mono)" }}>{formatChord(b.keys)}</code>
-                  }
-                >
-                  <input
-                    ref={(el) => queueMicrotask(() => el.focus())}
-                    data-testid={`keys-capture-${b.command}`}
-                    readonly
-                    value={t("settings.keys.recording")}
-                    onKeyDown={(e) => captureKey(e, i())}
-                    style={{
-                      background: "var(--color-accent)",
-                      color: "var(--color-bg)",
-                      border: "none",
-                      "border-radius": "3px",
-                      padding: "3px 6px",
-                      "font-size": "12px",
-                      outline: "none",
-                    }}
-                  />
-                </Show>
-                <button data-testid={`keys-record-${b.command}`} onClick={() => startRecord(i())} style={btnStyle()} title={t("settings.keys.record")}>
-                  {t("settings.keys.record")}
-                </button>
-                <button data-testid={`keys-reset-${b.command}`} onClick={() => void reset(b.command)} style={btnStyle()} title={t("settings.keys.reset")}>
-                  <RotateCcw size={11} />
-                </button>
-              </div>
-            )}
-          </For>
-        )}
-      </Show>
-      <Show when={confirmResetOpen()}>
-        <ConfirmDialog
-          testid="keys-reset-all-dialog"
-          message={t("settings.keys.reset_all_confirm")}
-          confirmLabel={t("settings.keys.reset_all")}
-          danger
-          onCancel={() => setConfirmResetOpen(false)}
-          onConfirm={() => void doResetAll()}
-        />
-      </Show>
-    </div>
-  );
-};
 
 // ---- Prompts tab ----
 // 区分 agent 类 (LLM 提问) / terminal 类 (shell 命令片段). 新增/编辑/删除.

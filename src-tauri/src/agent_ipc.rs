@@ -217,7 +217,7 @@ fn read_windows_reg_string(
 /// Windows: 组合注册表最新系统/用户 PATH + 进程 PATH + env.toml PATH + 常见用户 CLI 目录,
 /// 避免用户安装 claude/codex 后未重启 VibeTerm 或安装器未广播 WM_SETTINGCHANGE 时误报未安装。
 #[cfg(target_os = "windows")]
-fn build_windows_search_path() -> String {
+pub(crate) fn build_windows_search_path() -> String {
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 
     let mut segments: Vec<String> = Vec::new();

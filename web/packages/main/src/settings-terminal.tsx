@@ -27,11 +27,40 @@ import {
   setTerminalPaddingY,
   shouldConfirmCloseTask,
   setConfirmCloseTask,
+  terminalClickMovesCursor,
+  setTerminalClickMovesCursor,
+  terminalCopyOnSelect,
+  setTerminalCopyOnSelect,
+  terminalPasteProtection,
+  setTerminalPasteProtection,
+  terminalDimInactiveSplits,
+  setTerminalDimInactiveSplits,
+  terminalMinContrast,
+  setTerminalMinContrast,
+  terminalExternalEditor,
+  setTerminalExternalEditor,
+  isMacPlatform,
   resetTerminalPrefs,
   type CursorStyle,
+  type ExternalEditor,
 } from "@vibeterm/ui-core";
 
 const CURSOR_STYLES: readonly CursorStyle[] = ["block", "bar", "underline"];
+const CONTRAST_PRESETS: ReadonlyArray<{ value: number; key: string }> = [
+  { value: 1, key: "off" },
+  { value: 3, key: "soft" },
+  { value: 4.5, key: "aa" },
+  { value: 7, key: "aaa" },
+];
+const EDITOR_OPTIONS: readonly ExternalEditor[] = [
+  "reveal",
+  "vscode",
+  "cursor",
+  "windsurf",
+  "zed",
+  "xcode",
+  "system",
+];
 const DEFAULT_FONT_SIZE = 13;
 
 export const TerminalTab: Component = () => {
@@ -158,11 +187,102 @@ export const TerminalTab: Component = () => {
           />
           <Unit>px</Unit>
         </Field>
+
+        <Field
+          label={t("settings.terminal.min_contrast")}
+          hint={t("settings.terminal.min_contrast_hint")}
+        >
+          <select
+            data-testid="terminal-min-contrast-select"
+            value={String(terminalMinContrast())}
+            onChange={(e) => setTerminalMinContrast(Number(e.currentTarget.value))}
+            style={{ ...inputStyle(), width: "180px", cursor: "pointer" }}
+          >
+            <For each={CONTRAST_PRESETS}>
+              {(opt) => (
+                <option value={String(opt.value)}>
+                  {t(`settings.terminal.contrast.${opt.key}`)}
+                </option>
+              )}
+            </For>
+          </select>
+        </Field>
+
+        <label
+          style={{
+            display: "flex",
+            "align-items": "center",
+            gap: "8px",
+            cursor: "pointer",
+            "font-size": "12px",
+            "margin-top": "2px",
+          }}
+        >
+          <input
+            type="checkbox"
+            data-testid="terminal-dim-inactive-checkbox"
+            checked={terminalDimInactiveSplits()}
+            onChange={(e) => setTerminalDimInactiveSplits(e.currentTarget.checked)}
+          />
+          {t("settings.terminal.dim_inactive_splits")}
+        </label>
       </section>
 
       {/* ---- 行为 ---- */}
       <section style={{ display: "flex", "flex-direction": "column", gap: "10px" }}>
         <SectionTitle title={t("settings.terminal.behavior")} />
+
+        <Field
+          label={t("settings.terminal.external_editor")}
+          hint={t("settings.terminal.external_editor_hint")}
+        >
+          <select
+            data-testid="terminal-editor-select"
+            value={terminalExternalEditor()}
+            onChange={(e) => setTerminalExternalEditor(e.currentTarget.value as ExternalEditor)}
+            style={{ ...inputStyle(), width: "220px", cursor: "pointer" }}
+          >
+            <For each={EDITOR_OPTIONS.filter((ed) => ed !== "xcode" || isMacPlatform())}>
+              {(ed) => <option value={ed}>{t(`settings.terminal.editor.${ed}`)}</option>}
+            </For>
+          </select>
+        </Field>
+
+        <label style={{ display: "flex", "align-items": "center", gap: "8px", cursor: "pointer", "font-size": "12px" }}>
+          <input
+            type="checkbox"
+            data-testid="terminal-click-cursor-checkbox"
+            checked={terminalClickMovesCursor()}
+            onChange={(e) => setTerminalClickMovesCursor(e.currentTarget.checked)}
+          />
+          {t("settings.terminal.click_moves_cursor")}
+        </label>
+        <div style={{ "font-size": "11px", color: "var(--color-text-2)", "line-height": "1.5", "padding-left": "24px" }}>
+          {t("settings.terminal.click_moves_cursor_hint")}
+        </div>
+
+        <label style={{ display: "flex", "align-items": "center", gap: "8px", cursor: "pointer", "font-size": "12px" }}>
+          <input
+            type="checkbox"
+            data-testid="terminal-copy-on-select-checkbox"
+            checked={terminalCopyOnSelect()}
+            onChange={(e) => setTerminalCopyOnSelect(e.currentTarget.checked)}
+          />
+          {t("settings.terminal.copy_on_select")}
+        </label>
+
+        <label style={{ display: "flex", "align-items": "center", gap: "8px", cursor: "pointer", "font-size": "12px" }}>
+          <input
+            type="checkbox"
+            data-testid="terminal-paste-protection-checkbox"
+            checked={terminalPasteProtection()}
+            onChange={(e) => setTerminalPasteProtection(e.currentTarget.checked)}
+          />
+          {t("settings.terminal.paste_protection")}
+        </label>
+        <div style={{ "font-size": "11px", color: "var(--color-text-2)", "line-height": "1.5", "padding-left": "24px" }}>
+          {t("settings.terminal.paste_protection_hint")}
+        </div>
         <label style={{ display: "flex", "align-items": "center", gap: "8px", cursor: "pointer", "font-size": "12px" }}>
           <input
             type="checkbox"
