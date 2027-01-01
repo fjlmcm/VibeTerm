@@ -23,10 +23,12 @@ mod background;
 mod bridge;
 mod clipboard_files;
 mod config_ipc;
+mod fleet;
 mod git_ipc;
 mod menu;
 mod notify;
 mod pty_ipc;
+mod skill_sync;
 mod state;
 mod tasks_ipc;
 #[cfg(test)]
@@ -81,19 +83,24 @@ fn init_tracing() {
 /// 导致 which::which("claude") / PTY spawn 找不到 AI CLI.
 /// 修法: 调起用户 login shell (interactive) 抓 PATH 写回当前进程.
 /// (npm `fix-path` 包同款思路, VS Code/Cursor/Atom 也都这么做)
-#[cfg(target_os = "macos")]
+/// macOS / Linux GUI 应用从 Finder / Dock / 桌面启动器打开时只继承精简系统 PATH(macOS 默认含 `/usr/local/bin`),
+/// 缺少 `/opt/homebrew/bin`、`~/.local/bin`、`~/.cargo/bin`、nvm/fnm 等用户安装路径,
+/// 导致 `which` 与子进程找不到 AI CLI。在单线程最早期抓取一次 login shell PATH 写回进程环境。
+#[cfg(unix)]
 fn fix_path_for_gui_launch() {
-    // 已经有完整 PATH (dev 模式 / 用户从 terminal 启动) → 跳过避免无谓 shell 启动
     let current = std::env::var("PATH").unwrap_or_default();
     let home = std::env::var("HOME").unwrap_or_default();
-    let homebrew_present =
-        current.contains("/opt/homebrew/bin") || current.contains("/usr/local/bin");
-    let user_local_present = !home.is_empty() && current.contains(&format!("{home}/.local/bin"));
-    if homebrew_present || user_local_present {
+    let has_apple_homebrew = !std::path::Path::new("/opt/homebrew/bin").is_dir()
+        || current.contains("/opt/homebrew/bin");
+    let has_user_bin = !home.is_empty()
+        && (current.contains(&format!("{home}/.local/bin"))
+            || current.contains(&format!("{home}/.cargo/bin"))
+            || current.contains("/.nvm/")
+            || current.contains("/fnm_multishells/"));
+    if has_apple_homebrew && has_user_bin {
         return;
     }
 
-    // 带 3s 超时的 login shell PATH 抓取(与 detect_ai_clis 共用);失败/超时保持进程 PATH.
     let Some(path) = login_shell_path() else {
         tracing::warn!("fix_path: login shell PATH unavailable, keeping process PATH");
         return;
@@ -105,7 +112,7 @@ fn fix_path_for_gui_launch() {
     std::env::set_var("PATH", path);
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(unix))]
 fn fix_path_for_gui_launch() {}
 
 /// 进程级 CJK locale 兜底 —— **从底层一次性解决**所有"中文乱码"类问题的根因修复。
@@ -132,6 +139,45 @@ fn fix_locale_for_gui_launch() {
 #[cfg(not(target_os = "macos"))]
 fn fix_locale_for_gui_launch() {}
 
+/// macOS / Unix GUI 启动期提升进程文件描述符软上限(`RLIMIT_NOFILE`)。
+/// macOS 从 Finder / Dock 启动的 GUI 应用默认软上限仅为 256, ~65 个并发 PTY(每 PTY 3 FD)
+/// 即会撞上 `EMFILE: Too many open files`。注意 XNU 内核要求 `setrlimit(RLIMIT_NOFILE)` 的
+/// `rlim_cur <= OPEN_MAX(10240)`, 即便 `rlim_max == RLIM_INFINITY` 也必须截断到 10240。
+#[cfg(unix)]
+fn raise_fd_soft_limit() {
+    const TARGET_NOFILE: libc::rlim_t = 10_240;
+    // SAFETY: getrlimit/setrlimit 为标准 POSIX 系统调用, rlimit 结构体栈上有效初始化。
+    unsafe {
+        let mut rl = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) != 0 {
+            return;
+        }
+        for target in [TARGET_NOFILE, 4_096] {
+            let cap = if rl.rlim_max == libc::RLIM_INFINITY || rl.rlim_max > target {
+                target
+            } else {
+                rl.rlim_max
+            };
+            if rl.rlim_cur >= cap {
+                break;
+            }
+            let next = libc::rlimit {
+                rlim_cur: cap,
+                rlim_max: rl.rlim_max,
+            };
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &next) == 0 {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn raise_fd_soft_limit() {}
+
 // ============================
 // main
 // ============================
@@ -143,12 +189,23 @@ fn main() {
     }
 
     init_tracing();
+    // 提升 RLIMIT_NOFILE 软上限(防 macOS GUI 默认 256 FD 在 65+ 并发任务时 EMFILE 崩溃)。
+    raise_fd_soft_limit();
     // CJK 根因兜底:必须最早(建任何线程前 set_var 才安全)。让全进程及所有子进程继承 UTF-8 ctype。
     fix_locale_for_gui_launch();
     // 必须早于任何后台线程(含音频线程)和 which::which / PTY spawn — 单线程期 set_var("PATH") 才安全。
     fix_path_for_gui_launch();
     // 常驻音频线程(通知声音用 rodio 进程内播放,替代反复 fork 的 afplay)。早启动,后续直接 send。
     init_audio_thread();
+    // 后台非阻塞同步全局 `vibeterm/SKILL.md`(遵循 config.toml `agent_bridge` 开关,0ms 阻塞首屏)。
+    let _ = std::thread::Builder::new()
+        .name("skill-sync".into())
+        .spawn(|| {
+            let enabled = vibeterm_config::Config::load()
+                .map(|c| c.agent_bridge)
+                .unwrap_or(true);
+            skill_sync::sync_global_skills(enabled);
+        });
     // Windows Toast 通知依赖 HKCU AUMID DisplayName 展示应用名(dev / 便携启动均受益)。
     #[cfg(target_os = "windows")]
     register_windows_aumid();
@@ -235,6 +292,7 @@ fn main() {
             create_task,
             resolve_dropped_folder,
             close_task,
+            cleanup_done_workers,
             rename_task,
             reorder_tasks,
             set_active_task,
@@ -259,6 +317,7 @@ fn main() {
             set_shell_integration,
             set_agent_bridge,
             set_new_task_position,
+            set_max_concurrent_workers,
             set_auto_check_updates,
             set_active_theme,
             list_themes,
@@ -328,16 +387,61 @@ fn main() {
                 if let Some(ref br) = st.bridge {
                     let app_for_dirty = app.handle().clone();
                     let tasks_for_dirty = st.tasks.clone();
+                    let app_for_spawn = app.handle().clone();
                     let ctx = Arc::new(bridge::BridgeContext {
                         terminals: st.terminals.clone(),
                         tasks: st.tasks.clone(),
                         status_detectors: st.status_detectors.clone(),
                         bridge: br.clone(),
+                        app_handle: Some(app.handle().clone()),
                         on_tasks_dirty: Some(Arc::new(move || {
                             emit_tasks_changed(&app_for_dirty, &tasks_for_dirty);
                         })),
+                        spawn_task_pty: Some(Arc::new(move |task_id, cwd| {
+                            let state = app_for_spawn.state::<AppState>();
+                            // 与前端 `spawn_terminal_in_task(task_id, Some(0))` 共享 slot_lock(0) 幂等锁:
+                            // 若用户在排队期间已点击侧栏打开了该子任务终端,直接复用已有 PTY,绝不重复派生。
+                            let lock = state
+                                .tasks
+                                .slot_lock(task_id, 0)
+                                .map_err(|e| e.to_string())?;
+                            let _guard =
+                                lock.lock().map_err(|_| "slot_lock poisoned".to_string())?;
+                            if let Ok(Some(existing)) = state.tasks.terminal_for_slot(task_id, 0) {
+                                if state.terminals.total_bytes(existing).is_ok() {
+                                    return Ok(existing);
+                                }
+                                let _ = state.tasks.unbind_terminal(existing);
+                            }
+                            let opts = vibeterm_ipc::SpawnPtyOpts {
+                                rows: 32,
+                                cols: 120,
+                                cwd,
+                                command: None,
+                                args: None,
+                                env: None,
+                            };
+                            let (tid, finished) = crate::spawn_headless_inner(
+                                opts,
+                                Some(task_id),
+                                Some(0),
+                                &state,
+                                &app_for_spawn,
+                            )
+                            .map_err(|e| format!("{e:?}"))?;
+                            // 记录无头 PTY 的初始 32×120 尺寸到 last_size,确保前端首次切入该任务时
+                            // terminal_size() 能检测出与真实视图列宽的差异并触发重排清屏。
+                            let _ = state.terminals.resize(tid, 32, 120);
+                            if finished.load(std::sync::atomic::Ordering::SeqCst) {
+                                crate::reap_exited_terminal(&app_for_spawn, &state, tid);
+                                return Err("worker shell exited immediately after spawn".into());
+                            }
+                            Ok(tid)
+                        })),
                     });
+                    let ctx_for_monitor = ctx.clone();
                     tauri::async_runtime::spawn(async move {
+                        let _monitor = fleet::start_fleet_monitor(ctx_for_monitor);
                         if let Err(e) = bridge::start_bridge_server(std_listener, ctx) {
                             tracing::warn!(err = %e, "start_bridge_server failed");
                         }
@@ -476,20 +580,22 @@ fn main() {
                             focused = *focused,
                             "WindowEvent::Focused(主窗口焦点事件触发)"
                         );
-                        if state.tasks.set_window_focused(*focused).unwrap_or(false) {
-                            emit_tasks_changed(&app, &state.tasks);
-                            refresh_dock_badge(&app, &state.tasks);
-                        }
                         if *focused {
                             let task = state.last_notify.lock().ok().and_then(|mut g| {
                                 g.take().filter(|(_, t)| t.elapsed() < NOTIFY_FOCUS_GRACE)
                             });
                             if let Some((task_id, _)) = task {
+                                // 第一时间发 notification_focus_target 让前端在首帧即切到目标任务(主线程零磁盘 I/O;
+                                // active_main 持久化交由前端 setActiveTask IPC 的 spawn_blocking 异步落盘)。
                                 let _ = app.emit(
                                     "notification_focus_target",
                                     serde_json::json!({"task_id": task_id}),
                                 );
                             }
+                        }
+                        if state.tasks.set_window_focused(*focused).unwrap_or(false) {
+                            emit_tasks_changed(&app, &state.tasks);
+                            refresh_dock_badge(&app, &state.tasks);
                         }
                     } else if let Some(task_id) = parse_floating_task_id(&label) {
                         let changed = if *focused {
@@ -579,8 +685,11 @@ fn main() {
                 }
             }
             RunEvent::Exit => {
-                // 全平台退出兜底:关闭所有存活 PTY 子进程,避免孤儿 shell 滞留。
+                // 全平台退出兜底:终止活跃带外验证子进程组并关闭所有存活 PTY 子进程,避免孤儿进程滞留。
                 if let Some(state) = app.try_state::<AppState>() {
+                    if let Some(ref br) = state.bridge {
+                        br.fleet.shutdown_all();
+                    }
                     if let Ok(mut map) = state.status_detectors.lock() {
                         map.clear();
                     }
@@ -607,5 +716,29 @@ mod tests {
     #[test]
     fn default_log_filter_is_info_in_debug_build() {
         assert_eq!(default_log_filter(), "info");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn raise_fd_soft_limit_lifts_nofile_above_gui_256_cap() {
+        raise_fd_soft_limit();
+        unsafe {
+            let mut rl = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl), 0);
+            let expected_min = if rl.rlim_max == libc::RLIM_INFINITY || rl.rlim_max >= 1024 {
+                1024
+            } else {
+                rl.rlim_max
+            };
+            assert!(
+                rl.rlim_cur >= expected_min,
+                "expected rlim_cur >= {expected_min}, got cur={} max={}",
+                rl.rlim_cur,
+                rl.rlim_max
+            );
+        }
     }
 }

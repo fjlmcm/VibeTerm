@@ -60,7 +60,7 @@ pub(crate) async fn git_repo_root(path: String, window: tauri::WebviewWindow) ->
     require_main_window(&window)?;
     vibeterm_git::repo_common_root(&git_repo_dir(&path)?)
         .await
-        .map(|p| p.to_string_lossy().into_owned())
+        .map(|p| vibeterm_config::strip_verbatim_drive(&p.to_string_lossy()))
         .map_err(map_git_err)
 }
 
@@ -123,13 +123,13 @@ pub(crate) async fn git_remove_worktree(
             reason: "invalid worktree path".into(),
         });
     }
-    vibeterm_git::remove_worktree(
-        &git_repo_dir(&repo_path)?,
-        std::path::Path::new(&worktree_path),
-        force,
-    )
-    .await
-    .map_err(map_git_err)
+    let repo = git_repo_dir(&repo_path)?;
+    let wt = std::path::Path::new(&worktree_path);
+    crate::fleet::remove_worktree_with_retry(&repo, wt, force)
+        .await
+        .map_err(map_git_err)?;
+    let _ = vibeterm_git::prune_worktrees(&repo).await;
+    Ok(())
 }
 
 /// 把持久化的 worktree 路径(来自 tasks.json 反序列化)规范化后返回。

@@ -423,6 +423,8 @@ export const NewTaskDialog: Component<NewTaskDialogProps> = (props) => {
 
 export interface ConfirmCloseDialogProps {
   task: TaskDto;
+  /** 若该任务是父工头,其名下仍存活的子任务数 */
+  childCount?: number;
   /** 该任务下所有终端的 status,用于摘要 */
   terminalStatuses: ("idle" | "running" | "waiting_input")[];
   onCancel: () => void;
@@ -472,7 +474,13 @@ export const ConfirmCloseDialog: Component<ConfirmCloseDialogProps> = (props) =>
     props.terminalStatuses.filter((s) => s === "running").length;
   const hasWorktree = () => !!props.task.worktree;
   const wtDirty = () => !!props.task.worktree?.is_dirty;
-  const [removeWt, setRemoveWt] = createSignal(false);
+  const isManagedFleetWt = () =>
+    Boolean(
+      props.task.worktree?.worktree_path
+        .replace(/\\/g, "/")
+        .includes("/.vibeterm/worktrees/"),
+    );
+  const [removeWt, setRemoveWt] = createSignal(isManagedFleetWt());
   const [force, setForce] = createSignal(false);
   let cancelBtn: HTMLButtonElement | undefined;
 
@@ -537,6 +545,22 @@ export const ConfirmCloseDialog: Component<ConfirmCloseDialogProps> = (props) =>
               </span>
             </Show>
           </p>
+        </Show>
+
+        <Show when={(props.childCount ?? 0) > 0}>
+          <div
+            data-testid="confirm-close-children-note"
+            style={{
+              "font-size": "12px",
+              padding: "8px 10px",
+              background: "var(--color-bg)",
+              border: "1px solid var(--color-border)",
+              "border-radius": "6px",
+              color: "var(--color-text-2)",
+            }}
+          >
+            {`Closing this Foreman keeps its ${props.childCount} child worker(s) alive as top-level tasks.`}
+          </div>
         </Show>
 
         <Show when={hasWorktree()}>

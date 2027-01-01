@@ -46,6 +46,7 @@ fn save_then_load_roundtrips() {
                 split_tree: default_tree(),
                 worktree: None,
                 notify_muted: false,
+                parent_task_id: None,
             }],
             order: vec![1],
             ..Default::default()
@@ -87,6 +88,7 @@ fn save_overwrites_atomically() {
                 split_tree: default_tree(),
                 worktree: None,
                 notify_muted: false,
+                parent_task_id: None,
             }],
             ..Default::default()
         };
@@ -103,6 +105,7 @@ fn save_overwrites_atomically() {
                 split_tree: default_tree(),
                 worktree: None,
                 notify_muted: false,
+                parent_task_id: None,
             }],
             ..Default::default()
         };

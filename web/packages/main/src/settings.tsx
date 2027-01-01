@@ -6,8 +6,29 @@
 //   - 快捷键(Keys):只读列表(加录入)
 //   - AI CLI:detect + 状态 + PATH 修复一键复制
 
-import { For, Index, Show, createEffect, createSignal, createMemo, onMount, untrack, type Component } from "solid-js";
-import { ArrowLeft, Check, Eye, EyeOff, RotateCcw, RefreshCw, Trash2, Plus } from "lucide-solid";
+import { For, Index, Show, createEffect, createSignal, createMemo, onMount, untrack, type Component, type JSX } from "solid-js";
+import {
+  ArrowLeft,
+  Bell,
+  Bot,
+  Check,
+  Eye,
+  EyeOff,
+  Globe,
+  Info,
+  Keyboard,
+  Lightbulb,
+  Palette,
+  PanelTop,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Shield,
+  SlidersHorizontal,
+  Sparkles,
+  TerminalSquare,
+  Trash2,
+} from "lucide-solid";
 import { ipc, t, Titlebar, promptDisplayName, truncateGraphemes } from "@vibeterm/ui-core";
 import type { Theme, EnvFile, CliStatus, PromptsFile, PromptEntry, PromptKind } from "@vibeterm/ipc-types";
 import { ConfirmDialog, PromptDialog } from "./dialogs";
@@ -54,7 +75,7 @@ export const Settings: Component<SettingsProps> = (props) => {
         "min-height": 0,
       }}
     >
-      {/* 顶部标题栏 — 返回按钮在右侧, 标题居中 */}
+      {/* 顶部标题栏 — 返回按钮在右侧(去框安静按钮), 标题居中 */}
       <Titlebar
         center={
           <span style={{ "font-weight": 600, color: "var(--color-text)", "font-size": "12px" }}>
@@ -63,24 +84,14 @@ export const Settings: Component<SettingsProps> = (props) => {
         }
         right={
           <button
+            type="button"
+            class="vt-ghost-btn"
             data-testid="settings-back"
             onClick={() => props.onClose()}
             title={t("settings.back")}
-            style={{
-              display: "inline-flex",
-              "align-items": "center",
-              gap: "4px",
-              padding: "3px 9px",
-              background: "transparent",
-              color: "var(--color-text-2)",
-              border: "1px solid var(--color-border)",
-              "border-radius": "5px",
-              cursor: "pointer",
-              "font-size": "11px",
-              "font-weight": 500,
-            }}
           >
-            {t("settings.back")} <ArrowLeft size={12} style={{ transform: "rotate(180deg)" }} />
+            <span>{t("settings.back")}</span>
+            <ArrowLeft size={13} strokeWidth={1.65} style={{ transform: "rotate(180deg)" }} />
           </button>
         }
       />
@@ -88,39 +99,46 @@ export const Settings: Component<SettingsProps> = (props) => {
       <div
         style={{
           display: "grid",
-          "grid-template-columns": "200px 1fr",
+          "grid-template-columns": "216px 1fr",
           overflow: "hidden",
           "min-height": 0,
         }}
       >
-        {/* Sidebar */}
+        {/* Sidebar — 按心智模型拆为 4 个安静分组 + 统一 15px/1.65 线宽单色图标 + 圆角柔和激活行 */}
         <div
           style={{
             background: "var(--color-bg)",
             "border-right": "1px solid var(--color-border)",
-            padding: "12px 0",
+            padding: "10px 0 16px 0",
             "overflow-y": "auto",
           }}
         >
-          <SidebarItem label={t("settings.tab.language")} tab="language" current={tab()} onSelect={setTab} testid="settings-tab-language" />
-          <SidebarItem label={t("settings.tab.theme")} tab="theme" current={tab()} onSelect={setTab} testid="settings-tab-theme" />
-          <SidebarItem label={t("settings.tab.terminal")} tab="terminal" current={tab()} onSelect={setTab} testid="settings-tab-terminal" />
-          <SidebarItem label={t("settings.tab.env")} tab="env" current={tab()} onSelect={setTab} testid="settings-tab-env" />
-          <SidebarItem label={t("settings.tab.keys")} tab="keys" current={tab()} onSelect={setTab} testid="settings-tab-keys" />
-          <SidebarItem label={t("settings.tab.tips")} tab="tips" current={tab()} onSelect={setTab} testid="settings-tab-tips" />
-          <SidebarItem label={t("settings.tab.prompts")} tab="prompts" current={tab()} onSelect={setTab} testid="settings-tab-prompts" />
-          <SidebarItem label={t("settings.tab.statusline")} tab="statusline" current={tab()} onSelect={setTab} testid="settings-tab-statusline" />
-          <SidebarItem label={t("settings.tab.notify")} tab="notify" current={tab()} onSelect={setTab} testid="settings-tab-notify" />
-          <SidebarItem label={t("settings.tab.cli")} tab="cli" current={tab()} onSelect={setTab} testid="settings-tab-cli" />
-          <SidebarItem label={t("settings.tab.privacy")} tab="privacy" current={tab()} onSelect={setTab} testid="settings-tab-privacy" />
-          <SidebarItem label={t("settings.tab.update")} tab="update" current={tab()} onSelect={setTab} testid="settings-tab-update" />
-          <SidebarItem label={t("settings.tab.about")} tab="about" current={tab()} onSelect={setTab} testid="settings-tab-about" />
+          <SidebarGroup label={t("settings.group.workspace")} first />
+          <SidebarItem icon={<TerminalSquare size={15} strokeWidth={1.65} />} label={t("settings.tab.terminal")} tab="terminal" current={tab()} onSelect={setTab} testid="settings-tab-terminal" />
+          <SidebarItem icon={<Palette size={15} strokeWidth={1.65} />} label={t("settings.tab.theme")} tab="theme" current={tab()} onSelect={setTab} testid="settings-tab-theme" />
+          <SidebarItem icon={<PanelTop size={15} strokeWidth={1.65} />} label={t("settings.tab.statusline")} tab="statusline" current={tab()} onSelect={setTab} testid="settings-tab-statusline" />
+          <SidebarItem icon={<Globe size={15} strokeWidth={1.65} />} label={t("settings.tab.language")} tab="language" current={tab()} onSelect={setTab} testid="settings-tab-language" />
+
+          <SidebarGroup label={t("settings.group.workflow")} />
+          <SidebarItem icon={<Keyboard size={15} strokeWidth={1.65} />} label={t("settings.tab.keys")} tab="keys" current={tab()} onSelect={setTab} testid="settings-tab-keys" />
+          <SidebarItem icon={<Sparkles size={15} strokeWidth={1.65} />} label={t("settings.tab.prompts")} tab="prompts" current={tab()} onSelect={setTab} testid="settings-tab-prompts" />
+          <SidebarItem icon={<Bot size={15} strokeWidth={1.65} />} label={t("settings.tab.cli")} tab="cli" current={tab()} onSelect={setTab} testid="settings-tab-cli" />
+          <SidebarItem icon={<SlidersHorizontal size={15} strokeWidth={1.65} />} label={t("settings.tab.env")} tab="env" current={tab()} onSelect={setTab} testid="settings-tab-env" />
+
+          <SidebarGroup label={t("settings.group.alerts")} />
+          <SidebarItem icon={<Bell size={15} strokeWidth={1.65} />} label={t("settings.tab.notify")} tab="notify" current={tab()} onSelect={setTab} testid="settings-tab-notify" />
+
+          <SidebarGroup label={t("settings.group.system")} />
+          <SidebarItem icon={<Lightbulb size={15} strokeWidth={1.65} />} label={t("settings.tab.tips")} tab="tips" current={tab()} onSelect={setTab} testid="settings-tab-tips" />
+          <SidebarItem icon={<Shield size={15} strokeWidth={1.65} />} label={t("settings.tab.privacy")} tab="privacy" current={tab()} onSelect={setTab} testid="settings-tab-privacy" />
+          <SidebarItem icon={<RefreshCw size={15} strokeWidth={1.65} />} label={t("settings.tab.update")} tab="update" current={tab()} onSelect={setTab} testid="settings-tab-update" />
+          <SidebarItem icon={<Info size={15} strokeWidth={1.65} />} label={t("settings.tab.about")} tab="about" current={tab()} onSelect={setTab} testid="settings-tab-about" />
           {/* hidden marker for E2E to detect active tab */}
           <div data-testid="settings-active-tab" data-tab={tab()} style={{ display: "none" }} />
         </div>
 
         {/* Content */}
-        <div style={{ "overflow-y": "auto", padding: "20px 24px", "min-height": 0 }}>
+        <div style={{ "overflow-y": "auto", padding: "24px", "min-height": 0 }}>
           <Show when={tab() === "language"}>
             <LanguageTab />
           </Show>
@@ -166,7 +184,23 @@ export const Settings: Component<SettingsProps> = (props) => {
   );
 };
 
+const SidebarGroup: Component<{ label: string; first?: boolean }> = (p) => (
+  <div
+    style={{
+      padding: p.first ? "4px 18px 4px 18px" : "14px 18px 4px 18px",
+      "font-size": "11.5px",
+      "font-weight": 500,
+      color: "var(--color-text-2)",
+      opacity: 0.85,
+      "user-select": "none",
+    }}
+  >
+    {p.label}
+  </div>
+);
+
 const SidebarItem: Component<{
+  icon: JSX.Element;
   label: string;
   tab: SettingsTabId;
   current: SettingsTabId;
@@ -174,18 +208,24 @@ const SidebarItem: Component<{
   testid?: string;
 }> = (p) => (
   <div
+    class="vt-nav-item"
     data-testid={p.testid}
+    data-active={p.current === p.tab ? "true" : undefined}
     onClick={() => p.onSelect(p.tab)}
-    style={{
-      padding: "8px 16px",
-      cursor: "pointer",
-      "font-size": "13px",
-      "border-left": p.current === p.tab ? "3px solid var(--color-accent)" : "3px solid transparent",
-      color: "var(--color-text)",
-      background: p.current === p.tab ? "var(--color-accent-subtle)" : "transparent",
-    }}
   >
-    {p.label}
+    <span
+      style={{
+        display: "inline-flex",
+        "align-items": "center",
+        color: p.current === p.tab ? "var(--color-text)" : "var(--color-text-2)",
+        "flex-shrink": 0,
+      }}
+    >
+      {p.icon}
+    </span>
+    <span style={{ overflow: "hidden", "text-overflow": "ellipsis", "white-space": "nowrap" }}>
+      {p.label}
+    </span>
   </div>
 );
 
@@ -863,11 +903,33 @@ const CliTab: Component = () => {
                 <td style={tdStyle()}><code>{c.name}</code></td>
                 <td style={tdStyle()}>
                   {c.installed ? (
-                    <span style={{ color: "var(--color-status-running)", display: "inline-flex", "align-items": "center", gap: "4px" }}>
+                    <span
+                      style={{
+                        color: "var(--vt-ok-fg, var(--color-status-running))",
+                        background: "var(--vt-ok-bg, rgba(16,185,129,0.14))",
+                        padding: "2px 7px",
+                        "border-radius": "var(--r-xs, 4px)",
+                        "font-size": "11px",
+                        "font-weight": 500,
+                        display: "inline-flex",
+                        "align-items": "center",
+                        gap: "4px",
+                      }}
+                    >
                       <Check size={11} /> {t("settings.cli.installed")}
                     </span>
                   ) : (
-                    <span style={{ color: "var(--color-status-waiting)" }}>{t("settings.cli.uninstalled")}</span>
+                    <span
+                      style={{
+                        color: "var(--color-text-2)",
+                        background: "var(--vt-chip-bg, rgba(255,255,255,0.06))",
+                        padding: "2px 7px",
+                        "border-radius": "var(--r-xs, 4px)",
+                        "font-size": "11px",
+                      }}
+                    >
+                      {t("settings.cli.uninstalled")}
+                    </span>
                   )}
                 </td>
                 <td style={{ ...tdStyle(), "font-family": "var(--font-mono)", "font-size": "11px", color: "var(--color-text-2)" }}>
@@ -1088,13 +1150,14 @@ const PrivacyTab: Component = () => {
 // ---- 共享样式 ----
 function btnStyle() {
   return {
-    background: "var(--color-accent-subtle)",
+    background: "var(--vt-chip-bg, var(--color-accent-subtle))",
     color: "var(--color-text)",
     border: "1px solid var(--color-border)",
-    "border-radius": "4px",
-    padding: "3px 10px",
+    "border-radius": "var(--r-sm, 6px)",
+    padding: "4px 10px",
     cursor: "pointer",
-    "font-size": "11px",
+    "font-size": "11.5px",
+    "font-weight": 500,
   };
 }
 function inputStyle() {
@@ -1103,8 +1166,8 @@ function inputStyle() {
     background: "var(--color-bg)",
     color: "var(--color-text)",
     border: "1px solid var(--color-border)",
-    "border-radius": "4px",
-    padding: "4px 8px",
+    "border-radius": "var(--r-sm, 6px)",
+    padding: "6px 8px",
     "font-size": "12px",
     "font-family": "var(--font-mono)",
   };
@@ -1113,14 +1176,14 @@ function sectionStyle() {
   return {
     background: "var(--color-bg)",
     border: "1px solid var(--color-border)",
-    "border-radius": "6px",
-    padding: "12px",
+    "border-radius": "var(--r-md, 8px)",
+    padding: "16px",
     "margin-bottom": "12px",
   };
 }
 function sectionHeaderStyle() {
   return {
-    "font-size": "12px",
+    "font-size": "13px",
     "font-weight": 600,
     "margin-bottom": "8px",
     display: "flex",
@@ -1132,20 +1195,21 @@ function rowStyle() {
   return {
     display: "flex",
     "align-items": "center",
-    gap: "6px",
-    padding: "3px 0",
+    gap: "8px",
+    padding: "4px 0",
   };
 }
 function thStyle() {
   return {
     "text-align": "left" as const,
-    padding: "6px 8px",
-    "font-weight": 600,
+    padding: "8px 10px",
+    "font-size": "11.5px",
+    "font-weight": 500,
     color: "var(--color-text-2)",
   };
 }
 function tdStyle() {
-  return { padding: "6px 8px" };
+  return { padding: "9px 10px" };
 }
 
 void t; // i18n 占位 — 加翻译

@@ -212,14 +212,18 @@ shell_integration: boolean;
  */
 auto_check_updates: boolean; 
 /**
- * 零侵入跨任务 AI 沟通桥接(默认开):仅在终端子进程内存环境变量中暴露内置 `vibeterm` CLI 与当前任务名,
- * 允许各任务的 AI 按任务标题发现彼此并发送/读取跨任务联调消息(绝不修改 `~/.claude`/`~/.codex` 或 dotfiles)。
+ * 跨任务 AI 沟通桥接与托管全局 `vibeterm/SKILL.md`(默认开):
+ * 暴露内置 `vibeterm` CLI 并同步轻量全局 Skill(关闭开关即自动卸载干净,绝不污染业务 Git 仓库或 shell dotfiles)。
  */
 agent_bridge: boolean; 
 /**
  * 新建任务插入到任务列表顶部(`top`)或尾部(`bottom`,默认)。
  */
-new_task_position: NewTaskPosition }
+new_task_position: NewTaskPosition; 
+/**
+ * `vibeterm spawn` 军团同时活跃运行的最大子 Worker 并发数(默认 6,范围 1..=64;超出时自动排队按序拉起)。
+ */
+max_concurrent_workers: number }
 
 export type CreateTaskOpts = { name: string; cwd: string | null; 
 /**
@@ -347,7 +351,7 @@ export type NotifyFile = { schema_version: number;
 enabled: boolean; events: EventsPrefs; quiet_hours: QuietHours; 
 /**
  * 主窗口在前台、但完成的不是当前选中任务时,仍轻提示(前端音效 + 任务列表行高亮,
- * 不弹系统横幅 —— macOS 前台横幅本就常被吞)。关 → 维持"前台一律静默"。默认开。
+ * 不弹系统横幅 —— macOS 前台横幅本就常被吞)。关 → 维持"前台一律静默"。默认不启用。
  */
 notify_focused_other_task: boolean; 
 /**
@@ -484,7 +488,12 @@ export type SpawnPtyResult = { terminal_id: number;
  * 否则浮窗每次开关都给共享 PTY 永久多挂一个 sink。全新 spawn 为 None(初始
  * sink 是状态嗅探主 sink,随 PTY 生命周期存续,不可 detach)。
  */
-sink_id: number | null }
+sink_id: number | null; 
+/**
+ * 本次调用是否全新创建了底层 PTY(`true` = 冷启动或已退出后重建,前端可回放持久化快照;
+ * `false` = 幂等附着已存活 PTY,后端 `add_sink` 已回放内存 ring,前端切勿重复灌入旧快照)。
+ */
+created: boolean }
 
 /**
  * 分屏树 mirror(前端 ui-core/src/split TS 类型 1:1 对应)
@@ -539,7 +548,27 @@ notify_muted: boolean;
  * agent 当前 reasoning effort 等级 (low/medium/high/xhigh/max). None = 未知.
  * 来源:嗅探 claude 工作动画 "thinking with <effort> effort"(零侵入)。
  */
-effort?: string | null }
+effort?: string | null; 
+/**
+ * 父工头任务 ID(None = 顶层任务/工头; Some(pid) = 由工头 `vibeterm spawn` 派生的子 Worker 任务)。
+ */
+parent_task_id?: number | null; 
+/**
+ * Agent 或军团调度器写入的简短侧栏进度胶囊(如 `"queued"` / `"verifying..."` / `"3/8 passed"`),不持久化。
+ */
+status_pill?: string | null; 
+/**
+ * 宿主确定性验证门禁状态(`"pending"` / `"running"` / `"passed"` / `"failed"`),不持久化。
+ */
+verify_status?: string | null; 
+/**
+ * 同一主仓库下与其他并发 Worktree 重叠修改的文件路径预警(Conflict Radar,最多 5 条,不持久化)。
+ */
+conflict_files?: string[] | null; 
+/**
+ * 宿主军团子 Worker 生命周期阶段(仅 `vibeterm spawn` 派生的受管 Worker 携带,不持久化)。
+ */
+worker_phase?: WorkerPhaseDto | null }
 
 export type TaskLocation = { kind: "Nowhere" } | { kind: "MainWorkspace" } | { kind: "Floating"; label: string }
 
@@ -576,6 +605,11 @@ seven_day_sonnet: QuotaWindow | null;
  * Opus 独占 7d 配额
  */
 seven_day_opus: QuotaWindow | null; seven_day_oauth_apps: QuotaWindow | null; extra_usage: ExtraUsage | null }
+
+/**
+ * 受管子 Worker 的宿主状态机阶段(供前端精确区分排队/运行/验证/完成/失败/异常退出)。
+ */
+export type WorkerPhaseDto = "queued" | "running" | "verifying" | "completed" | "verify_failed" | "exited"
 
 /**
  * 任务挂载的 git worktree 信息(L1)。

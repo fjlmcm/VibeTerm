@@ -99,6 +99,14 @@ export const TipsTab: Component<TipsTabProps> = (props) => {
       titleKey: "tips.section.multitask",
       items: [
         {
+          id: "fleet_legion",
+          badge: () => "vibeterm spawn · --verify · inbox",
+          titleKey: "tips.card.fleet_legion.title",
+          descKey: "tips.card.fleet_legion.desc",
+          jumpTab: "terminal",
+          jumpLabelKey: "tips.jump.terminal",
+        },
+        {
           id: "agent_bridge",
           badge: () => "vibeterm list · vibeterm ask",
           titleKey: "tips.card.agent_bridge.title",
@@ -160,7 +168,7 @@ export const TipsTab: Component<TipsTabProps> = (props) => {
               style={{
                 display: "grid",
                 "grid-template-columns": "repeat(auto-fill, minmax(310px, 1fr))",
-                gap: "10px",
+                gap: "12px",
               }}
             >
               <For each={sec.items}>
@@ -170,11 +178,11 @@ export const TipsTab: Component<TipsTabProps> = (props) => {
                     style={{
                       background: "var(--color-bg)",
                       border: "1px solid var(--color-border)",
-                      "border-radius": "7px",
-                      padding: "12px 14px",
+                      "border-radius": "var(--r-md, 8px)",
+                      padding: "14px 16px",
                       display: "flex",
                       "flex-direction": "column",
-                      gap: "6px",
+                      gap: "8px",
                     }}
                   >
                     <div
@@ -186,18 +194,17 @@ export const TipsTab: Component<TipsTabProps> = (props) => {
                         "flex-wrap": "wrap",
                       }}
                     >
-                      <strong style={{ "font-size": "12.5px", color: "var(--color-text)" }}>
+                      <strong style={{ "font-size": "13px", "font-weight": 600, color: "var(--color-text)" }}>
                         {t(card.titleKey)}
                       </strong>
                       <code
                         style={{
                           "font-family": "var(--font-mono)",
                           "font-size": "10.5px",
-                          background: "var(--color-surface)",
-                          border: "1px solid var(--color-border)",
-                          "border-radius": "4px",
+                          background: "var(--vt-chip-bg, var(--color-surface))",
+                          "border-radius": "var(--r-xs, 4px)",
                           padding: "2px 6px",
-                          color: "var(--color-accent)",
+                          color: "var(--color-text-2)",
                         }}
                       >
                         {card.badge()}
@@ -205,7 +212,7 @@ export const TipsTab: Component<TipsTabProps> = (props) => {
                     </div>
                     <div
                       style={{
-                        "font-size": "11.5px",
+                        "font-size": "12px",
                         color: "var(--color-text-2)",
                         "line-height": "1.55",
                         flex: 1,
@@ -217,15 +224,13 @@ export const TipsTab: Component<TipsTabProps> = (props) => {
                       <div>
                         <button
                           type="button"
+                          class="vt-ghost-btn"
                           onClick={() => props.onNavigateTab?.(card.jumpTab!)}
                           style={{
-                            background: "transparent",
-                            border: "1px solid var(--color-border)",
-                            color: "var(--color-text)",
-                            "border-radius": "4px",
-                            padding: "2px 8px",
-                            "font-size": "11px",
-                            cursor: "pointer",
+                            padding: "3px 7px",
+                            "margin-left": "-7px",
+                            color: "var(--color-accent)",
+                            "font-size": "11.5px",
                           }}
                         >
                           {t(card.jumpLabelKey!)} →

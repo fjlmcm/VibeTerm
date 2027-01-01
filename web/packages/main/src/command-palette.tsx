@@ -56,7 +56,17 @@ export const CommandPalette: Component<CommandPaletteProps> = (props) => {
   // 否则每次打开命令面板都泄漏一个 actions_changed 监听器。
   let disposed = false;
   let off: (() => void) | null = null;
+  const onWinEscape = (e: KeyboardEvent) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      props.onClose();
+    }
+  };
+  window.addEventListener("keydown", onWinEscape, true);
   onMount(async () => {
+    queueMicrotask(() => inputEl?.focus());
     requestAnimationFrame(() => inputEl?.focus());
     try {
       const list = await ipc.listThemes();
@@ -86,6 +96,7 @@ export const CommandPalette: Component<CommandPaletteProps> = (props) => {
   // onCleanup 在组件同步上下文注册;若在 await 期间卸载,disposed 守门立刻注销。
   onCleanup(() => {
     disposed = true;
+    window.removeEventListener("keydown", onWinEscape, true);
     off?.();
     off = null;
   });

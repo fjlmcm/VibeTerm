@@ -1,15 +1,12 @@
-// status-bar/popover/TerminalPanel.tsx — 终端段 (task / cwd / git / pr).
+// status-bar/popover/TerminalPanel.tsx — 终端工作区与 Git 段.
 //
-// 不复述状态栏 widget 的展示, 显示 glance 之外的深度信息:
-//   - task: 名 / status / worktree path / agent kind
-//   - cwd: 全路径 mono
-//   - git: branch / commit hash 12 字符 / ahead-behind / 精确 changes / stash
-//   - pr: status 字符串
+// 消除旧版「标题写 TASK、第一行又重复写 Task;标题写 CWD、第一行又重复写 CWD」的冗余标签,
+// 同时 100% 保留任务名、状态语义胶囊、worktree、agent、完整目录、分支、commit、ahead/behind、变更、stash 与 PR 数值。
 
 import { Show, type Component } from "solid-js";
 import { t } from "../../i18n";
 import type { RenderContext } from "../widgets";
-import { Row, Section } from "./atoms";
+import { Row, Section, StatusPill } from "./atoms";
 
 export const TerminalPanel: Component<{ ctx: RenderContext }> = (props) => {
   const cwd = () => props.ctx.cwd();
@@ -18,13 +15,36 @@ export const TerminalPanel: Component<{ ctx: RenderContext }> = (props) => {
   const prStatus = () => props.ctx.prStatus();
   const task = () => props.ctx.task();
   const kind = () => props.ctx.agentKind();
+
   return (
     <>
       <Show when={task()}>
         {(tk) => (
           <Section title={t("statusbar.popover.task")}>
-            <Row label={t("statusbar.popover.task")} value={tk().name} />
-            <Row label={t("statusbar.popover.status")} value={tk().status} />
+            <div
+              style={{
+                display: "flex",
+                "align-items": "center",
+                "justify-content": "space-between",
+                gap: "12px",
+                "padding-top": "1px",
+              }}
+            >
+              <span
+                style={{
+                  "font-size": "13px",
+                  "font-weight": 600,
+                  color: "var(--color-text)",
+                  overflow: "hidden",
+                  "text-overflow": "ellipsis",
+                  "white-space": "nowrap",
+                }}
+                title={tk().name}
+              >
+                {tk().name}
+              </span>
+              <StatusPill status={tk().status} />
+            </div>
             <Show when={tk().worktree}>
               <Row
                 label={t("statusbar.popover.worktree")}
@@ -42,7 +62,7 @@ export const TerminalPanel: Component<{ ctx: RenderContext }> = (props) => {
       </Show>
 
       <Show when={cwd() || git()}>
-        <Section title={t("statusbar.popover.cwd")}>
+        <Section title={t("statusbar.popover.tab.terminal")}>
           <Show when={cwd()}>
             <Row label={t("statusbar.popover.cwd")} value={cwd()!} mono />
           </Show>

@@ -142,9 +142,12 @@ async function installTauriMock(page: Page) {
         auto_check_updates: false,
         agent_bridge: true,
         new_task_position: "bottom",
+        max_concurrent_workers: 6,
       },
       set_agent_bridge: null,
       set_new_task_position: null,
+      set_max_concurrent_workers: null,
+      cleanup_done_workers: 0,
       resolve_dropped_folder: null,
       get_theme: fakeTheme,
       list_themes: [fakeTheme],
@@ -179,7 +182,7 @@ async function installTauriMock(page: Page) {
           done: { enabled: true, sound: null },
         },
         quiet_hours: { enabled: false, start: "22:00", end: "08:00" },
-        notify_focused_other_task: true,
+        notify_focused_other_task: false,
         dock_badge_unseen: true,
         persistent_unseen_sound: false,
         persistent_remind_secs: 30,
@@ -250,7 +253,7 @@ async function installTauriMock(page: Page) {
         }
         if (cmd && cmd.startsWith("plugin:event|")) return Promise.resolve(nextEventId++);
         if (cmd === "spawn_terminal_in_task") {
-          return Promise.resolve({ terminal_id: nextTermId++, sink_id: null });
+          return Promise.resolve({ terminal_id: nextTermId++, sink_id: null, created: true });
         }
         if (cmd in defaults) return Promise.resolve(defaults[cmd]);
         return Promise.resolve(null);
@@ -1550,6 +1553,10 @@ test.describe("Windows UA 兼容与回归", () => {
     await expect(page.locator('[data-testid="notify-focused-other-toggle"]')).toBeVisible({
       timeout: 3000,
     });
+    await expect(page.locator('[data-testid="notify-focused-other-toggle"]')).toHaveAttribute(
+      "aria-checked",
+      "false",
+    );
     await expect(page.locator('[data-testid="notify-dock-badge-toggle"]')).toHaveCount(0);
   });
 
@@ -2000,5 +2007,455 @@ test.describe("Windows UA 兼容与回归", () => {
     await page.locator('[data-testid="settings-tab-statusline"]').click();
     await expect(page.locator('[data-testid="settings-panel"]')).toContainText("Antigravity");
     await expect(page.locator('[data-testid="settings-panel"]')).toContainText("Grok");
+  });
+
+  test("工头 → 军团二级折叠树:子任务折叠/黄灯上浮、验证与冲突雷达徽章、过滤栏及一键清理", async ({
+    page,
+  }) => {
+    await installTauriMock(page);
+    await page.addInitScript(() => {
+      type W = Window & {
+        __cleanupCalls__: Array<number | null>;
+        __maxWorkerCalls__: number[];
+        __TAURI_INTERNALS__: {
+          invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+        };
+      };
+      const w = window as unknown as W;
+      w.__cleanupCalls__ = [];
+      w.__maxWorkerCalls__ = [];
+      const orig = w.__TAURI_INTERNALS__.invoke;
+      const fleetTasks = [
+        {
+          id: 1,
+          name: "主工头",
+          cwd: "/Users/demo/dev/app",
+          status: "running",
+          terminal_ids: [1],
+          location: { kind: "MainWorkspace" },
+          split_tree: { kind: "leaf", slot_id: 0 },
+          worktree: null,
+          agent_kind: "claude",
+          last_output: null,
+          notify_muted: false,
+          effort: null,
+          parent_task_id: null,
+          status_pill: null,
+          verify_status: null,
+          conflict_files: null,
+        },
+        {
+          id: 2,
+          name: "认证模块修复",
+          cwd: "/Users/demo/.vibeterm/worktrees/app-1234/vt-auth-1",
+          status: "waiting_input",
+          terminal_ids: [2],
+          location: { kind: "MainWorkspace" },
+          split_tree: { kind: "leaf", slot_id: 0 },
+          worktree: {
+            repo_path: "/Users/demo/dev/app",
+            worktree_path: "/Users/demo/.vibeterm/worktrees/app-1234/vt-auth-1",
+            branch: "vt/auth-1",
+            head: "abc123",
+            is_dirty: true,
+            ahead: 1,
+            behind: 0,
+            status_updated_at: 1000,
+          },
+          agent_kind: "codex",
+          last_output: "Approve command?",
+          notify_muted: true,
+          effort: null,
+          parent_task_id: 1,
+          status_pill: "⚠ needs approval",
+          verify_status: "failed",
+          conflict_files: ["src/auth.rs"],
+        },
+        {
+          id: 3,
+          name: "单测补全",
+          cwd: "/Users/demo/.vibeterm/worktrees/app-1234/vt-tests-2",
+          status: "done",
+          terminal_ids: [3],
+          location: { kind: "MainWorkspace" },
+          split_tree: { kind: "leaf", slot_id: 0 },
+          worktree: {
+            repo_path: "/Users/demo/dev/app",
+            worktree_path: "/Users/demo/.vibeterm/worktrees/app-1234/vt-tests-2",
+            branch: "vt/tests-2",
+            head: "def456",
+            is_dirty: false,
+            ahead: 1,
+            behind: 0,
+            status_updated_at: 1000,
+          },
+          agent_kind: "agy",
+          last_output: "All tests green",
+          notify_muted: true,
+          effort: null,
+          parent_task_id: 1,
+          status_pill: "✓ verified",
+          verify_status: "passed",
+          conflict_files: null,
+        },
+      ];
+      w.__TAURI_INTERNALS__.invoke = (cmd, args) => {
+        if (cmd === "list_tasks") return Promise.resolve(fleetTasks);
+        if (cmd === "get_active_task") return Promise.resolve(1);
+        if (cmd === "cleanup_done_workers") {
+          const pid = (args?.parentId as number | null | undefined) ?? null;
+          w.__cleanupCalls__.push(pid);
+          return Promise.resolve(1);
+        }
+        if (cmd === "set_max_concurrent_workers") {
+          w.__maxWorkerCalls__.push(Number(args?.count));
+          return Promise.resolve(null);
+        }
+        return orig(cmd, args);
+      };
+    });
+
+    await page.goto("/");
+
+    // 1) 父工头行展示折叠按钮与军团聚合摘要胶囊,子任务缩进挂载并展示验证/冲突/进度胶囊
+    await expect(page.locator('[data-testid="task-filter-bar"]')).toBeVisible();
+    await expect(page.locator('[data-testid="task-fleet-summary-1"]')).toBeVisible();
+    await expect(page.locator('[data-testid="task-item-2"]')).toHaveAttribute(
+      "data-parent-task-id",
+      "1",
+    );
+    await expect(page.locator('[data-testid="task-verify-badge-2"]')).toHaveAttribute(
+      "data-verify-status",
+      "failed",
+    );
+    await expect(page.locator('[data-testid="task-verify-badge-3"]')).toHaveAttribute(
+      "data-verify-status",
+      "passed",
+    );
+    await expect(page.locator('[data-testid="task-conflict-badge-2"]')).toContainText("⚡1");
+    await expect(page.locator('[data-testid="task-status-pill-3"]')).toContainText("✓ verified");
+
+    // 2) 折叠父工头后子任务隐藏,再次点击展开恢复
+    await page.locator('[data-testid="task-collapse-btn-1"]').click();
+    await expect(page.locator('[data-testid="task-item-2"]')).toHaveCount(0);
+    await expect(page.locator('[data-testid="task-item-3"]')).toHaveCount(0);
+    await page.locator('[data-testid="task-collapse-btn-1"]').click();
+    await expect(page.locator('[data-testid="task-item-2"]')).toBeVisible();
+    await expect(page.locator('[data-testid="task-item-3"]')).toBeVisible();
+
+    // 3) 过滤栏:切「待介入」仅显示主工头 + 黄灯冲突子任务 #2,隐藏已完成子任务 #3
+    await page.locator('[data-testid="task-filter-attention"]').click();
+    await expect(page.locator('[data-testid="task-item-1"]')).toBeVisible();
+    await expect(page.locator('[data-testid="task-item-2"]')).toBeVisible();
+    await expect(page.locator('[data-testid="task-item-3"]')).toHaveCount(0);
+
+    // 切「已完成」仅显示主工头 + 已验证完成子任务 #3
+    await page.locator('[data-testid="task-filter-done"]').click();
+    await expect(page.locator('[data-testid="task-item-3"]')).toBeVisible();
+    await expect(page.locator('[data-testid="task-item-2"]')).toHaveCount(0);
+    await page.locator('[data-testid="task-filter-all"]').click();
+
+    // 4) 一键清理已完成子任务按钮 + 设置页最大并发数调节
+    await page.locator('[data-testid="fleet-cleanup-done-btn"]').click();
+    const cleanupCalls = await page.evaluate(
+      () => (window as unknown as { __cleanupCalls__: Array<number | null> }).__cleanupCalls__,
+    );
+    expect(cleanupCalls).toEqual([null]);
+
+    await page.locator('[data-testid="settings-btn"]').click();
+    await page.locator('[data-testid="settings-tab-terminal"]').click();
+    const maxInput = page.locator('[data-testid="input-max-concurrent-workers"]');
+    await expect(maxInput).toHaveValue("6");
+    await maxInput.fill("10");
+    await maxInput.dispatchEvent("input");
+    const maxCalls = await page.evaluate(
+      () => (window as unknown as { __maxWorkerCalls__: number[] }).__maxWorkerCalls__,
+    );
+    expect(maxCalls).toContain(10);
+  });
+
+  test("切换任务自动回焦终端输入框、Queued 子任务免提前挂载且不误计完成、>12 任务冷启动快照保全", async ({
+    page,
+  }) => {
+    await installTauriMock(page);
+    await page.addInitScript(() => {
+      const w = window as unknown as MockWindow & {
+        __spawnedTaskIds__: number[];
+        __savedScrollbacks__: Array<Array<{ key: string; data: string }>>;
+      };
+      w.__spawnedTaskIds__ = [];
+      w.__savedScrollbacks__ = [];
+      let nextTid = 100;
+      const orig = w.__TAURI_INTERNALS__!.invoke;
+
+      // 构造 14 个任务:1..13 为顶层任务,14 为处于 queued 排队态的子任务
+      const manyTasks: Array<Record<string, unknown>> = [];
+      const initialScrollback: Record<string, string> = {};
+      for (let i = 1; i <= 13; i++) {
+        manyTasks.push({
+          id: i,
+          name: `Task-${i}`,
+          cwd: `/Users/demo/dev/proj-${i}`,
+          status: "idle",
+          terminal_ids: [],
+          location: { kind: "MainWorkspace" },
+          split_tree: { kind: "leaf", slot_id: 0 },
+          notify_muted: false,
+          parent_task_id: null,
+        });
+        initialScrollback[`${i}:0`] = `RESTORED_HISTORY_${i}`;
+      }
+      manyTasks.push({
+        id: 14,
+        name: "Queued-Worker",
+        cwd: "/Users/demo/.vibeterm/worktrees/proj-1/vt-queued",
+        status: "idle",
+        terminal_ids: [],
+        location: { kind: "MainWorkspace" },
+        split_tree: { kind: "leaf", slot_id: 0 },
+        notify_muted: true,
+        parent_task_id: 1,
+        status_pill: "queued (#1)",
+        verify_status: "pending",
+        worker_phase: "queued",
+      });
+
+      w.__TAURI_INTERNALS__!.invoke = (cmd, args) => {
+        if (cmd === "list_tasks") return Promise.resolve(manyTasks);
+        if (cmd === "get_active_task") return Promise.resolve(1);
+        if (cmd === "load_scrollback") return Promise.resolve(initialScrollback);
+        if (cmd === "save_scrollback") {
+          w.__savedScrollbacks__.push(
+            (args?.entries as Array<{ key: string; data: string }>) ?? [],
+          );
+          return Promise.resolve(null);
+        }
+        if (cmd === "spawn_terminal_in_task") {
+          const tid = Number(args?.taskId);
+          w.__spawnedTaskIds__.push(tid);
+          return Promise.resolve({ terminal_id: nextTid++, sink_id: 1, created: true });
+        }
+        return orig(cmd, args);
+      };
+    });
+
+    await page.goto("/");
+    await page.locator('[data-testid="split-slot-1-0"] [data-terminal-id]').waitFor({
+      state: "attached",
+      timeout: 10_000,
+    });
+
+    // 1) Queued 排队态子任务(#14)不得提前挂载 <Terminal>,也不得出现在一键清理计数或已完成计数中
+    await expect(page.locator('[data-testid="fleet-cleanup-done-btn"]')).toHaveCount(0);
+    await expect(page.locator('[data-testid="task-filter-done"]')).toContainText("0");
+    const spawnedBefore = await page.evaluate(
+      () => (window as unknown as { __spawnedTaskIds__: number[] }).__spawnedTaskIds__,
+    );
+    expect(spawnedBefore).not.toContain(14);
+    expect(spawnedBefore.length).toBeLessThanOrEqual(12);
+
+    // 2) 点击侧栏切换到任务 #2 后,光标(document.activeElement)必须自动落入任务 #2 的 .xterm-helper-textarea
+    await page.locator('[data-testid="task-item-2"]').click();
+    await page.locator('[data-testid="split-slot-2-0"] [data-terminal-id]').waitFor({
+      state: "attached",
+      timeout: 10_000,
+    });
+    await expect(async () => {
+      const focusedInTask2 = await page.evaluate(() => {
+        const ae = document.activeElement;
+        const pane2 = document.querySelector('[data-testid="task-pane-2"]');
+        return Boolean(
+          ae &&
+            ae.classList.contains("xterm-helper-textarea") &&
+            pane2 &&
+            pane2.contains(ae),
+        );
+      });
+      expect(focusedInTask2).toBe(true);
+    }).toPass({ timeout: 3000 });
+
+    // 3) 触发 pagehide 自动保存快照时,因 >12 上限尚未挂载的第 13 个任务的冷启动快照必须完整保留,不被清空
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event("pagehide"));
+    });
+    await expect(async () => {
+      const hasTask13History = await page.evaluate(() => {
+        const saves = (
+          window as unknown as {
+            __savedScrollbacks__: Array<Array<{ key: string; data: string }>>;
+          }
+        ).__savedScrollbacks__;
+        if (saves.length === 0) return false;
+        const last = saves[saves.length - 1]!;
+        return last.some((e) => e.key === "13:0" && e.data.includes("RESTORED_HISTORY_13"));
+      });
+      expect(hasTask13History).toBe(true);
+    }).toPass({ timeout: 3000 });
+  });
+
+  test("真实 DOM 点击链接:OSC 8 file:///vscode:// 在鼠标追踪+实时重绘下可靠打开且不漏转义码,普通单击弹出「打开 ↗」胶囊", async ({
+    page,
+  }) => {
+    await installTerminalWithPtyCapture(page, { taskName: "real-link-clicks" });
+    await page.addInitScript(() => {
+      const w = window as MockWindow;
+      const extCalls: Array<{ target: string; cwd: unknown }> = [];
+      (w as unknown as { __realLinkCalls__: typeof extCalls }).__realLinkCalls__ = extCalls;
+      const orig = w.__TAURI_INTERNALS__!.invoke;
+      w.__TAURI_INTERNALS__!.invoke = (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === "get_terminal_cwd") {
+          return Promise.resolve("/Users/mt/dev/VibeTerm");
+        }
+        if (cmd === "open_external") {
+          extCalls.push({ target: String(args?.target ?? ""), cwd: args?.cwd ?? null });
+          return Promise.resolve(null);
+        }
+        return orig(cmd, args);
+      };
+    });
+
+    await page.goto("/");
+    await page.locator('[data-terminal-id="1"]').waitFor({ state: "attached", timeout: 10_000 });
+
+    // 写入多行真实场景链接并同时开启全屏 TUI 鼠标追踪(?1000h + ?1006h):
+    // Row 0: OSC 8 file:// 超链接(显示文字仅 `quick-select.tsx`,无 `/`) + OSC 8 vscode://file/ 深链
+    // Row 1: 明文 file:///... + 含 `@` 作用域相对路径 + 裸文件名:行号
+    // Row 2: 括号内 `...` 截断路径 `(/Users/mt/dev/TeraHi...)`
+    // Row 3: 动态计时行(在 mousedown 与 mouseup 之间重绘,复现 TUI 60fps 刷新清空 Linkifier._currentLink 竞态)
+    await page.evaluate(async () => {
+      const host = document.querySelector('[data-terminal-id="1"]') as HTMLElement & {
+        __vibeterm_term__: { reset: () => void; write: (s: string, cb?: () => void) => void };
+      };
+      const term = host.__vibeterm_term__;
+      term.reset();
+      const payload = [
+        "\x1b[?1000h\x1b[?1006h",
+        "See \x1b]8;;file:///Users/mt/dev/VibeTerm/web/packages/ui-core/src/terminal/quick-select.tsx#L12\x07\x1b[4mquick-select.tsx\x1b[24m\x1b]8;;\x07 and \x1b]8;;vscode://file/Users/mt/dev/VibeTerm/src/main.rs:42:10\x07main.rs\x1b]8;;\x07\r\n",
+        "Doc file:///tmp/README.md#L5 @vibeterm/ui-core/index.ts:18 Cargo.toml:9\r\n",
+        "Ran 2 commands (/Users/mt/dev/TeraHi... · running)\r\n",
+        "spinner: tick-0",
+      ].join("");
+      await new Promise<void>((r) => term.write(payload, r));
+      (window as MockWindow).__ptyWrites__!.length = 0;
+    });
+
+    // 辅助函数:在无前置 mousemove 的情况下对 (col0, row0) 派发真实 DOM mousedown + (可选重绘) + mouseup
+    const clickCell = async (
+      col0: number,
+      row0: number,
+      opts: { mod: boolean; redrawBetween?: boolean },
+    ) => {
+      await page.evaluate(
+        async ({ c0, r0, mod, redrawBetween }) => {
+          const host = document.querySelector('[data-terminal-id="1"]') as HTMLElement & {
+            __vibeterm_term__: {
+              cols: number;
+              rows: number;
+              write: (s: string, cb?: () => void) => void;
+            };
+          };
+          const term = host.__vibeterm_term__;
+          const screen = host.querySelector(".xterm-screen") as HTMLElement;
+          const rect = screen.getBoundingClientRect();
+          const cellW = rect.width / term.cols;
+          const cellH = rect.height / term.rows;
+          const x = rect.left + (c0 + 0.5) * cellW;
+          const y = rect.top + (r0 + 0.5) * cellH;
+          screen.dispatchEvent(
+            new MouseEvent("mousedown", {
+              button: 0,
+              detail: 1,
+              clientX: x,
+              clientY: y,
+              ctrlKey: mod,
+              metaKey: mod,
+              bubbles: true,
+              cancelable: true,
+            }),
+          );
+          if (redrawBetween) {
+            await new Promise<void>((r) =>
+              term.write("\x1b[4;1Hspinner: tick-1-redraw", r),
+            );
+          }
+          screen.dispatchEvent(
+            new MouseEvent("mouseup", {
+              button: 0,
+              detail: 1,
+              clientX: x,
+              clientY: y,
+              ctrlKey: mod,
+              metaKey: mod,
+              bubbles: true,
+              cancelable: true,
+            }),
+          );
+        },
+        { c0: col0, r0: row0, mod: opts.mod, redrawBetween: Boolean(opts.redrawBetween) },
+      );
+    };
+
+    // 1) Cmd/Ctrl+Click 点击 Row 0 的 OSC 8 `quick-select.tsx`(col 6)且中间发生 TUI 重绘:
+    //    必须成功打开一次,且不得向开启了 ?1000h/?1006h 的 PTY 泄漏任何鼠标转义序列!
+    await clickCell(6, 0, { mod: true, redrawBetween: true });
+    // 2) Cmd/Ctrl+Click 点击 Row 0 的 OSC 8 `vscode://file/...` (`main.rs` 起始于 "See quick-select.tsx and " = col 25)
+    await clickCell(26, 0, { mod: true });
+    // 3) Cmd/Ctrl+Click 点击 Row 1 的明文 `file:///...` (col 10)、`@vibeterm/ui-core/...` (col 35)、裸 `Cargo.toml:9` (col 62)
+    await clickCell(10, 1, { mod: true });
+    await clickCell(35, 1, { mod: true });
+    await clickCell(62, 1, { mod: true });
+
+    await expect(async () => {
+      const calls = await page.evaluate(
+        () =>
+          (window as unknown as { __realLinkCalls__: Array<{ target: string; cwd: unknown }> })
+            .__realLinkCalls__,
+      );
+      expect(calls).toEqual([
+        {
+          target:
+            "file:///Users/mt/dev/VibeTerm/web/packages/ui-core/src/terminal/quick-select.tsx#L12",
+          cwd: null,
+        },
+        {
+          target: "file:///Users/mt/dev/VibeTerm/src/main.rs:42:10",
+          cwd: null,
+        },
+        {
+          target: "file:///tmp/README.md#L5",
+          cwd: null,
+        },
+        {
+          target: "@vibeterm/ui-core/index.ts",
+          cwd: "/Users/mt/dev/VibeTerm",
+        },
+        {
+          target: "Cargo.toml",
+          cwd: "/Users/mt/dev/VibeTerm",
+        },
+      ]);
+    }).toPass({ timeout: 3000 });
+
+    // 验证 Cmd/Ctrl+Click 打开链接期间 0 字节鼠标追踪转义序列写入 PTY
+    expect(await decodedPtyWrites(page)).toBe("");
+
+    // 4) 普通左键单击(不按 Cmd/Ctrl)Row 2 的 `(/Users/mt/dev/TeraHi...`:
+    //    不误触直接弹窗,而是立即弹出「打开 ↗」提示胶囊;点击胶囊中的按钮即可单手打开!
+    await clickCell(20, 2, { mod: false });
+    const hintPill = page.locator('[data-testid="terminal-link-hint"]');
+    await expect(hintPill).toBeVisible({ timeout: 2000 });
+    await page.locator('[data-testid="terminal-link-hint-open"]').click();
+    await expect(hintPill).toHaveCount(0);
+    await expect(async () => {
+      const calls = await page.evaluate(
+        () =>
+          (window as unknown as { __realLinkCalls__: Array<{ target: string; cwd: unknown }> })
+            .__realLinkCalls__,
+      );
+      expect(calls[calls.length - 1]).toEqual({
+        target: "/Users/mt/dev/TeraHi...",
+        cwd: null,
+      });
+    }).toPass({ timeout: 3000 });
   });
 });

@@ -1,18 +1,16 @@
-// status-bar/popover/AgentPanel.tsx — Claude / Codex 通用面板.
+// status-bar/popover/AgentPanel.tsx — Claude / Codex / Antigravity / Grok 通用面板.
 //
-// 排版骨架 (三个 Section, 字段顺序固定):
-//   Session: model / provider / plan / effort / session / context / cli version
-//   Quota:   5h / 7d (+ 7d_sonnet / 7d_opus / extra_credits 追加)
-//   Usage:   tokens used / burn rate / elapsed / 24h tokens
-//
-// agent 独有的字段用 Show 隐藏行, agent 缺失数据的 quota 槽位由 collect 函数填 pct=null
-// (QuotaRow 显示 "—"). 视觉上 Claude / Codex panel 永远对齐.
+// 排版层级(unslop 数字优先法则):
+//   1. KPI Strip: 顶部 2~3 张核心大字指标卡(Context 水位 / 首要配额或实时速率 / Token 累计),一眼扫出重点;
+//   2. Quota:     完整配额进度条与重置倒计时;
+//   3. Session & Usage: 安静对齐的元数据行(保留全量字段不丢一字)。
 
 import { For, Show, createMemo, type Component } from "solid-js";
 import { t } from "../../i18n";
 import type { RenderContext } from "../widgets";
 import { formatTokens } from "../widgets";
-import { Row, QuotaRow, Section, EmptyState } from "./atoms";
+import { Row, QuotaRow, Section, StatCard, EmptyState } from "./atoms";
+import { quotaBarColor } from "./colors";
 import { formatRemainMs } from "./anchor";
 import {
   type AgentPanelData,
@@ -21,6 +19,14 @@ import {
   collectAgyData,
   collectGrokData,
 } from "./collect";
+
+interface KpiItem {
+  label: string;
+  value: string;
+  sub?: string | null;
+  pct?: number | null;
+  accentColor?: string;
+}
 
 const AgentPanel: Component<{ data: AgentPanelData }> = (props) => {
   const d = createMemo(() => props.data);
@@ -33,8 +39,113 @@ const AgentPanel: Component<{ data: AgentPanelData }> = (props) => {
     d().cache5mUntilMs != null ||
     d().cache1hUntilMs != null;
 
+  const resolvedCtxPct = createMemo<number | null>(() => {
+    const cur = d();
+    if (cur.contextUsedPct != null) return Math.round(cur.contextUsedPct);
+    if (cur.contextTokens != null && cur.contextWindow != null && cur.contextWindow > 0) {
+      return Math.round((cur.contextTokens / cur.contextWindow) * 100);
+    }
+    return null;
+  });
+
+  const kpis = createMemo<KpiItem[]>(() => {
+    const cur = d();
+    const out: KpiItem[] = [];
+    const ctxPct = resolvedCtxPct();
+    if (ctxPct != null) {
+      const sub =
+        cur.contextTokens != null && cur.contextWindow != null && cur.contextWindow > 0
+          ? `${formatTokens(cur.contextTokens)} / ${formatTokens(cur.contextWindow)}`
+          : cur.contextWindow != null && cur.contextWindow > 0
+            ? `/ ${formatTokens(cur.contextWindow)}`
+            : null;
+      out.push({
+        label: t("statusbar.popover.context_full"),
+        value: `${ctxPct}%`,
+        sub,
+        pct: ctxPct,
+        accentColor: ctxPct >= 80 ? quotaBarColor(ctxPct) : undefined,
+      });
+    }
+
+    const firstQuota = cur.quotas.find((q) => q.pct != null);
+    if (firstQuota && firstQuota.pct != null) {
+      const qPct = Math.round(firstQuota.pct);
+      out.push({
+        label: firstQuota.label,
+        value: `${qPct}%`,
+        sub: firstQuota.resetLabel
+          ? t("statusbar.popover.resets_in", { time: firstQuota.resetLabel })
+          : null,
+        pct: qPct,
+        accentColor: qPct >= 80 ? quotaBarColor(qPct) : undefined,
+      });
+    } else if (cur.burnRate) {
+      out.push({
+        label: t("statusbar.popover.burn_rate"),
+        value: formatTokens(Math.round(cur.burnRate.rate)),
+        sub: `tok/min · ${cur.burnRate.level}`,
+      });
+    }
+
+    if (cur.tokensUsed != null) {
+      out.push({
+        label: t("statusbar.popover.tokens_used"),
+        value: formatTokens(cur.tokensUsed),
+        sub: cur.tokens24h != null ? `24h: ${formatTokens(cur.tokens24h)}` : null,
+      });
+    } else if (cur.tokens24h != null) {
+      out.push({
+        label: t("statusbar.popover.today"),
+        value: formatTokens(cur.tokens24h),
+        sub: "tokens",
+      });
+    }
+    return out;
+  });
+
   return (
     <Show when={d().hasSession} fallback={<EmptyState />}>
+      <Show when={kpis().length > 0}>
+        <div
+          style={{
+            display: "grid",
+            "grid-template-columns": `repeat(${Math.min(3, kpis().length)}, minmax(0, 1fr))`,
+            gap: "8px",
+          }}
+        >
+          <For each={kpis()}>
+            {(item) => (
+              <StatCard
+                label={item.label}
+                value={item.value}
+                sub={item.sub}
+                pct={item.pct}
+                accentColor={item.accentColor}
+              />
+            )}
+          </For>
+        </div>
+      </Show>
+
+      <Show when={hasQuota()}>
+        <Section title={t("statusbar.popover.section.quota")}>
+          <For each={d().quotas}>
+            {(q) => (
+              <QuotaRow
+                label={q.label}
+                pct={q.pct}
+                resetLabel={q.resetLabel ?? null}
+                resetAt={q.resetAt ?? null}
+              />
+            )}
+          </For>
+          <Show when={d().extraCredits}>
+            <Row label={t("statusbar.popover.extra_credits")} value={d().extraCredits!} />
+          </Show>
+        </Section>
+      </Show>
+
       <Section title={t("statusbar.popover.section.session")}>
         <Show when={d().model}>
           <Row label={t("statusbar.popover.model")} value={d().model!} mono />
@@ -79,24 +190,6 @@ const AgentPanel: Component<{ data: AgentPanelData }> = (props) => {
           <Row label={t("statusbar.popover.cli_version")} value={d().cliVersion!} mono />
         </Show>
       </Section>
-
-      <Show when={hasQuota()}>
-        <Section title={t("statusbar.popover.section.quota")}>
-          <For each={d().quotas}>
-            {(q) => (
-              <QuotaRow
-                label={q.label}
-                pct={q.pct}
-                resetLabel={q.resetLabel ?? null}
-                resetAt={q.resetAt ?? null}
-              />
-            )}
-          </For>
-          <Show when={d().extraCredits}>
-            <Row label={t("statusbar.popover.extra_credits")} value={d().extraCredits!} />
-          </Show>
-        </Section>
-      </Show>
 
       <Show when={hasUsage()}>
         <Section title={t("statusbar.popover.section.usage")}>

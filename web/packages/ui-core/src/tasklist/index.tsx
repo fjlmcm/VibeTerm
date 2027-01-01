@@ -1,23 +1,24 @@
-// 任务列表
+// 任务列表(支持顶层工头 ▾ → 子 Worker 二级折叠树、待介入/已完成过滤栏、跨 Worktree 冲突雷达与一键清理)
 //
 //   - 单击激活
 //   - 双击重命名
-//   - 右键菜单(关闭 / 置顶 / 浮窗中打开)
-//   - 状态点(idle / running / waiting_input,呼吸动画)
-//   - 拖拽排序
+//   - 右键菜单(关闭 / 浮窗中打开 / 通知静音 / 清理已完成子任务)
+//   - 状态点(idle / running / waiting_input / done / stalled,呼吸动画)
+//   - 父子折叠汇总胶囊(子任务黄灯自动上浮预警) + verify_status / status_pill / conflict_files 徽章
+//   - 拖拽排序(拖动父工头时整组子任务联动平移)
 
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount, type Component } from "solid-js";
 import { Portal } from "solid-js/web";
-import { GitBranch } from "lucide-solid";
+import { ChevronDown, ChevronRight, GitBranch, Sparkles } from "lucide-solid";
 import type { TaskDto, TaskId } from "@vibeterm/ipc-types";
 import {
+  cleanupDoneWorkers,
   closeTask,
   closeFloating,
   focusWindow,
   openFloating,
   onTaskFlash,
   renameTask,
-  setActiveTask,
   setTaskNotifyMuted,
 } from "../ipc";
 import { t } from "../i18n";
@@ -32,6 +33,88 @@ export interface TaskListProps {
   onRequestClose?: (task: TaskDto) => void;
   /** 拖拽排序 — 列表回传新顺序 id[] */
   onReorder?: (newOrder: TaskId[]) => void;
+  /** 可选受控折叠父工头集合(与主窗口 Mod+[/] 切任务顺序保持一致) */
+  collapsedParents?: Set<number>;
+  onToggleCollapse?: (parentId: number) => void;
+}
+
+type TaskFilterMode = "all" | "attention" | "done";
+
+interface FleetChildSummary {
+  total: number;
+  running: number;
+  waiting: number;
+  failed: number;
+  done: number;
+  cleanable: number;
+}
+
+/** 按「顶层工头紧跟其全部直属子 Worker」的树状视觉顺序排列全量任务(供侧栏角标、`Cmd+1..9` 与 `Mod+[/]` 共用)。 */
+export function computeTreeTaskOrder(tasks: TaskDto[]): TaskDto[] {
+  const byId = new Map<number, TaskDto>();
+  for (const tk of tasks) byId.set(tk.id, tk);
+  const grouped = new Map<number, TaskDto[]>();
+  for (const tk of tasks) {
+    const pid = tk.parent_task_id;
+    if (pid != null && pid !== tk.id && byId.has(pid)) {
+      let arr = grouped.get(pid);
+      if (!arr) {
+        arr = [];
+        grouped.set(pid, arr);
+      }
+      arr.push(tk);
+    }
+  }
+  const out: TaskDto[] = [];
+  for (const tk of tasks) {
+    const pid = tk.parent_task_id;
+    if (pid != null && pid !== tk.id && byId.has(pid)) continue;
+    out.push(tk);
+    const kids = grouped.get(tk.id);
+    if (kids) {
+      for (const c of kids) out.push(c);
+    }
+  }
+  return out;
+}
+
+export function isTaskAttention(tk: TaskDto): boolean {
+  return (
+    tk.status === "waiting_input" ||
+    tk.status === "stalled" ||
+    tk.verify_status === "failed" ||
+    tk.worker_phase === "verify_failed" ||
+    Boolean(tk.conflict_files && tk.conflict_files.length > 0)
+  );
+}
+
+function isTaskFinished(tk: TaskDto): boolean {
+  if (tk.worker_phase) {
+    return tk.worker_phase === "completed" || tk.worker_phase === "exited";
+  }
+  if (
+    tk.verify_status === "failed" ||
+    tk.verify_status === "running" ||
+    tk.verify_status === "pending"
+  ) {
+    return false;
+  }
+  if (tk.status === "done" || tk.verify_status === "passed") return true;
+  if (tk.status_pill && tk.status_pill.startsWith("✓")) return true;
+  return tk.parent_task_id != null && tk.status === "idle";
+}
+
+function isCleanableWorker(tk: TaskDto): boolean {
+  if (tk.parent_task_id == null || tk.worktree?.is_dirty) return false;
+  if (tk.worker_phase) {
+    return tk.worker_phase === "completed" || tk.worker_phase === "exited";
+  }
+  return (
+    (tk.status === "idle" || tk.status === "done") &&
+    tk.verify_status !== "running" &&
+    tk.verify_status !== "pending" &&
+    tk.verify_status !== "failed"
+  );
 }
 
 export const TaskList: Component<TaskListProps> = (props) => {
@@ -39,6 +122,9 @@ export const TaskList: Component<TaskListProps> = (props) => {
   const [editingName, setEditingName] = createSignal("");
   // 前台"非当前任务完成"→ 后端 emit task_flash,这一行闪一下高亮(配合轻提示音)。
   const [flashingId, setFlashingId] = createSignal<number | null>(null);
+  const [filterMode, setFilterMode] = createSignal<TaskFilterMode>("all");
+  const [localCollapsedParents, setLocalCollapsedParents] = createSignal<Set<number>>(new Set());
+  const collapsedParents = () => props.collapsedParents ?? localCollapsedParents();
   // Esc 取消 flag — onBlur 在 unmount 时也会触发,有可能在 setEditingId(null)
   // 之后才跑(SolidJS 渲染 + DOM 移除时序),会把 ghost 名字提交。这里加显式标志拒绝。
   let cancelOnce = false;
@@ -48,34 +134,174 @@ export const TaskList: Component<TaskListProps> = (props) => {
     task: TaskDto;
   } | null>(null);
 
-  // 稳定 id 数组,避免 backend tasks_changed 每秒推新 TaskDto 对象时
-  // <For each={props.tasks}> 把每行当新元素 remount → 编辑中的 input 被销毁焦点丢失。
-  const taskIds = createMemo<number[]>(
-    () => props.tasks.map((t) => t.id),
+  // 稳定树状排序全量 id 数组(保证 #1..#9 角标与主窗口 Cmd+1..9 严格一一对齐)
+  const allTaskIds = createMemo<number[]>(
+    () => computeTreeTaskOrder(props.tasks).map((tk) => tk.id),
     [],
     {
-      equals: (a, b) =>
-        a.length === b.length && a.every((v, i) => v === b[i]),
+      equals: (a, b) => a.length === b.length && a.every((v, i) => v === b[i]),
+    },
+  );
+  // O(1) 索引表:避免 100 并发任务下每次 tasks_changed 触发 100 行各自线性 .find() / .indexOf() 造成 O(N²) 扫描。
+  const taskById = createMemo<Map<number, TaskDto>>(() => {
+    const m = new Map<number, TaskDto>();
+    for (const item of props.tasks) m.set(item.id, item);
+    return m;
+  });
+  const orderById = createMemo<Map<number, number>>(() => {
+    const m = new Map<number, number>();
+    const ids = allTaskIds();
+    for (let i = 0; i < ids.length; i++) m.set(ids[i], i + 1);
+    return m;
+  });
+
+  // 父工头 → 子 Worker 分组索引 + 聚合摘要(O(N) 一次构建)
+  const childrenByParent = createMemo<Map<number, TaskDto[]>>(() => {
+    const byId = taskById();
+    const grouped = new Map<number, TaskDto[]>();
+    for (const tk of props.tasks) {
+      const pid = tk.parent_task_id;
+      if (pid != null && pid !== tk.id && byId.has(pid)) {
+        let arr = grouped.get(pid);
+        if (!arr) {
+          arr = [];
+          grouped.set(pid, arr);
+        }
+        arr.push(tk);
+      }
+    }
+    return grouped;
+  });
+
+  const summaryByParent = createMemo<Map<number, FleetChildSummary>>(() => {
+    const out = new Map<number, FleetChildSummary>();
+    for (const [pid, kids] of childrenByParent().entries()) {
+      let running = 0;
+      let waiting = 0;
+      let failed = 0;
+      let done = 0;
+      let cleanable = 0;
+      for (const c of kids) {
+        if (c.status === "waiting_input" || (c.conflict_files && c.conflict_files.length > 0)) {
+          waiting += 1;
+        } else if (
+          c.status === "stalled" ||
+          c.verify_status === "failed" ||
+          c.worker_phase === "verify_failed"
+        ) {
+          failed += 1;
+        } else if (
+          c.status === "running" ||
+          c.verify_status === "running" ||
+          c.worker_phase === "running" ||
+          c.worker_phase === "verifying"
+        ) {
+          running += 1;
+        } else if (isTaskFinished(c)) {
+          done += 1;
+        }
+        if (isCleanableWorker(c)) cleanable += 1;
+      }
+      out.set(pid, {
+        total: kids.length,
+        running,
+        waiting,
+        failed,
+        done,
+        cleanable,
+      });
+    }
+    return out;
+  });
+
+  const hasAnyChildren = createMemo(() => childrenByParent().size > 0);
+  const attentionCount = createMemo(() => props.tasks.filter(isTaskAttention).length);
+  const doneCount = createMemo(() => props.tasks.filter(isTaskFinished).length);
+  const cleanableWorkerCount = createMemo(() => props.tasks.filter(isCleanableWorker).length);
+  const showFilterBar = createMemo(
+    () => hasAnyChildren() || attentionCount() > 0 || filterMode() !== "all",
+  );
+
+  // 当通过快捷键(如 jump_attention_task)切到某个被折叠工头旗下的子 Worker 时,自动展开其父工头
+  createEffect(() => {
+    const active = props.activeTaskId;
+    if (active === null) return;
+    const tk = taskById().get(active);
+    const pid = tk?.parent_task_id;
+    if (pid != null && collapsedParents().has(pid)) {
+      if (props.onToggleCollapse) {
+        props.onToggleCollapse(pid);
+      } else {
+        setLocalCollapsedParents((prev) => {
+          const next = new Set(prev);
+          next.delete(pid);
+          return next;
+        });
+      }
+    }
+  });
+
+  const toggleCollapse = (parentId: number) => {
+    if (props.onToggleCollapse) {
+      props.onToggleCollapse(parentId);
+      return;
+    }
+    setLocalCollapsedParents((prev) => {
+      const next = new Set(prev);
+      if (next.has(parentId)) next.delete(parentId);
+      else next.add(parentId);
+      return next;
+    });
+  };
+
+  // 当前可见行稳定 ID 列表(保持父工头紧跟其子任务块,且 id 序列不变时不触发行 remount)
+  const visibleTaskIds = createMemo<number[]>(
+    () => {
+      const mode = filterMode();
+      const byId = taskById();
+      const grouped = childrenByParent();
+      const collapsed = collapsedParents();
+      const out: number[] = [];
+      for (const tk of props.tasks) {
+        if (tk.parent_task_id != null && tk.parent_task_id !== tk.id && byId.has(tk.parent_task_id)) {
+          continue;
+        }
+        const kids = grouped.get(tk.id) ?? [];
+        if (mode === "all") {
+          out.push(tk.id);
+          if (!collapsed.has(tk.id)) {
+            for (const c of kids) out.push(c.id);
+          }
+        } else {
+          const matchFn = mode === "attention" ? isTaskAttention : isTaskFinished;
+          const matchingKids = kids.filter(matchFn);
+          if (matchFn(tk) || matchingKids.length > 0) {
+            out.push(tk.id);
+            for (const c of matchingKids) out.push(c.id);
+          }
+        }
+      }
+      return out;
+    },
+    [],
+    {
+      equals: (a, b) => a.length === b.length && a.every((v, i) => v === b[i]),
     },
   );
 
   // 拖拽 — 用 Pointer Events 自实现,绕开 HTML5 drag API 在 WKWebView 上的诸多坑
-  // (自定义 MIME 不暴露 / dragend 坐标丢失 / 普通 div 默认不可拖)
   const [dropIndicator, setDropIndicator] = createSignal<
     { targetId: number; before: boolean } | null
   >(null);
-  const DRAG_THRESHOLD = 5; // 移动 >5px 才进入 drag mode,小于视为 click
+  const DRAG_THRESHOLD = 5;
   let pointerStart: { id: number; y: number; sourceId: number } | null = null;
-  let pointerActive = false; // 是否已超过 threshold 进入 drag
-  // 拖动结束后下一个 tick 屏蔽 click — 防止释放时触发 row 的 onClick 激活任务
+  let pointerActive = false;
   let suppressClickUntil = 0;
   let listEl!: HTMLDivElement;
 
   const onRowPointerDown = (e: PointerEvent, task: TaskDto) => {
-    if (e.button !== 0) return; // 只响应左键
-    if (editingId() !== null) return; // 编辑态不拖
-    // 阻止默认 mousedown 行为(否则拖动会带起文本选择高亮)。
-    // row 本身没有需要 focus 的子元素,preventDefault 无副作用。
+    if (e.button !== 0) return;
+    if (editingId() !== null || filterMode() !== "all") return;
     e.preventDefault();
     pointerStart = { id: e.pointerId, y: e.clientY, sourceId: task.id };
     pointerActive = false;
@@ -88,7 +314,6 @@ export const TaskList: Component<TaskListProps> = (props) => {
       pointerActive = true;
     }
     if (!pointerActive) return;
-    // 找指针下方的 row(elementsFromPoint 跨子元素拿到 row)
     const target = rowAt(e.clientX, e.clientY);
     if (target) {
       const rect = target.el.getBoundingClientRect();
@@ -109,37 +334,80 @@ export const TaskList: Component<TaskListProps> = (props) => {
     pointerActive = false;
     const indicator = dropIndicator();
     setDropIndicator(null);
-    if (!wasActive) return; // 当作 click,onClick 会自然触发
-    // 进入了 drag mode 释放 — 屏蔽紧接而来的 click(防止 row 被激活)
+    if (!wasActive) return;
     suppressClickUntil = Date.now() + 250;
-    // 释放在哪个 row 上?
+
+    const resolveParent = (id: number): number | null => {
+      const map = taskById();
+      const pid = map.get(id)?.parent_task_id;
+      return pid != null && pid !== id && map.has(pid) ? pid : null;
+    };
+
     const target = rowAt(upX, upY);
     if (target && target.taskId !== sourceId) {
       const before = indicator?.targetId === target.taskId ? indicator.before : true;
-      const order = props.tasks.map((t) => t.id);
-      const srcIdx = order.indexOf(sourceId);
-      if (srcIdx < 0) return;
-      order.splice(srcIdx, 1);
-      let tgtIdx = order.indexOf(target.taskId);
+      const grouped = childrenByParent();
+      const srcParent = resolveParent(sourceId);
+      const tgtParent = resolveParent(target.taskId);
+      const orderedIds = computeTreeTaskOrder(props.tasks).map((tk) => tk.id);
+
+      if (srcParent !== null) {
+        // 子任务仅允许在同一个父工头旗下的兄弟间重排(或拖到父工头行下方置为首个子任务)
+        if (tgtParent === srcParent) {
+          const remaining = orderedIds.filter((id) => id !== sourceId);
+          let tgtIdx = remaining.indexOf(target.taskId);
+          if (tgtIdx < 0) return;
+          if (!before) tgtIdx += 1;
+          remaining.splice(tgtIdx, 0, sourceId);
+          props.onReorder?.(remaining);
+        } else if (target.taskId === srcParent && !before) {
+          const remaining = orderedIds.filter((id) => id !== sourceId);
+          const pIdx = remaining.indexOf(srcParent);
+          if (pIdx < 0) return;
+          remaining.splice(pIdx + 1, 0, sourceId);
+          props.onReorder?.(remaining);
+        }
+        return;
+      }
+
+      // 顶层任务(或父工头整组):若落点是他人旗下的子任务,自动对齐到该父工头整组首尾,不劈裂他人父子组
+      const srcKids = grouped.get(sourceId) ?? [];
+      const movingIds = [sourceId, ...srcKids.map((c) => c.id)];
+      const anchorTopId = tgtParent ?? target.taskId;
+      if (movingIds.includes(anchorTopId)) return;
+
+      const movingSet = new Set(movingIds);
+      const remaining = orderedIds.filter((id) => !movingSet.has(id));
+
+      let anchorId = anchorTopId;
+      if (!before) {
+        const tgtKids = grouped.get(anchorTopId);
+        if (tgtKids && tgtKids.length > 0) {
+          const lastKid = tgtKids[tgtKids.length - 1]!.id;
+          if (remaining.includes(lastKid)) anchorId = lastKid;
+        }
+      }
+      let tgtIdx = remaining.indexOf(anchorId);
       if (tgtIdx < 0) return;
       if (!before) tgtIdx += 1;
-      order.splice(tgtIdx, 0, sourceId);
-      props.onReorder?.(order);
+      remaining.splice(tgtIdx, 0, ...movingIds);
+      props.onReorder?.(remaining);
       return;
     }
-    // 没命中 row — 判断是否在列表外:在列表 bbox 外 → 开浮窗
-    const rect = listEl.getBoundingClientRect();
-    const insideList =
+
+    // 没命中 row — 判断是否拖出了整个侧栏 <aside>(在侧栏顶栏/过滤栏松手不误开浮窗)
+    const containerEl = (listEl.closest('[data-testid="task-sidebar"]') as HTMLElement | null) ?? listEl;
+    const rect = containerEl.getBoundingClientRect();
+    const insideSidebar =
       upX >= rect.left && upX <= rect.right && upY >= rect.top && upY <= rect.bottom;
-    if (!insideList) {
-      const src = props.tasks.find((t) => t.id === sourceId);
+    if (!insideSidebar) {
+      const src = taskById().get(sourceId);
       if (src && src.location.kind !== "Floating") {
         openFloating(sourceId).catch(console.error);
       }
     }
   };
 
-  // 给定屏幕坐标,查找其下方哪个 task row(用 data-task-id 标记找)
   const rowAt = (x: number, y: number): { el: HTMLElement; taskId: number } | null => {
     const els = document.elementsFromPoint(x, y);
     for (const el of els) {
@@ -159,7 +427,6 @@ export const TaskList: Component<TaskListProps> = (props) => {
     window.addEventListener("pointercancel", onWinPointerUp);
     onTaskFlash((id) => {
       setFlashingId(id);
-      // 动画时长 0.7s,略留余量后清掉,避免再次渲染时残留 animation
       setTimeout(() => setFlashingId((cur) => (cur === id ? null : cur)), 800);
     })
       .then((un) => {
@@ -180,7 +447,6 @@ export const TaskList: Component<TaskListProps> = (props) => {
     unlistenFlash = undefined;
   });
 
-  // 右键菜单打开时按 Escape 关闭
   createEffect(() => {
     if (!ctxMenu()) return;
     const onEsc = (e: KeyboardEvent) => {
@@ -194,11 +460,10 @@ export const TaskList: Component<TaskListProps> = (props) => {
     onCleanup(() => window.removeEventListener("keydown", onEsc, true));
   });
 
-
-  const startEdit = (t: TaskDto) => {
+  const startEdit = (tk: TaskDto) => {
     cancelOnce = false;
-    setEditingId(t.id);
-    setEditingName(t.name);
+    setEditingId(tk.id);
+    setEditingName(tk.name);
   };
   const cancelEdit = () => {
     cancelOnce = true;
@@ -217,18 +482,18 @@ export const TaskList: Component<TaskListProps> = (props) => {
     }
   };
 
-  const onTaskClick = async (t: TaskDto) => {
-    if (t.location.kind === "Floating") {
-      await focusWindow(t.location.label).catch(console.error);
+  const onTaskClick = (tk: TaskDto) => {
+    if (tk.location.kind === "Floating") {
+      void focusWindow(tk.location.label).catch(console.error);
     } else {
-      await setActiveTask(t.id).catch(console.error);
-      props.onActivate(t.id);
+      // 立即同步切换前端激活态并回焦终端输入框(setActiveTask 由主窗口 activeMainTaskId effect 单点异步同步)
+      props.onActivate(tk.id);
     }
   };
 
-  const onCtxMenu = (e: MouseEvent, t: TaskDto) => {
+  const onCtxMenu = (e: MouseEvent, tk: TaskDto) => {
     e.preventDefault();
-    setCtxMenu({ x: e.clientX, y: e.clientY, task: t });
+    setCtxMenu({ x: e.clientX, y: e.clientY, task: tk });
   };
 
   return (
@@ -245,8 +510,17 @@ export const TaskList: Component<TaskListProps> = (props) => {
       onClick={() => setCtxMenu(null)}
     >
       <style>{`
+        .task-row:hover {
+          background: var(--vt-hover, rgba(255, 255, 255, 0.055));
+        }
+        .task-row[data-row-active="true"] {
+          background: var(--color-accent-subtle);
+        }
         .task-row:hover .task-wt-branch {
-          max-width: 120px;
+          max-width: 72px;
+        }
+        .task-row[data-parent-task-id]:hover .task-wt-branch {
+          max-width: 52px;
         }
         @keyframes task-flash {
           0% { background: var(--color-accent-subtle); }
@@ -255,47 +529,126 @@ export const TaskList: Component<TaskListProps> = (props) => {
       `}</style>
       <div
         ref={listEl}
-        style={{ flex: "1", "min-height": 0, "overflow-y": "auto" }}
+        style={{ flex: "1", "min-height": 0, "overflow-y": "auto", "padding-bottom": "6px" }}
       >
-        <For each={taskIds()}>
+        {/* 军团/注意力粘性过滤栏:置于滚动容器内部顶部,不改变外层 DOM 子节点结构且长列表滚动时吸顶 */}
+        <Show when={showFilterBar()}>
+          <div
+            data-testid="task-filter-bar"
+            style={{
+              position: "sticky",
+              top: "0",
+              "z-index": 3,
+              display: "flex",
+              "align-items": "center",
+              gap: "4px",
+              padding: "6px 8px",
+              "margin-bottom": "4px",
+              background: "var(--color-surface)",
+              "border-bottom": "1px solid var(--color-border)",
+            }}
+          >
+            <FilterPill
+              testid="task-filter-all"
+              active={filterMode() === "all"}
+              label={t("sidebar.filter.all")}
+              count={props.tasks.length}
+              onClick={() => setFilterMode("all")}
+            />
+            <FilterPill
+              testid="task-filter-attention"
+              active={filterMode() === "attention"}
+              label={t("sidebar.filter.attention")}
+              count={attentionCount()}
+              highlightColor={attentionCount() > 0 ? "var(--vt-warn-fg, var(--color-status-waiting))" : undefined}
+              onClick={() =>
+                setFilterMode((cur) => (cur === "attention" ? "all" : "attention"))
+              }
+            />
+            <FilterPill
+              testid="task-filter-done"
+              active={filterMode() === "done"}
+              label={t("sidebar.filter.done")}
+              count={doneCount()}
+              onClick={() => setFilterMode((cur) => (cur === "done" ? "all" : "done"))}
+            />
+            <div style={{ flex: "1" }} />
+            <Show when={cleanableWorkerCount() > 0}>
+              <button
+                type="button"
+                data-testid="fleet-cleanup-done-btn"
+                aria-label={t("sidebar.fleet.cleanup_done")}
+                title={t("sidebar.fleet.cleanup_done")}
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void cleanupDoneWorkers(null).catch(console.error);
+                }}
+                style={{
+                  display: "inline-flex",
+                  "align-items": "center",
+                  gap: "3px",
+                  background: "var(--vt-chip-bg, rgba(255,255,255,0.06))",
+                  color: "var(--color-text-2)",
+                  border: "none",
+                  "border-radius": "var(--r-xs, 4px)",
+                  padding: "3px 6px",
+                  "font-size": "10.5px",
+                  "font-variant-numeric": "tabular-nums",
+                  cursor: "pointer",
+                  "flex-shrink": 0,
+                }}
+              >
+                <Sparkles size={10} />
+                <span>{cleanableWorkerCount()}</span>
+              </button>
+            </Show>
+          </div>
+        </Show>
+
+        <For each={visibleTaskIds()}>
           {(taskId) => {
-            // Reactive task accessor — backend tasks_changed 推新对象时,
-            // 行不再 remount,仅内部字段重渲;编辑中的 input 不会被销毁焦点也稳。
-            const taskAccessor = () => props.tasks.find((x) => x.id === taskId);
+            const taskAccessor = () => taskById().get(taskId);
             return (
               <Show when={taskAccessor()}>
                 {(getTask) => {
                   const task = getTask;
                   const isActive = () => task().id === props.activeTaskId;
                   const isFloating = () => task().location.kind === "Floating";
+                  const isChild = () => {
+                    const pid = task().parent_task_id;
+                    return pid != null && pid !== task().id && taskById().has(pid);
+                  };
+                  const childSummary = () => summaryByParent().get(task().id);
+                  const isCollapsed = () => collapsedParents().has(task().id);
                   const indicator = () => dropIndicator();
                   const showAbove = () =>
                     indicator()?.targetId === task().id && indicator()!.before;
                   const showBelow = () =>
                     indicator()?.targetId === task().id && !indicator()!.before;
-                  // 序号(基于 taskIds 顺序;Cmd+1..9 跟这一致)
-                  const orderNum = () => taskIds().indexOf(task().id) + 1;
-                  // dot 视觉规则:
-                  //   waiting_input → 2s 呼吸 + 强 glow(要你输入,最显眼)
-                  //   running       → 静态点 + 中等 glow(跑着,不闹腾)
-                  //   done          → 描边环 + 一次性 4s 弱呼吸(完成,提醒不烦)
-                  //   idle          → 暗灰静点
+                  const orderNum = () => orderById().get(task().id) ?? 0;
+
                   const dotStyle = () => {
                     const s = task().status;
-                    if (s === "waiting_input") {
+                    // 折叠态工头若名下有子 Worker 处于黄灯/冲突,将黄灯呼吸直接上浮到父行状态点
+                    const collapsedBubbleWaiting =
+                      isCollapsed() && (childSummary()?.waiting ?? 0) > 0;
+                    if (s === "waiting_input" || collapsedBubbleWaiting) {
                       return {
                         background: "var(--color-status-waiting)",
-                        "box-shadow": "0 0 8px var(--color-status-waiting)",
+                        "box-shadow": "0 0 0 3px var(--vt-warn-bg, rgba(245, 158, 11, 0.16))",
                         animation: "vibeterm-breath 2s infinite",
                         border: "none",
+                        opacity: 1,
                       } as const;
                     }
                     if (s === "running") {
                       return {
                         background: "var(--color-status-running)",
-                        "box-shadow": "0 0 5px var(--color-status-running)",
+                        "box-shadow": "none",
                         animation: undefined,
                         border: "none",
+                        opacity: 1,
                       } as const;
                     }
                     if (s === "done") {
@@ -303,16 +656,17 @@ export const TaskList: Component<TaskListProps> = (props) => {
                         background: "transparent",
                         "box-shadow": "none",
                         animation: undefined,
-                        border: "2px solid var(--color-status-done, var(--color-accent))",
+                        border: "1.75px solid var(--vt-ok-fg, var(--color-accent))",
+                        opacity: 1,
                       } as const;
                     }
                     if (s === "stalled") {
-                      // Stalled = agent 5 分钟无输出. 慢呼吸 + 红橙色 + 描边: 醒目但不慌张.
                       return {
                         background: "transparent",
-                        "box-shadow": "0 0 6px var(--color-status-stalled, #d97757)",
+                        "box-shadow": "0 0 0 3px var(--vt-bad-bg, rgba(239, 68, 68, 0.15))",
                         animation: "vibeterm-breath 3s infinite",
-                        border: "2px solid var(--color-status-stalled, #d97757)",
+                        border: "1.75px solid var(--vt-bad-fg, #d97757)",
+                        opacity: 1,
                       } as const;
                     }
                     return {
@@ -320,8 +674,10 @@ export const TaskList: Component<TaskListProps> = (props) => {
                       "box-shadow": "none",
                       animation: undefined,
                       border: "none",
+                      opacity: 0.55,
                     } as const;
                   };
+
                   return (
                     <div
                       class="task-row"
@@ -330,6 +686,8 @@ export const TaskList: Component<TaskListProps> = (props) => {
                       data-task-name={task().name}
                       data-task-status={task().status}
                       data-task-order={orderNum()}
+                      data-row-active={isActive() ? "true" : undefined}
+                      data-parent-task-id={isChild() ? String(task().parent_task_id) : undefined}
                       onPointerDown={(e) => onRowPointerDown(e, task())}
                       onClick={(e) => {
                         if (Date.now() < suppressClickUntil) {
@@ -342,35 +700,50 @@ export const TaskList: Component<TaskListProps> = (props) => {
                       onContextMenu={(e) => onCtxMenu(e, task())}
                       style={{
                         position: "relative",
-                        padding: "8px 12px",
+                        margin: "1px 6px",
+                        padding: isChild() ? "6px 8px 6px 20px" : "7px 8px",
+                        "border-radius": "var(--r-sm, 6px)",
                         cursor: "pointer",
                         display: "flex",
                         "align-items": "center",
-                        gap: "8px",
+                        gap: "7px",
                         animation:
                           flashingId() === task().id
                             ? "task-flash 0.7s ease-out"
                             : undefined,
-                        "border-left": isActive()
-                          ? "2px solid var(--color-accent)"
-                          : isFloating()
-                            ? "2px dashed var(--color-accent)"
-                            : "2px solid transparent",
-                        background: isActive()
-                          ? "var(--color-accent-subtle)"
-                          : "transparent",
+                        outline: isFloating()
+                          ? "1px dashed color-mix(in srgb, var(--color-accent) 45%, transparent)"
+                          : undefined,
+                        "outline-offset": "-1px",
                         opacity: task().location.kind === "Nowhere" ? 0.7 : 1,
                       }}
                     >
-                      {/* 拖拽插入线 — 绝对定位,不撑 row 高度 */}
+                      {/* 子任务左侧树状引导竖线 */}
+                      <Show when={isChild()}>
+                        <span
+                          aria-hidden="true"
+                          style={{
+                            position: "absolute",
+                            left: "9px",
+                            top: "0",
+                            bottom: "0",
+                            width: "1px",
+                            background: "var(--color-border)",
+                            "pointer-events": "none",
+                          }}
+                        />
+                      </Show>
+
+                      {/* 拖拽插入线 */}
                       <Show when={showAbove()}>
                         <div
                           style={{
                             position: "absolute",
-                            left: "0",
-                            right: "0",
-                            top: "0",
+                            left: "4px",
+                            right: "4px",
+                            top: "-1px",
                             height: "2px",
+                            "border-radius": "1px",
                             background: "var(--color-accent)",
                             "pointer-events": "none",
                           }}
@@ -380,16 +753,18 @@ export const TaskList: Component<TaskListProps> = (props) => {
                         <div
                           style={{
                             position: "absolute",
-                            left: "0",
-                            right: "0",
-                            bottom: "0",
+                            left: "4px",
+                            right: "4px",
+                            bottom: "-1px",
                             height: "2px",
+                            "border-radius": "1px",
                             background: "var(--color-accent)",
                             "pointer-events": "none",
                           }}
                         />
                       </Show>
-                      {/* Agent 标识:左侧 3px 彩色竖条 */}
+
+                      {/* Agent 标识:克制内缩细胶囊条(不再与激活行左边框打架) */}
                       <Show when={task().agent_kind}>
                         {(getKind) => {
                           const k = getKind;
@@ -400,29 +775,71 @@ export const TaskList: Component<TaskListProps> = (props) => {
                               title={`agent: ${k()}`}
                               style={{
                                 position: "absolute",
-                                left: "0",
-                                top: "4px",
-                                bottom: "4px",
-                                width: "3px",
+                                left: "2px",
+                                top: "7px",
+                                bottom: "7px",
+                                width: "2.5px",
                                 background: agentColor(k()),
-                                "border-radius": "0 2px 2px 0",
+                                "border-radius": "2px",
+                                opacity: isActive() ? 0.95 : 0.7,
                                 "pointer-events": "none",
                               }}
                             />
                           );
                         }}
                       </Show>
+
+                      {/* 父工头折叠/展开切换箭头 */}
+                      <Show when={childSummary()}>
+                        <button
+                          type="button"
+                          data-testid={`task-collapse-btn-${task().id}`}
+                          aria-expanded={!isCollapsed()}
+                          title={
+                            isCollapsed()
+                              ? t("sidebar.fleet.expand")
+                              : t("sidebar.fleet.collapse")
+                          }
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            toggleCollapse(task().id);
+                          }}
+                          style={{
+                            display: "inline-flex",
+                            "align-items": "center",
+                            "justify-content": "center",
+                            width: "14px",
+                            height: "14px",
+                            padding: "0",
+                            margin: "0 -2px 0 -4px",
+                            background: "transparent",
+                            border: "none",
+                            color: "var(--color-text-2)",
+                            cursor: "pointer",
+                            "flex-shrink": 0,
+                          }}
+                        >
+                          {isCollapsed() ? (
+                            <ChevronRight size={12} />
+                          ) : (
+                            <ChevronDown size={12} />
+                          )}
+                        </button>
+                      </Show>
+
                       <span
                         data-testid={`task-status-dot-${task().id}`}
                         style={{
-                          width: "10px",
-                          height: "10px",
+                          width: isChild() ? "7px" : "8px",
+                          height: isChild() ? "7px" : "8px",
                           "border-radius": "50%",
                           "flex-shrink": 0,
                           "box-sizing": "border-box",
                           ...dotStyle(),
                         }}
                       />
+
                       <Show
                         when={editingId() === task().id}
                         fallback={
@@ -432,44 +849,162 @@ export const TaskList: Component<TaskListProps> = (props) => {
                               "min-width": "0",
                               display: "flex",
                               "flex-direction": "column",
-                              gap: "1px",
+                              gap: "2px",
                             }}
                           >
-                            <span
+                            <div
                               style={{
-                                "white-space": "nowrap",
-                                overflow: "hidden",
-                                "text-overflow": "ellipsis",
+                                display: "flex",
+                                "align-items": "center",
+                                gap: "5px",
+                                "min-width": "0",
                               }}
                             >
-                              {task().name}
-                            </span>
-                            {/* 第二行:最近一行输出预览 */}
-                            <Show when={task().last_output}>
-                              {(getLine) => (
-                                <span
-                                  data-testid={`task-last-output-${task().id}`}
-                                  title={getLine()}
-                                  style={{
-                                    "font-size": "11px",
-                                    color: "var(--color-text-2)",
-                                    "white-space": "nowrap",
-                                    overflow: "hidden",
-                                    "text-overflow": "ellipsis",
-                                    "font-family": "var(--font-mono, monospace)",
-                                    opacity: 0.75,
-                                  }}
-                                >
-                                  {getLine()}
-                                </span>
-                              )}
+                              <span
+                                style={{
+                                  "white-space": "nowrap",
+                                  overflow: "hidden",
+                                  "text-overflow": "ellipsis",
+                                  "font-size": isChild() ? "12.5px" : "13px",
+                                  "font-weight": isActive() ? 500 : 400,
+                                  color: isActive() ? "var(--color-text)" : undefined,
+                                }}
+                              >
+                                {task().name}
+                              </span>
+                              {/* 确定性验证门禁徽章(passed / failed / running) */}
+                              <Show
+                                when={
+                                  task().verify_status &&
+                                  task().verify_status !== "pending"
+                                    ? task().verify_status
+                                    : null
+                                }
+                              >
+                                {(getVs) => (
+                                  <span
+                                    data-testid={`task-verify-badge-${task().id}`}
+                                    data-verify-status={getVs()}
+                                    title={`verify: ${getVs()}`}
+                                    style={{
+                                      "font-size": "10.5px",
+                                      "font-weight": 600,
+                                      "flex-shrink": 0,
+                                      color:
+                                        getVs() === "passed"
+                                          ? "var(--vt-ok-fg, #34d399)"
+                                          : getVs() === "failed"
+                                            ? "var(--vt-bad-fg, #f87171)"
+                                            : "var(--color-status-running)",
+                                    }}
+                                  >
+                                    {getVs() === "passed"
+                                      ? "✓"
+                                      : getVs() === "failed"
+                                        ? "✗"
+                                        : "⟳"}
+                                  </span>
+                                )}
+                              </Show>
+                              {/* 跨 Worktree 文件重叠冲突雷达徽章(软底深字无硬框) */}
+                              <Show
+                                when={
+                                  task().conflict_files &&
+                                  task().conflict_files!.length > 0
+                                    ? task().conflict_files
+                                    : null
+                                }
+                              >
+                                {(getFiles) => (
+                                  <span
+                                    data-testid={`task-conflict-badge-${task().id}`}
+                                    title={t("sidebar.fleet.conflict_hint", {
+                                      files: getFiles().join(", "),
+                                    })}
+                                    style={{
+                                      display: "inline-flex",
+                                      "align-items": "center",
+                                      gap: "1px",
+                                      padding: "1px 5px",
+                                      "border-radius": "var(--r-xs, 4px)",
+                                      "font-size": "10.5px",
+                                      "font-weight": 500,
+                                      "font-variant-numeric": "tabular-nums",
+                                      background: "var(--vt-warn-bg, rgba(245, 158, 11, 0.15))",
+                                      color: "var(--vt-warn-fg, var(--color-status-waiting))",
+                                      "flex-shrink": 0,
+                                    }}
+                                  >
+                                    ⚡{getFiles().length}
+                                  </span>
+                                )}
+                              </Show>
+                            </div>
+
+                            {/* 第二行:status_pill 进度胶囊(去硬边框) + 最近一行输出预览 */}
+                            <Show when={task().status_pill || task().last_output}>
+                              <div
+                                style={{
+                                  display: "flex",
+                                  "align-items": "center",
+                                  gap: "5px",
+                                  "min-width": "0",
+                                }}
+                              >
+                                <Show when={task().status_pill}>
+                                  {(getPill) => (
+                                    <span
+                                      data-testid={`task-status-pill-${task().id}`}
+                                      title={getPill()}
+                                      style={{
+                                        "font-size": "10.5px",
+                                        padding: "1px 5px",
+                                        "border-radius": "var(--r-xs, 4px)",
+                                        background: "var(--vt-chip-bg, rgba(255,255,255,0.06))",
+                                        color: "var(--color-text-2)",
+                                        "white-space": "nowrap",
+                                        overflow: "hidden",
+                                        "text-overflow": "ellipsis",
+                                        "max-width": "126px",
+                                        "flex-shrink": 0,
+                                      }}
+                                    >
+                                      {getPill()}
+                                    </span>
+                                  )}
+                                </Show>
+                                <Show when={task().last_output}>
+                                  {(getLine) => (
+                                    <span
+                                      data-testid={`task-last-output-${task().id}`}
+                                      title={getLine()}
+                                      style={{
+                                        "font-size": "11px",
+                                        color: "var(--color-text-2)",
+                                        "white-space": "nowrap",
+                                        overflow: "hidden",
+                                        "text-overflow": "ellipsis",
+                                        "font-family": "var(--font-mono, monospace)",
+                                        opacity: 0.75,
+                                      }}
+                                    >
+                                      {getLine()}
+                                    </span>
+                                  )}
+                                </Show>
+                              </div>
                             </Show>
                           </div>
                         }
                       >
                         <input
                           data-testid="task-rename-input"
-                          ref={(el) => queueMicrotask(() => { el.focus(); el.select(); })}
+                          ref={(el) =>
+                            queueMicrotask(() => {
+                              el.focus();
+                              el.select();
+                            })
+                          }
                           value={editingName()}
                           onInput={(e) => setEditingName(e.currentTarget.value)}
                           onBlur={commitEdit}
@@ -491,6 +1026,68 @@ export const TaskList: Component<TaskListProps> = (props) => {
                           }}
                         />
                       </Show>
+
+                      {/* 父工头旗下的军团聚合汇总标签(4px 圆角软底无硬框,避免 999px 误导成重按钮) */}
+                      <Show when={childSummary()}>
+                        {(getSum) => {
+                          const sum = getSum;
+                          return (
+                            <span
+                              data-testid={`task-fleet-summary-${task().id}`}
+                              onPointerDown={(e) => e.stopPropagation()}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                toggleCollapse(task().id);
+                              }}
+                              style={{
+                                display: "inline-flex",
+                                "align-items": "center",
+                                gap: "4px",
+                                padding: "2px 6px",
+                                "border-radius": "var(--r-xs, 4px)",
+                                "font-size": "10.5px",
+                                "font-variant-numeric": "tabular-nums",
+                                background:
+                                  sum().waiting > 0
+                                    ? "var(--vt-warn-bg, rgba(245, 158, 11, 0.16))"
+                                    : "var(--vt-chip-bg, rgba(255, 255, 255, 0.06))",
+                                color: "var(--color-text-2)",
+                                "flex-shrink": 0,
+                              }}
+                            >
+                              <Show when={sum().running > 0}>
+                                <span style={{ color: "var(--color-status-running)" }}>
+                                  ●{sum().running}
+                                </span>
+                              </Show>
+                              <Show when={sum().waiting > 0}>
+                                <span style={{ color: "var(--vt-warn-fg, var(--color-status-waiting))", "font-weight": 600 }}>
+                                  ⚠{sum().waiting}
+                                </span>
+                              </Show>
+                              <Show when={sum().failed > 0}>
+                                <span style={{ color: "var(--vt-bad-fg, #f87171)", "font-weight": 600 }}>
+                                  ✗{sum().failed}
+                                </span>
+                              </Show>
+                              <Show when={sum().done > 0}>
+                                <span style={{ color: "var(--vt-ok-fg, #34d399)" }}>✓{sum().done}</span>
+                              </Show>
+                              <Show
+                                when={
+                                  sum().running === 0 &&
+                                  sum().waiting === 0 &&
+                                  sum().failed === 0 &&
+                                  sum().done === 0
+                                }
+                              >
+                                <span>{sum().total}</span>
+                              </Show>
+                            </span>
+                          );
+                        }}
+                      </Show>
+
                       <Show when={task().worktree}>
                         {(getWt) => {
                           const wt = getWt;
@@ -511,7 +1108,6 @@ export const TaskList: Component<TaskListProps> = (props) => {
                               }}
                             >
                               <GitBranch size={10} />
-                              {/* branch 名默认折叠,hover 行展开 — 由 .task-row:hover .task-wt-branch 控制 */}
                               <span
                                 class="task-wt-branch"
                                 style={{
@@ -546,7 +1142,7 @@ export const TaskList: Component<TaskListProps> = (props) => {
                           );
                         }}
                       </Show>
-                      {/* 行尾:#序号(替代原 terminal_count);1..9 与 macOS Cmd+1..9 / 其它平台 Ctrl+Alt+1..9 一致 */}
+
                       <Show when={orderNum() <= 9}>
                         <span
                           data-testid={`task-order-${task().id}`}
@@ -572,121 +1168,181 @@ export const TaskList: Component<TaskListProps> = (props) => {
       </div>
 
       {/* 右键菜单 */}
-      {/* keyed:每次右键都重建菜单 DOM,ref 里的视口夹取才会对新坐标重跑 */}
       <Show when={ctxMenu()} keyed>
-        {(menu) => (
-          // Portal 到 body:逃出侧栏的 stacking context,配合视口夹取保证菜单完整可见。
-          <Portal>
-            {/* 全屏透明 backdrop:点击终端或任意外部区域关闭菜单 */}
-            <div
-              onClick={() => setCtxMenu(null)}
-              onContextMenu={(e) => {
-                e.preventDefault();
-                setCtxMenu(null);
-              }}
-              style={{
-                position: "fixed",
-                inset: 0,
-                "z-index": 10000,
-              }}
-            />
-            <div
-              data-testid="task-ctx-menu"
-              data-task-id={menu.task.id}
-              ref={menuClampRef(menu.x, menu.y)}
-              style={{
-                position: "fixed",
-                left: `${menu.x}px`,
-                top: `${menu.y}px`,
-                background: "var(--color-surface)",
-                border: "1px solid var(--color-border)",
-                "border-radius": "6px",
-                "box-shadow": "0 4px 12px rgba(0,0,0,0.3)",
-                padding: "4px 0",
-                "z-index": 10001,
-                "min-width": "180px",
-              }}
-              onClick={(e) => e.stopPropagation()}
-            >
-              <MenuItem
-                testid="task-ctx-floating"
-                label={menu.task.location.kind === "Floating" ? t("ctx.return_to_main") : t("ctx.open_in_floating")}
-                onClick={() => {
-                  const tt = menu.task;
+        {(menu) => {
+          const cleanableUnderForeman =
+            summaryByParent().get(menu.task.id)?.cleanable ?? 0;
+          return (
+            <Portal>
+              <div
+                onClick={() => setCtxMenu(null)}
+                onContextMenu={(e) => {
+                  e.preventDefault();
                   setCtxMenu(null);
-                  if (tt.location.kind === "Floating") {
-                    void closeFloating(tt.location.label).catch(console.error);
-                  } else {
-                    void openFloating(tt.id).catch(console.error);
+                }}
+                style={{
+                  position: "fixed",
+                  inset: 0,
+                  "z-index": 10000,
+                }}
+              />
+              <div
+                data-testid="task-ctx-menu"
+                data-task-id={menu.task.id}
+                ref={menuClampRef(menu.x, menu.y)}
+                style={{
+                  position: "fixed",
+                  left: `${menu.x}px`,
+                  top: `${menu.y}px`,
+                  background: "var(--color-surface)",
+                  border: "1px solid var(--color-border)",
+                  "border-radius": "var(--r-md, 8px)",
+                  "box-shadow": "var(--vt-shadow-pop, 0 8px 24px rgba(0,0,0,0.35))",
+                  padding: "4px",
+                  "z-index": 10001,
+                  "min-width": "180px",
+                }}
+                onClick={(e) => e.stopPropagation()}
+              >
+                <MenuItem
+                  testid="task-ctx-floating"
+                  label={
+                    menu.task.location.kind === "Floating"
+                      ? t("ctx.return_to_main")
+                      : t("ctx.open_in_floating")
                   }
-                }}
-              />
-              <MenuItem
-                testid="task-ctx-rename"
-                label={t("ctx.rename")}
-                onClick={() => {
-                  startEdit(menu.task);
-                  setCtxMenu(null);
-                }}
-              />
-              <MenuItem
-                testid="task-ctx-mute"
-                label={menu.task.notify_muted ? t("ctx.unmute_notify") : t("ctx.mute_notify")}
-                onClick={() => {
-                  const tt = menu.task;
-                  setCtxMenu(null);
-                  setTaskNotifyMuted(tt.id, !tt.notify_muted).catch(console.error);
-                }}
-              />
-              <MenuItem
-                testid="task-ctx-close"
-                label={t("ctx.close")}
-                onClick={() => {
-                  const tt = menu.task;
-                  setCtxMenu(null);
-                  if (props.onRequestClose) {
-                    props.onRequestClose(tt);
-                  } else {
-                    // 没注入回调时退化为直接关闭(测试 / 老调用方)
-                    closeTask(tt.id).catch(console.error);
+                  onClick={() => {
+                    const tt = menu.task;
+                    setCtxMenu(null);
+                    if (tt.location.kind === "Floating") {
+                      void closeFloating(tt.location.label).catch(console.error);
+                    } else {
+                      void openFloating(tt.id).catch(console.error);
+                    }
+                  }}
+                />
+                <MenuItem
+                  testid="task-ctx-rename"
+                  label={t("ctx.rename")}
+                  onClick={() => {
+                    startEdit(menu.task);
+                    setCtxMenu(null);
+                  }}
+                />
+                <MenuItem
+                  testid="task-ctx-mute"
+                  label={
+                    menu.task.notify_muted
+                      ? t("ctx.unmute_notify")
+                      : t("ctx.mute_notify")
                   }
-                }}
-              />
-            </div>
-          </Portal>
-        )}
+                  onClick={() => {
+                    const tt = menu.task;
+                    setCtxMenu(null);
+                    setTaskNotifyMuted(tt.id, !tt.notify_muted).catch(console.error);
+                  }}
+                />
+                <Show when={cleanableUnderForeman > 0}>
+                  <MenuItem
+                    testid="task-ctx-cleanup-workers"
+                    label={`${t("ctx.cleanup_done_workers")} (${cleanableUnderForeman})`}
+                    onClick={() => {
+                      const tt = menu.task;
+                      setCtxMenu(null);
+                      void cleanupDoneWorkers(tt.id).catch(console.error);
+                    }}
+                  />
+                </Show>
+                <MenuItem
+                  testid="task-ctx-close"
+                  label={t("ctx.close")}
+                  onClick={() => {
+                    const tt = menu.task;
+                    setCtxMenu(null);
+                    if (props.onRequestClose) {
+                      props.onRequestClose(tt);
+                    } else {
+                      closeTask(tt.id).catch(console.error);
+                    }
+                  }}
+                />
+              </div>
+            </Portal>
+          );
+        }}
       </Show>
     </div>
   );
 };
+
+const FilterPill: Component<{
+  label: string;
+  count: number;
+  active: boolean;
+  highlightColor?: string;
+  testid: string;
+  onClick: () => void;
+}> = (props) => (
+  <button
+    type="button"
+    data-testid={props.testid}
+    aria-pressed={props.active}
+    onPointerDown={(e) => e.stopPropagation()}
+    onClick={(e) => {
+      e.stopPropagation();
+      props.onClick();
+    }}
+  style={{
+      display: "inline-flex",
+      "align-items": "center",
+      gap: "4px",
+      padding: "3px 7px",
+      "border-radius": "var(--r-sm, 6px)",
+      border: "none",
+      background: props.active ? "var(--vt-active-row, var(--color-accent-subtle))" : "transparent",
+      color: props.highlightColor ?? (props.active ? "var(--color-text)" : "var(--color-text-2)"),
+      "font-size": "11.5px",
+      "font-weight": props.active ? 500 : 400,
+      "font-variant-numeric": "tabular-nums",
+      "white-space": "nowrap",
+      "flex-shrink": 0,
+      cursor: "pointer",
+    }}
+  >
+    <span>{props.label}</span>
+    <span style={{ opacity: props.active ? 0.9 : 0.7 }}>{props.count}</span>
+  </button>
+);
 
 const MenuItem: Component<{ label: string; onClick: () => void; testid?: string }> = (props) => (
   <div
     data-testid={props.testid}
     onClick={() => props.onClick()}
     style={{
-      padding: "6px 12px",
+      padding: "6px 10px",
+      "border-radius": "5px",
       cursor: "pointer",
       color: "var(--color-text)",
       "font-size": "13px",
     }}
-    onMouseEnter={(e) => (e.currentTarget.style.background = "var(--color-accent-subtle)")}
+    onMouseEnter={(e) => (e.currentTarget.style.background = "var(--vt-hover, var(--color-accent-subtle))")}
     onMouseLeave={(e) => (e.currentTarget.style.background = "transparent")}
   >
     {props.label}
   </div>
 );
 
-// agent 视觉:每种 agent 用色块 — 行首 3px 彩色竖条,克制不抢眼。
 function agentColor(k: string): string {
   switch (k) {
-    case "claude": return "#cc785c";      // claude orange
-    case "codex": return "#10a37f";       // openai green
-    case "gemini": return "#8e75f0";      // google purple
-    case "cursor": return "#000";
+    case "claude": return "#cc785c";
+    case "codex": return "#10a37f";
+    case "agy": return "#4285f4";
+    case "grok": return "#cbd5e1";
+    case "gemini": return "#8e75f0";
+    case "cursor": return "#94a3b8";
     case "cline": return "#3b82f6";
     case "opencode": return "#f59e0b";
-    case "copilot": return "#24292e";
+    case "copilot": return "#8b949e";
     case "kimi": return "#ff6b6b";
     case "droid": return "#6b7280";
     case "amp": return "#a855f7";

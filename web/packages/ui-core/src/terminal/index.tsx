@@ -5,6 +5,7 @@
 
 import { For, onCleanup, onMount, createEffect, createSignal, Show } from "solid-js";
 import { Portal } from "solid-js/web";
+import { ChevronDown, ChevronUp, X } from "lucide-solid";
 
 import { Terminal as XTerm, type IMarker } from "@xterm/xterm";
 // xterm 自带样式随依赖图打包(此前 index.html/floating.html 用
@@ -19,6 +20,7 @@ import { SerializeAddon } from "@xterm/addon-serialize";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import {
   commitScrollback,
+  markScrollbackDirty,
   peekScrollback,
   registerScrollbackSnapshot,
   RESTORE_SEPARATOR,
@@ -53,7 +55,11 @@ import {
 } from "../keybindings";
 import { shellQuotePaths } from "./shell-quote";
 import { computeClickMoveSequence, type PromptBoundary } from "./click-cursor";
-import { scanBufferLineLinks } from "./links";
+import {
+  collectBufferLineLinkItems,
+  normalizeOscLinkTarget,
+  scanBufferLineLinks,
+} from "./links";
 import { QuickSelectOverlay, scanQuickSelectHints, type QuickSelectHint } from "./quick-select";
 import {
   terminalFontFamily,
@@ -132,6 +138,26 @@ function activeModalDialog(): Element | null {
   return document.querySelector('[role="dialog"][aria-modal="true"]');
 }
 
+// 仅在按住 Cmd/Ctrl 修饰键时才把 xterm 悬停链接光标切成手型 pointer,
+// 消除「未按修饰键就出现 👆 手型、普通左键点了却无反应」的误导体验。
+function ensureTerminalLinkCursorStyles() {
+  if (typeof document === "undefined") return;
+  if (document.head.querySelector("style[data-vibeterm-link-cursor]")) return;
+  const style = document.createElement("style");
+  style.setAttribute("data-vibeterm-link-cursor", "1");
+  style.textContent = `
+.terminal-host:not([data-link-mod="1"]) .xterm.xterm-cursor-pointer,
+.terminal-host:not([data-link-mod="1"]) .xterm .xterm-cursor-pointer {
+  cursor: text;
+}
+.terminal-host:not([data-link-mod="1"]) .xterm.enable-mouse-events.xterm-cursor-pointer,
+.terminal-host:not([data-link-mod="1"]) .xterm.enable-mouse-events .xterm-cursor-pointer {
+  cursor: default;
+}
+`;
+  document.head.appendChild(style);
+}
+
 export function performEditCopy(): boolean {
   const active = document.activeElement;
   if (isEditableInput(active)) {
@@ -206,24 +232,66 @@ const [repairTick, setRepairTick] = createSignal(0);
 // (WebGL 字形纹理损坏)回退 Canvas,2026-09-28 在 macOS 26.6 实测 6.0 WebGL 无花屏,回退删除。
 
 let lastRepairAt = 0;
-/** 让所有 Terminal 实例重建 WebGL 渲染层(修复偶发字形乱码) */
+/** 让所有 Terminal 实例重建 WebGL 渲染层(修复偶发字形乱码;供命令面板手动触发及系统休眠唤醒自愈调用) */
 export function requestRenderRepair() {
   const now = Date.now();
-  if (now - lastRepairAt < 1500) return; // 合并 DOM focus / visibility / Tauri focus 同时触发
+  if (now - lastRepairAt < 1500) return; // 合并多源同时触发
   lastRepairAt = now;
   setRepairTick((n) => n + 1);
 }
 
-// app 生命周期常驻,只挂一次;浮窗是独立 webview,各自实例化本 module 同样生效。
-window.addEventListener("focus", requestRenderRepair);
+// 仅在「系统休眠唤醒(时钟跳变 > 30s)」或「文档持续完全隐藏 >= 10 分钟」后才自动重建 WebGL:
+// 过去每次窗口获焦(含点系统通知切回窗口、Cmd+Tab 切应用)都无条件销毁重建 WebGL2 上下文并重栅格化整屏中文字形,
+// 点通知切任务时甚至会先在旧任务上白建一次 WebGL、几毫秒后切到新任务再冷建第二次,造成明显的「任务重渲染」卡顿感。
+// WebGL 真发生上下文丢失时另有 webgl.onContextLoss 自动兜底,命令面板亦保留手动「修复文字渲染」。
+const SLEEP_DRIFT_THRESHOLD_MS = 30_000;
+const LONG_HIDDEN_REPAIR_MS = 10 * 60_000;
+let lastHeartbeatAt = Date.now();
+let hiddenSinceAt: number | null =
+  typeof document !== "undefined" && document.visibilityState === "hidden" ? Date.now() : null;
+let pendingWakeRepair = false;
+
+if (typeof window !== "undefined") {
+  window.setInterval(() => {
+    const now = Date.now();
+    if (now - lastHeartbeatAt > SLEEP_DRIFT_THRESHOLD_MS) {
+      pendingWakeRepair = true;
+      if (typeof document === "undefined" || document.visibilityState === "visible") {
+        pendingWakeRepair = false;
+        requestRenderRepair();
+      }
+    }
+    lastHeartbeatAt = now;
+  }, 10_000);
+}
+
+function maybeRepairAfterSuspend() {
+  const now = Date.now();
+  const slept = pendingWakeRepair || now - lastHeartbeatAt > SLEEP_DRIFT_THRESHOLD_MS;
+  const longHidden = hiddenSinceAt !== null && now - hiddenSinceAt >= LONG_HIDDEN_REPAIR_MS;
+  lastHeartbeatAt = now;
+  pendingWakeRepair = false;
+  if (typeof document === "undefined" || document.visibilityState === "visible") {
+    hiddenSinceAt = null;
+  }
+  if (slept || longHidden) {
+    requestRenderRepair();
+  }
+}
+
+window.addEventListener("focus", maybeRepairAfterSuspend);
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible") requestRenderRepair();
+  if (document.visibilityState === "hidden") {
+    if (hiddenSinceAt === null) hiddenSinceAt = Date.now();
+  } else {
+    maybeRepairAfterSuspend();
+  }
 });
-// Tauri 原生窗口焦点事件兜底(触发源 2)。非 Tauri 环境(Playwright 直连 vite)注册失败即跳过。
+// Tauri 原生窗口焦点事件兜底。非 Tauri 环境(Playwright 直连 vite)注册失败即跳过。
 try {
   getCurrentWindow()
     .onFocusChanged(({ payload: focused }) => {
-      if (focused) requestRenderRepair();
+      if (focused) maybeRepairAfterSuspend();
     })
     .catch(() => {});
 } catch {
@@ -241,6 +309,8 @@ export interface TerminalProps {
   /** 新建分屏时可选传入父分屏的实时工作目录(返回 null 则回退任务默认 cwd) */
   resolveInitialCwd?: () => string | null | Promise<string | null>;
   onReady?: (id: number) => void;
+  /** 组件卸载(含 LRU 虚拟化回收)时的回调,用于上层清理失效的 slotToTerm 映射 */
+  onUnmount?: (id: number | null) => void;
   /** 附加到终端右键菜单底部的扩展项(如浮窗的命令面板 / 返回主窗口) */
   extraMenuItems?: Array<{ label: string; onClick: () => void; testid?: string }>;
 }
@@ -312,6 +382,45 @@ export function Terminal(props: TerminalProps) {
 
   // 非 Bracketed-Paste 多行粘贴防误执行确认框
   const [pendingPasteText, setPendingPasteText] = createSignal<string | null>(null);
+
+  // 终端链接悬停 / 普通左键单击提示胶囊(一键打开 + ⌘/Ctrl+单击提示)
+  interface LinkHintState {
+    key: string;
+    target: string;
+    isRelative: boolean;
+    leftPx: number;
+    topPx: number;
+    placeBelow: boolean;
+  }
+  const [linkHint, setLinkHint] = createSignal<LinkHintState | null>(null);
+  let linkHintShowTimer: ReturnType<typeof setTimeout> | null = null;
+  let linkHintHideTimer: ReturnType<typeof setTimeout> | null = null;
+  let linkHintHovered = false;
+  let lastLinkActivation: { key: string; at: number } | null = null;
+
+  const clearLinkHintTimers = () => {
+    if (linkHintShowTimer !== null) {
+      clearTimeout(linkHintShowTimer);
+      linkHintShowTimer = null;
+    }
+    if (linkHintHideTimer !== null) {
+      clearTimeout(linkHintHideTimer);
+      linkHintHideTimer = null;
+    }
+  };
+  const dismissLinkHint = () => {
+    clearLinkHintTimers();
+    linkHintHovered = false;
+    setLinkHint(null);
+  };
+  const setHostLinkModifier = (active: boolean) => {
+    if (!hostEl) return;
+    if (active) {
+      hostEl.dataset.linkMod = "1";
+    } else {
+      delete hostEl.dataset.linkMod;
+    }
+  };
 
   // Cmd+F 搜索浮层(每个终端独立 UI,支持区分大小写 Aa 与正则 .*)
   const [searchOpen, setSearchOpen] = createSignal(false);
@@ -565,29 +674,33 @@ export function Terminal(props: TerminalProps) {
   //
   // 修法(不碰 reflow —— 用户确认拉伸窗口本身重排是正确的):变可见时先静默 fit 本视图尺寸
   // (suppressAutoPtySync 暂停 onResize 自动下发,避免抢在 terminalSize 读取前改写后端尺寸),
-  // 再比对 PTY 当前尺寸与本视图尺寸;若不一致(= 隐藏期被别的视图改过、buffer 已污染)则先清当前屏
-  // (ESC[2J + 光标归位,保留 scrollback、不 reset 以免丢 app 的 cursor-keys / bracketed-paste 等模式),
-  // 最后 syncPtySize 把 PTY 断言回本视图尺寸 → app 收 SIGWINCH 在干净屏上重绘,消除重叠。
-  // 尺寸一致(普通切任务)则跳过清屏,零副作用。
+  // 再比对后端 PTY 当前尺寸与本视图【隐藏期间持有的旧尺寸 preRows/preCols】:
+  //   - 仅当 `ptyRows !== preRows || ptyCols !== preCols` 时,才说明隐藏期有另一视图(如浮窗)改过共享 PTY 尺寸导致 buffer 错位,
+  //     此时才发 ESC[2J + 光标归位并在 syncPtySize 触发 SIGWINCH 后干净重绘;
+  //   - 若 `ptyCols === preCols`(普通切任务,包括后台期间用户拉宽/拉窄过主窗口或侧栏),本 buffer 隐藏期与 PTY 列宽始终严格一致,
+  //     fit.fit() 已在同帧内无损完成重排,绝不发 ESC[2J 清屏避免黑屏闪烁与等待重绘!
   const onBecameVisible = async () => {
     if (disposed || !isVisible) return;
     const xt = term;
     if (!xt) return;
     if (!renderer) attachRenderer();
-    if (terminalId === null) return;
+    const preRows = xt.rows;
+    const preCols = xt.cols;
     suppressAutoPtySync = true;
     try {
       tryFit();
     } finally {
       suppressAutoPtySync = false;
     }
+    resyncScroll();
+    if (terminalId === null) return;
     try {
       const [ptyRows, ptyCols] = await terminalSize(terminalId);
       if (disposed || !isVisible || term !== xt) return;
       const contaminated =
         ptyRows > 0 &&
         ptyCols > 0 &&
-        (ptyRows !== xt.rows || ptyCols !== xt.cols);
+        (ptyRows !== preRows || ptyCols !== preCols);
       if (contaminated) {
         // 清可见屏 + 光标归位;不动 scrollback、不 reset 模式
         xt.write("\x1b[2J\x1b[H");
@@ -948,6 +1061,10 @@ export function Terminal(props: TerminalProps) {
   };
 
   const onWinKeydown = (e: KeyboardEvent) => {
+    setHostLinkModifier(e.metaKey || e.ctrlKey);
+    if (e.key !== "Meta" && e.key !== "Control") {
+      dismissLinkHint();
+    }
     // CJK IME 合成期间不拦截快捷键 — 让 IME 自己消费 Enter / Esc / 上下选词.
     if (e.isComposing || e.keyCode === 229 || composing) return;
 
@@ -1020,6 +1137,278 @@ export function Terminal(props: TerminalProps) {
     e.clipboardData.setData("text/plain", normalizeGraphemes(sel));
   };
 
+  const onWinKeyup = (e: KeyboardEvent) => {
+    setHostLinkModifier(e.metaKey || e.ctrlKey);
+  };
+  const onWinBlur = () => {
+    setHostLinkModifier(false);
+    dismissLinkHint();
+  };
+
+  // 统一打开终端链接(去重 250ms 防止双通道重复触发;自动补齐相对路径实时 CWD 与首选编辑器参数)
+  const activateTerminalLink = async (rawTarget: string, isRelative: boolean) => {
+    const dedupKey = `${isRelative ? "rel:" : "abs:"}${rawTarget}`;
+    const now = performance.now();
+    if (lastLinkActivation && lastLinkActivation.key === dedupKey && now - lastLinkActivation.at < 250) {
+      return;
+    }
+    lastLinkActivation = { key: dedupKey, at: now };
+
+    try {
+      if (/^https?:\/\//i.test(rawTarget)) {
+        await openExternal(rawTarget);
+        return;
+      }
+      const ed = terminalExternalEditor();
+      const isFileUri = /^file:\/\//i.test(rawTarget);
+      const target =
+        !isFileUri && (ed === "reveal" || ed === "system")
+          ? rawTarget.replace(/:\d+(?::\d+)?$/, "")
+          : rawTarget;
+      let cwd: string | null = null;
+      if (isRelative && terminalId !== null) {
+        cwd = await getTerminalCwd(terminalId).catch(() => null);
+      }
+      const opts =
+        cwd !== null || ed !== "reveal"
+          ? { cwd, editor: ed !== "reveal" ? ed : null }
+          : undefined;
+      await openExternal(target, opts);
+    } catch (err) {
+      console.warn("[terminal] open link failed", err);
+    }
+  };
+
+  interface TerminalLinkHit {
+    key: string;
+    target: string;
+    isRelative: boolean;
+    leftPx: number;
+    rowTopPx: number;
+    rowBottomPx: number;
+    placeBelow: boolean;
+  }
+
+  // 直接基于终端 buffer 与 OscLinkProvider 做同步坐标命中:
+  // 彻底绕开 xterm Linkifier 在 TUI 高频重绘(onRenderedViewportChange 清空 _currentLink)、
+  // 全屏鼠标捕获模式(?1000h/?1006h 吞点击发转义码)以及双指滚动后原地 Cmd+Click 无 mousemove 时的失灵问题。
+  const hitTestTerminalLink = (clientX: number, clientY: number): TerminalLinkHit | null => {
+    if (!term || !hostEl) return null;
+    const m = getScreenMetrics();
+    if (!m) return null;
+    const relX = clientX - m.screenRect.left;
+    const relY = clientY - m.screenRect.top;
+    if (relX < 0 || relY < 0 || relX >= m.screenRect.width || relY >= m.screenRect.height) {
+      return null;
+    }
+    const cols = term.cols;
+    const col1 = Math.min(cols, Math.max(1, Math.floor(relX / m.cellWidth) + 1));
+    const row0 = Math.min(term.rows - 1, Math.max(0, Math.floor(relY / m.cellHeight)));
+    const absLine1 = term.buffer.active.viewportY + row0 + 1;
+    const posKey = (absLine1 - 1) * cols + (col1 - 1);
+
+    const buildHit = (
+      target: string,
+      isRelative: boolean,
+      range: { start: { x: number; y: number }; end: { x: number; y: number } },
+    ): TerminalLinkHit => {
+      const startCol0 =
+        range.start.y === absLine1 ? Math.max(0, range.start.x - 1) : 0;
+      const rawLeft = m.offsetLeft + startCol0 * m.cellWidth;
+      const wrapperW = hostEl.parentElement?.clientWidth ?? m.screenRect.width;
+      const clampedLeft = Math.max(6, Math.min(rawLeft, Math.max(6, wrapperW - 156)));
+      const rowTopPx = m.offsetTop + row0 * m.cellHeight;
+      const rowBottomPx = m.offsetTop + (row0 + 1) * m.cellHeight;
+      return {
+        key: `${absLine1}:${range.start.x}-${range.end.x}:${target}`,
+        target,
+        isRelative,
+        leftPx: Math.round(clampedLeft),
+        rowTopPx: Math.round(rowTopPx),
+        rowBottomPx: Math.round(rowBottomPx),
+        placeBelow: row0 === 0,
+      };
+    };
+
+    // 1. 优先匹配 OSC 8 显式超链接(如 Antigravity / Claude Code / rg 渲染的 `[file.ts](file:///...)` 或完整未截断目标)
+    type InternalProvider = {
+      _oscLinkService?: unknown;
+      provideLinks?: (
+        y: number,
+        cb: (
+          links:
+            | Array<{
+                text: string;
+                range: { start: { x: number; y: number }; end: { x: number; y: number } };
+              }>
+            | undefined,
+        ) => void,
+      ) => void;
+    };
+    const internalProviders = (
+      term as XTerm & {
+        _core?: { _linkProviderService?: { linkProviders?: InternalProvider[] } };
+      }
+    )._core?._linkProviderService?.linkProviders;
+    const oscProvider = internalProviders?.find((p) => p && "_oscLinkService" in p);
+    if (oscProvider?.provideLinks) {
+      let oscHit: TerminalLinkHit | null = null;
+      oscProvider.provideLinks(absLine1, (links) => {
+        if (!links) return;
+        for (const l of links) {
+          const sKey = (l.range.start.y - 1) * cols + (l.range.start.x - 1);
+          const eKey = (l.range.end.y - 1) * cols + (l.range.end.x - 1);
+          if (sKey <= posKey && posKey <= eKey) {
+            const norm = normalizeOscLinkTarget(l.text);
+            if (norm) {
+              oscHit = buildHit(norm.target, norm.isRelative, l.range);
+              return;
+            }
+          }
+        }
+      });
+      if (oscHit) return oscHit;
+    }
+
+    // 2. 扫描 buffer 文本链接(含单行/跨折行 https?://、file://、vscode://file/、绝对/截断路径与相对路径)
+    const items = collectBufferLineLinkItems(term, absLine1, {
+      includeSingleLineHttp: true,
+    });
+    for (const item of items) {
+      const sKey = (item.range.start.y - 1) * cols + (item.range.start.x - 1);
+      const eKey = (item.range.end.y - 1) * cols + (item.range.end.x - 1);
+      if (sKey <= posKey && posKey <= eKey) {
+        return buildHit(item.target, item.isRelative, item.range);
+      }
+    }
+    return null;
+  };
+
+  const showLinkHintFromHit = (hit: TerminalLinkHit) => {
+    setLinkHint({
+      key: hit.key,
+      target: hit.target,
+      isRelative: hit.isRelative,
+      leftPx: hit.leftPx,
+      topPx: hit.placeBelow ? hit.rowBottomPx + 4 : Math.max(2, hit.rowTopPx - 26),
+      placeBelow: hit.placeBelow,
+    });
+  };
+
+  // 捕获阶段拦截 Cmd+Click / Ctrl+Click 链接点击:
+  //   - 在全屏鼠标追踪 TUI(?1000h/?1006h)下阻止向 PTY 泄漏鼠标点击转义序列;
+  //   - 在 mousedown 当拍锁定链接目标,不受 TUI 60fps 计时重绘或滚动后无 mousemove 影响。
+  let modifierLinkDown: {
+    x: number;
+    y: number;
+    t: number;
+    hit: TerminalLinkHit;
+  } | null = null;
+
+  const onHostMouseDownCapture = (e: MouseEvent) => {
+    setHostLinkModifier(e.metaKey || e.ctrlKey);
+    modifierLinkDown = null;
+    if (
+      e.button === 0 &&
+      (e.metaKey || e.ctrlKey) &&
+      !e.shiftKey &&
+      !e.altKey &&
+      !activeModalDialog() &&
+      !ctxMenu()
+    ) {
+      const hit = hitTestTerminalLink(e.clientX, e.clientY);
+      if (hit) {
+        dismissLinkHint();
+        modifierLinkDown = { x: e.clientX, y: e.clientY, t: e.timeStamp, hit };
+        e.preventDefault();
+        e.stopPropagation();
+        term?.focus();
+        return;
+      }
+    }
+    if (linkHint() !== null && !linkHintHovered) {
+      dismissLinkHint();
+    }
+  };
+
+  const onHostMouseUpCapture = (e: MouseEvent) => {
+    setHostLinkModifier(e.metaKey || e.ctrlKey);
+    if (!modifierLinkDown) return;
+    const pending = modifierLinkDown;
+    modifierLinkDown = null;
+    e.preventDefault();
+    e.stopPropagation();
+    if (
+      e.button === 0 &&
+      Math.hypot(e.clientX - pending.x, e.clientY - pending.y) < 6 &&
+      e.timeStamp - pending.t < 1500
+    ) {
+      void activateTerminalLink(pending.hit.target, pending.hit.isRelative);
+    }
+  };
+
+  const onHostMouseMove = (e: MouseEvent) => {
+    const modHeld = e.metaKey || e.ctrlKey;
+    setHostLinkModifier(modHeld);
+    if (
+      e.buttons !== 0 ||
+      modHeld ||
+      activeModalDialog() ||
+      ctxMenu() ||
+      quickSelectState() ||
+      pendingPasteText()
+    ) {
+      if (linkHintShowTimer !== null) {
+        clearTimeout(linkHintShowTimer);
+        linkHintShowTimer = null;
+      }
+      return;
+    }
+    const hit = hitTestTerminalLink(e.clientX, e.clientY);
+    if (hit) {
+      if (linkHintHideTimer !== null) {
+        clearTimeout(linkHintHideTimer);
+        linkHintHideTimer = null;
+      }
+      if (linkHint()?.key === hit.key) return;
+      if (linkHintShowTimer !== null) clearTimeout(linkHintShowTimer);
+      linkHintShowTimer = setTimeout(() => {
+        linkHintShowTimer = null;
+        if (!disposed) showLinkHintFromHit(hit);
+      }, 220);
+    } else {
+      if (linkHintShowTimer !== null) {
+        clearTimeout(linkHintShowTimer);
+        linkHintShowTimer = null;
+      }
+      if (linkHint() !== null && !linkHintHovered && linkHintHideTimer === null) {
+        linkHintHideTimer = setTimeout(() => {
+          linkHintHideTimer = null;
+          if (!linkHintHovered) setLinkHint(null);
+        }, 180);
+      }
+    }
+  };
+
+  const onHostMouseLeave = () => {
+    setHostLinkModifier(false);
+    if (linkHintShowTimer !== null) {
+      clearTimeout(linkHintShowTimer);
+      linkHintShowTimer = null;
+    }
+    if (linkHint() !== null && !linkHintHovered) {
+      if (linkHintHideTimer !== null) clearTimeout(linkHintHideTimer);
+      linkHintHideTimer = setTimeout(() => {
+        linkHintHideTimer = null;
+        if (!linkHintHovered) setLinkHint(null);
+      }, 180);
+    }
+  };
+
+  const onHostWheel = () => {
+    dismissLinkHint();
+  };
+
   // 鼠标左键单击输入行移动光标:记录 mousedown 起点与时间以排除拖拽选区
   let mouseDownInfo: { x: number; y: number; t: number; button: number } | null = null;
   const onHostMouseDown = (e: MouseEvent) => {
@@ -1033,7 +1422,6 @@ export function Terminal(props: TerminalProps) {
     const info = mouseDownInfo;
     mouseDownInfo = null;
     if (!info || !term || terminalId === null) return;
-    if (!terminalClickMovesCursor() && !e.altKey) return;
     if (e.button !== 0 || e.detail !== 1) return;
     if (e.metaKey || e.ctrlKey || e.shiftKey) return;
     if (e.timeStamp - info.t > 450) return;
@@ -1046,13 +1434,27 @@ export function Terminal(props: TerminalProps) {
     const relY = e.clientY - m.screenRect.top;
     if (relX < 0 || relY < 0 || relX > m.screenRect.width || relY > m.screenRect.height) return;
 
-    const col0 = Math.floor(relX / m.cellWidth);
-    const row0 = Math.floor(relY / m.cellHeight);
-    const seq = computeClickMoveSequence(term, col0, row0, osc133PromptEnd);
-    if (seq) {
-      writePty(terminalId, ENCODER.encode(seq)).catch((err) =>
-        console.error("[terminal] click-move writePty failed", err),
-      );
+    if (terminalClickMovesCursor() || e.altKey) {
+      const col0 = Math.floor(relX / m.cellWidth);
+      const row0 = Math.floor(relY / m.cellHeight);
+      const seq = computeClickMoveSequence(term, col0, row0, osc133PromptEnd);
+      if (seq) {
+        dismissLinkHint();
+        writePty(terminalId, ENCODER.encode(seq)).catch((err) =>
+          console.error("[terminal] click-move writePty failed", err),
+        );
+        return;
+      }
+    }
+
+    // 普通左键单击落在屏幕上某条链接时(非输入行移光标、非拖拽框选):
+    // 立即弹出「打开 ↗ · ⌘+单击」小胶囊,既支持单手鼠标直接点开,也清晰告知修饰键用法且不误触弹窗。
+    if (!e.altKey) {
+      const hit = hitTestTerminalLink(e.clientX, e.clientY);
+      if (hit) {
+        clearLinkHintTimers();
+        showLinkHintFromHit(hit);
+      }
     }
   };
 
@@ -1060,6 +1462,7 @@ export function Terminal(props: TerminalProps) {
   const onHostContextMenu = (e: MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
+    dismissLinkHint();
     const sel = term?.getSelection() ?? "";
     let clickAbsRow: number | null = null;
     const m = getScreenMetrics();
@@ -1082,17 +1485,14 @@ export function Terminal(props: TerminalProps) {
   };
 
   // 三态 PTY 清理 — onCleanup 与异步 spawn 续体(竞态发现已卸载时)共用:
-  //   1. slot attach 命中(sinkId 非 null)→ 只 detach 本视图的订阅,不杀 PTY(主视图还在用)
-  //   2. slot 全新 spawn → 不动 PTY(任务切走只是 display:none;关 pane 走 closeActiveSlot)
-  //   3. 无 slot 的 spawn → 杀 PTY
+  //   1. 无 slot 的临时终端 → 杀 PTY
+  //   2. slot 终端(后端由 HeadlessStatusSink 常驻持有 PTY,前端通过 sinkId 订阅) → 仅 detach 本视图订阅,不杀 PTY
   const teardownPty = () => {
     if (terminalId === null) return;
-    if (sinkId !== null) {
-      detachTerminal(terminalId, sinkId).catch(console.error);
-    } else if (props.slotId !== undefined) {
-      // slot 全新 spawn:不调任何 close/detach,PTY 保留
-    } else {
+    if (props.slotId === undefined) {
       closePty(terminalId).catch(console.error);
+    } else if (sinkId !== null) {
+      detachTerminal(terminalId, sinkId).catch(console.error);
     }
   };
 
@@ -1119,6 +1519,7 @@ export function Terminal(props: TerminalProps) {
   onCleanup(() => windowHandlers.delete(handlers));
 
   onMount(() => {
+    ensureTerminalLinkCursorStyles();
     const initialXtermTheme = props.theme ? toXtermTheme(props.theme) : undefined;
 
     term = new XTerm({
@@ -1136,13 +1537,14 @@ export function Terminal(props: TerminalProps) {
       minimumContrastRatio: terminalMinContrast(),
       allowProposedApi: true,
       linkHandler: {
+        // 必须开启 allowNonHttpProtocols:否则 xterm OscLinkProvider 会把 Claude Code / Antigravity / rg / ls
+        // 发出的全部 `file:///...` 与 `vscode://file/...` OSC 8 超链接静默丢弃(安全校验统一收敛于 normalizeOscLinkTarget 与 Rust open_external 白名单)。
+        allowNonHttpProtocols: true,
         activate(event, uri) {
-          if (event.metaKey || event.ctrlKey) {
-            const ed = terminalExternalEditor();
-            openExternal(uri, ed !== "reveal" ? { editor: ed } : undefined).catch((err) =>
-              console.warn("[terminal] openExternal failed", err),
-            );
-          }
+          if (!(event.metaKey || event.ctrlKey)) return;
+          const norm = normalizeOscLinkTarget(uri);
+          if (!norm) return;
+          void activateTerminalLink(norm.target, norm.isRelative);
         },
       },
       vtExtensions: {
@@ -1175,7 +1577,7 @@ export function Terminal(props: TerminalProps) {
     // 否则单击不响应,避免误触
     const webLinks = new WebLinksAddon((event, uri) => {
       if (!(event.metaKey || event.ctrlKey)) return;
-      openExternal(uri).catch((err) => console.warn("[terminal] openExternal failed", err));
+      void activateTerminalLink(uri, false);
     });
     term.loadAddon(webLinks);
 
@@ -1237,33 +1639,13 @@ export function Terminal(props: TerminalProps) {
       return true;
     });
 
-    // 文件路径(绝对 / ~ / Windows 盘符 / 相对路径)与跨折行 URL link provider — 要求 Cmd/Ctrl + Click
+    // 文件路径(绝对 / ~ / Windows 盘符 / 相对路径)、file:// 与跨折行 URL link provider — 要求 Cmd/Ctrl + Click
     term.registerLinkProvider({
       provideLinks(bufferLineNumber, callback) {
         if (!term) return callback(undefined);
         const links = scanBufferLineLinks(term, bufferLineNumber, (e, item) => {
           if (!(e.metaKey || e.ctrlKey)) return;
-          void (async () => {
-            const ed = terminalExternalEditor();
-            const isUrl = /^https?:\/\//i.test(item.target);
-            if (isUrl) {
-              await openExternal(item.target);
-              return;
-            }
-            const target =
-              ed === "reveal" || ed === "system"
-                ? item.target.replace(/:\d+(?::\d+)?$/, "")
-                : item.target;
-            let cwd: string | null = null;
-            if (item.isRelative && terminalId !== null) {
-              cwd = await getTerminalCwd(terminalId).catch(() => null);
-            }
-            const opts =
-              cwd !== null || ed !== "reveal"
-                ? { cwd, editor: ed !== "reveal" ? ed : null }
-                : undefined;
-            await openExternal(target, opts);
-          })().catch((err) => console.warn("[terminal] open path failed", err));
+          void activateTerminalLink(item.target, item.isRelative);
         });
         callback(links.length > 0 ? links : undefined);
       },
@@ -1283,6 +1665,11 @@ export function Terminal(props: TerminalProps) {
     //   不存在双发,也不赌第三方 IME 异步 insertText 的落值时序。
     term.attachCustomKeyEventHandler((e) => {
       if (e.type === "keyup" && e.code && suppressedKeyCodes.delete(e.code)) {
+        return false;
+      }
+      // 顶层存在模态对话框时(命令面板/设置/新建任务等),底层隐藏 textarea 绝不截留 Esc 或吞字下发 PTY
+      if (document.querySelector('[role="dialog"][aria-modal="true"]')) {
+        if (e.type === "keydown" && e.code) suppressedKeyCodes.add(e.code);
         return false;
       }
       if (composing || e.isComposing || e.keyCode === 229) {
@@ -1374,6 +1761,11 @@ export function Terminal(props: TerminalProps) {
     // 直送监听挂 hostEl capture(不挂 textarea):见 onHostInputCapture 注释。
     // 附带的好处:renderer 整层重建(repairTick)不触碰 hostEl,监听天然存活。
     hostEl.addEventListener("input", onHostInputCapture, true);
+    hostEl.addEventListener("mousedown", onHostMouseDownCapture, true);
+    hostEl.addEventListener("mouseup", onHostMouseUpCapture, true);
+    hostEl.addEventListener("mousemove", onHostMouseMove);
+    hostEl.addEventListener("mouseleave", onHostMouseLeave);
+    hostEl.addEventListener("wheel", onHostWheel, { passive: true });
     hostEl.addEventListener("mousedown", onHostMouseDown);
     hostEl.addEventListener("mouseup", onHostMouseUp);
 
@@ -1385,7 +1777,11 @@ export function Terminal(props: TerminalProps) {
       setScrolledUp(up);
       if (!up) setHasUnreadBelow(false);
     };
-    onScrollDispose = term.onScroll(() => syncScrollState());
+    const onTermScroll = () => {
+      dismissLinkHint();
+      syncScrollState();
+    };
+    onScrollDispose = term.onScroll(onTermScroll);
     onWriteParsedDispose = term.onWriteParsed(() => syncScrollState());
     onSelectionDispose = term.onSelectionChange(() => {
       if (!terminalCopyOnSelect() || !term) return;
@@ -1414,10 +1810,12 @@ export function Terminal(props: TerminalProps) {
       } catch (e) {
         console.warn("[terminal] pre-spawn tryFit failed", e);
       }
+      const snapKey = props.slotId !== undefined ? `${props.taskId}:${props.slotId}` : null;
       let pendingChunks: Uint8Array[] | null = [];
       const channel = new Channel<number[] | Uint8Array>();
       channel.onmessage = (data: number[] | Uint8Array) => {
         const bytes = data instanceof Uint8Array ? data : Uint8Array.from(data);
+        if (snapKey) markScrollbackDirty(snapKey);
         if (pendingChunks !== null) {
           pendingChunks.push(bytes);
         } else {
@@ -1430,10 +1828,6 @@ export function Terminal(props: TerminalProps) {
         // spawn 新 terminal 关联到该 task(slot 幂等:后端已绑则 attach)
         // 捕获当前实例:new Channel() 等调用会重置 TS 对闭包 let 的 narrowing
         const xt = term;
-        // G5:重启后回放该 task/slot 的旧 scrollback。peek 不消费——等 spawn 返回后再决定:
-        // 全新 PTY 先写本地快照再 flush 缓冲 chunk;attach 命中则跳过本地快照直接 flush ring 回放。
-        const snapKey = props.slotId !== undefined ? `${props.taskId}:${props.slotId}` : null;
-        const restored = snapKey ? peekScrollback(snapKey) : null;
         let initialCwd: string | null = null;
         if (props.resolveInitialCwd) {
           try {
@@ -1461,14 +1855,21 @@ export function Terminal(props: TerminalProps) {
           teardownPty();
           return;
         }
-        if (sinkId === null && restored && snapKey) {
-          // 真·全新 spawn 且本组件存活:本地快照在 PTY 首包之前写入,然后消费
-          xt.write(restored);
-          xt.write(RESTORE_SEPARATOR);
-          commitScrollback(snapKey);
+        if (snapKey) {
+          if (r.created !== false) {
+            // 仅在全新创建底层 PTY(冷启动或进程退出后重建)时回放一次持久化快照;
+            // 若是附着已存活 PTY(r.created === false,如浮窗先拉起或后台无头 Worker),
+            // 后端 attach_sink 已回放内存 256KB ring,直接消费 saved 避免重复打印历史分隔线。
+            const restored = peekScrollback(snapKey);
+            if (restored) {
+              commitScrollback(snapKey);
+              xt.write(restored);
+              xt.write(RESTORE_SEPARATOR);
+            }
+          } else {
+            commitScrollback(snapKey);
+          }
         }
-        // sinkId !== null(attach 到已存活 PTY):跳过本地快照、不调用 xt.reset(),
-        // 后端 scrollback ring 回放已在 pendingChunks 或紧随其后到达。
         const queued = pendingChunks;
         pendingChunks = null;
         if (queued) {
@@ -1478,17 +1879,15 @@ export function Terminal(props: TerminalProps) {
         // 且 onCleanup 可能把 term 置 null;用 const 捕获既类型安全又锁定当前实例。
         const xterm = term;
         setHostAttrs(terminalId);
-        props.onReady?.(terminalId);
-
-        // 注册到 focus registry, picker / dialog 关闭后能让 xterm 拿回焦点.
-        //   仅赋值给同步声明的 unregisterFocus;注销由组件级 onCleanup 调用
-        //   (在异步上下文里调 onCleanup owner 已丢失,会被静默忽略)。
+        // 必须在触发 props.onReady 之前注册 focus 回调,确保上层在 onReady 或切任务 effect 中
+        // 调用 focusTerminal(terminalId) 时能立即把光标落入终端输入框。
         unregisterFocus = registerTerminalFocus(terminalId, () => {
           term?.focus();
         });
+        props.onReady?.(terminalId);
 
-        // G5:注册 scrollback 序列化(仅 task 终端 + 主 spawn 视图;attach 副本不重复存)。
-        if (sinkId === null && props.slotId !== undefined) {
+        // G5:注册 scrollback 序列化(仅主窗口下的 slot 终端;浮窗独立窗口不启用 startScrollbackAutosave)。
+        if (props.slotId !== undefined) {
           unregisterSnapshot = registerScrollbackSnapshot(
             `${props.taskId}:${props.slotId}`,
             () => serialize?.serialize({ scrollback: 1000 }) ?? "",
@@ -1551,6 +1950,8 @@ export function Terminal(props: TerminalProps) {
 
         // 粘贴图片/文本 — 双入口 window 级 capture(键盘 + 右键菜单)
         window.addEventListener("keydown", onWinKeydown, true);
+        window.addEventListener("keyup", onWinKeyup, true);
+        window.addEventListener("blur", onWinBlur);
         window.addEventListener("paste", onWinPaste, true);
         // 拦截 WKWebView 默认右键(Cut/Copy/Paste/Spelling/AutoFill…),
         // 改用自定义 i18n ContextMenu(仅终端区生效)
@@ -1593,11 +1994,10 @@ export function Terminal(props: TerminalProps) {
             continue;
           }
           isVisible = true;
-          // 变可见:挂 WebGL + fit + 反污染(尺寸不一致则清屏重绘)+ 重同步滚动区,详见 onBecameVisible。
-          requestAnimationFrame(() => {
-            void onBecameVisible();
-          });
-          // 首帧 hostEl 可能 0 高度致 syncScrollArea 读到错尺寸,稍后再校正一次兜底。
+          // IntersectionObserver 在浏览器 Style & Layout 之后、Paint 之前触发:
+          // 同步立即挂载 WebGL + fit + 校准滚动,避免延后一帧 rAF 先画出慢速 DOM 回退层再二次重绘闪烁。
+          void onBecameVisible();
+          // 首帧若外层 flex/grid 尚未彻底落稳,稍后再兜底校正一次滚动条缓存。
           setTimeout(() => {
             if (disposed) return;
             requestAnimationFrame(resyncScroll);
@@ -1681,6 +2081,7 @@ export function Terminal(props: TerminalProps) {
     // 卸载守卫:让仍在排队/await 中的异步 spawn 续体知道组件已销毁,
     // 续体会自行 teardownPty 并跳过 window 监听器注册。
     disposed = true;
+    props.onUnmount?.(terminalId);
     if (fitRetryTimer !== null) {
       clearTimeout(fitRetryTimer);
       fitRetryTimer = null;
@@ -1693,6 +2094,7 @@ export function Terminal(props: TerminalProps) {
       clearTimeout(promptFlashTimer);
       promptFlashTimer = null;
     }
+    clearLinkHintTimers();
     onDataDispose?.dispose();
     onResizeDispose?.dispose();
     onScrollDispose?.dispose();
@@ -1709,11 +2111,18 @@ export function Terminal(props: TerminalProps) {
     unregisterFocus?.();
     unregisterSnapshot?.();
     window.removeEventListener("keydown", onWinKeydown, true);
+    window.removeEventListener("keyup", onWinKeyup, true);
+    window.removeEventListener("blur", onWinBlur);
     window.removeEventListener("paste", onWinPaste, true);
     window.removeEventListener("focus", onWinFocus);
     hostEl?.removeEventListener("contextmenu", onHostContextMenu);
     hostEl?.removeEventListener("copy", onHostCopy, true);
     hostEl?.removeEventListener("focusin", reconcileSize);
+    hostEl?.removeEventListener("mousedown", onHostMouseDownCapture, true);
+    hostEl?.removeEventListener("mouseup", onHostMouseUpCapture, true);
+    hostEl?.removeEventListener("mousemove", onHostMouseMove);
+    hostEl?.removeEventListener("mouseleave", onHostMouseLeave);
+    hostEl?.removeEventListener("wheel", onHostWheel);
     hostEl?.removeEventListener("mousedown", onHostMouseDown);
     hostEl?.removeEventListener("mouseup", onHostMouseUp);
     term?.textarea?.removeEventListener("compositionstart", onCompositionStart);
@@ -1872,29 +2281,105 @@ export function Terminal(props: TerminalProps) {
           </Show>
           <button
             type="button"
+            class="vt-icon-btn"
             title={t("terminal.search.prev")}
             onClick={findPrev}
-            style={searchBtnStyle()}
+            style={{ padding: "3px" }}
           >
-            ↑
+            <ChevronUp size={13.5} strokeWidth={1.65} />
           </button>
           <button
             type="button"
+            class="vt-icon-btn"
             title={t("terminal.search.next")}
             onClick={findNext}
-            style={searchBtnStyle()}
+            style={{ padding: "3px" }}
           >
-            ↓
+            <ChevronDown size={13.5} strokeWidth={1.65} />
           </button>
           <button
             type="button"
+            class="vt-icon-btn"
             title={t("terminal.search.close")}
             onClick={closeSearch}
-            style={searchBtnStyle()}
+            style={{ padding: "3px" }}
           >
-            ×
+            <X size={13.5} strokeWidth={1.65} />
           </button>
         </div>
+      </Show>
+
+      {/* 链接悬停 / 普通单击浮动打开胶囊:既可单手直接点「打开 ↗」,也清晰提示 ⌘/Ctrl+单击 */}
+      <Show when={linkHint()} keyed>
+        {(hint) => (
+          <div
+            data-testid="terminal-link-hint"
+            onMouseEnter={() => {
+              linkHintHovered = true;
+              if (linkHintHideTimer !== null) {
+                clearTimeout(linkHintHideTimer);
+                linkHintHideTimer = null;
+              }
+            }}
+            onMouseLeave={() => {
+              linkHintHovered = false;
+              if (linkHintHideTimer !== null) clearTimeout(linkHintHideTimer);
+              linkHintHideTimer = setTimeout(() => {
+                linkHintHideTimer = null;
+                if (!linkHintHovered) setLinkHint(null);
+              }, 150);
+            }}
+            onMouseDown={(e) => e.stopPropagation()}
+            style={{
+              position: "absolute",
+              left: `${hint.leftPx}px`,
+              top: `${hint.topPx}px`,
+              display: "inline-flex",
+              "align-items": "center",
+              gap: "6px",
+              padding: "2px 7px",
+              background: "var(--color-surface)",
+              border: "1px solid var(--color-border)",
+              "border-radius": "5px",
+              "box-shadow": "0 4px 12px rgba(0,0,0,0.4)",
+              "font-size": "11px",
+              "line-height": "16px",
+              color: "var(--color-text-2)",
+              "user-select": "none",
+              "z-index": 6,
+            }}
+          >
+            <button
+              type="button"
+              data-testid="terminal-link-hint-open"
+              title={hint.target}
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                dismissLinkHint();
+                void activateTerminalLink(hint.target, hint.isRelative);
+                requestAnimationFrame(() => term?.focus());
+              }}
+              style={{
+                background: "transparent",
+                border: "none",
+                padding: "0",
+                margin: "0",
+                color: "var(--color-accent)",
+                "font-size": "11px",
+                "font-weight": 600,
+                cursor: "pointer",
+                "white-space": "nowrap",
+              }}
+            >
+              {t("terminal.link.open")} ↗
+            </button>
+            <span style={{ opacity: "0.45" }}>·</span>
+            <span style={{ "white-space": "nowrap" }}>
+              {isMacPlatform() ? t("terminal.link.cmd_click") : t("terminal.link.ctrl_click")}
+            </span>
+          </div>
+        )}
       </Show>
 
       {/* OSC 133 命令跳转视觉定位高亮条 */}

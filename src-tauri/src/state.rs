@@ -18,7 +18,7 @@ pub(crate) struct AppState {
     /// 每个 terminal 的 StatusDetector handle. agent 嗅探层用它在识别到
     /// agent_kind 后开启 stall 检测; close_terminal 时清理.
     pub(crate) status_detectors: crate::bridge::DetectorMap,
-    /// 零侵入跨任务 AI 沟通桥接句柄(127.0.0.1 随机端口 + 随机 Bearer Token + CLI 包装器路径)。
+    /// 跨任务 AI 沟通与工头军团桥接句柄(127.0.0.1 随机端口 + 随机 Bearer Token + CLI 包装器目录)。
     pub(crate) bridge: Option<Arc<crate::bridge::BridgeHandle>>,
     /// 通知点击聚焦:tauri-plugin-notification 2.x 桌面无 click callback,
     /// 用"最近通知 + 时间戳"近似 — notify 后写入此字段,window focused 事件触发时
@@ -58,19 +58,53 @@ pub(crate) const AGENT_COMPLETED_COOLDOWN: std::time::Duration = std::time::Dura
 /// 同时把"早已静默等输入 / 在别处跑"的终端干净排除。
 pub(crate) const AGENT_COMPLETION_OUTPUT_WINDOW_MS: u128 = 8_000;
 
+/// 为 `TaskDto` 列表补齐运行期非持久化字段(`last_output` 与军团子任务 `worker_phase`)。
+pub(crate) fn enrich_task_dtos(
+    state: &AppState,
+    list: &mut [vibeterm_ipc::TaskDto],
+    include_last_output: bool,
+) {
+    for dto in list.iter_mut() {
+        if include_last_output && !dto.terminal_ids.is_empty() {
+            dto.last_output = state.terminals.most_recent_tail(&dto.terminal_ids);
+        }
+        if let Some(ref br) = state.bridge {
+            dto.worker_phase = br.fleet.worker_phase(dto.id).map(Into::into);
+        }
+    }
+}
+
 // ---- helpers ----
 pub(crate) fn emit_tasks_changed(app: &AppHandle, tasks: &TaskRegistry) {
     let Ok(mut list) = tasks.list() else { return };
-    // 注入 last_output(终端末行,Prowl 风格状态行)。
-    // 分屏时遍历所有 terminal,挑 last_update_ms 最大的那个 — 即"最近有输出"的那块屏。
+    // 注入 last_output(终端末行)与受管军团子任务 worker_phase。
     if let Some(state) = app.try_state::<AppState>() {
-        for dto in &mut list {
-            if !dto.terminal_ids.is_empty() {
-                dto.last_output = state.terminals.most_recent_tail(&dto.terminal_ids);
-            }
-        }
+        enrich_task_dtos(&state, &mut list, true);
     }
     let _ = app.emit("tasks_changed", &list);
+}
+
+/// 尾沿合并节流的 `tasks_changed` 广播(60ms 合并窗口):
+/// 供高频后台/PTY 状态流(`StatusSink`、`status-tick`、`tail-poll`、`agent-poll`、`worktree-poll`)调用,
+/// 避免 50~100 个并发 Agent 同时输出/翻转状态时每秒向 WebView 序列化数十次全量 `Vec<TaskDto>`。
+/// 用户显式 IPC 操作(`create_task`/`close_task`/`rename_task` 等)仍直接调 `emit_tasks_changed` 保持 0ms 响应。
+pub(crate) fn emit_tasks_changed_coalesced(app: &AppHandle) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static PENDING: AtomicBool = AtomicBool::new(false);
+    if PENDING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        let app_clone = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            // 在读取最新列表前先复位标志:若读取期间又有并发变更,下一次调用会重新排期一轮尾沿刷新,绝不漏最后一次状态。
+            PENDING.store(false, Ordering::Release);
+            if let Some(state) = app_clone.try_state::<AppState>() {
+                emit_tasks_changed(&app_clone, &state.tasks);
+            }
+        });
+    }
 }
 
 /// 解析浮窗 label(`"floating-{task_id}"`)中的 task_id。非此格式返回 None。

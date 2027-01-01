@@ -42,6 +42,9 @@ pub struct TaskSnapshot {
     /// 旧文件默认 false (不静音).
     #[serde(default)]
     pub notify_muted: bool,
+    /// 父工头任务 ID(None = 顶层任务; Some(pid) = 由 `vibeterm spawn` 派生的子任务,旧文件缺省为 None)。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_task_id: Option<TaskId>,
 }
 
 fn default_split_tree() -> SplitNode {

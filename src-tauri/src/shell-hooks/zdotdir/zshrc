@@ -52,15 +52,21 @@ if [[ "$VIBETERM_INJECTION" == "1" ]]; then
 fi
 
 # ---- OSC 133 集成(由 vibeterm-status 嗅探) ----
-# 133;D 上一条命令结束 + 退出码; 133;A prompt 开始(等待输入); 133;C 命令开始执行
+# 133;D 上一条命令结束 + 退出码(仅在 preexec 触发过真实命令后发射,避免首提示符伪完成);
+# 133;A prompt 开始(等待输入); 133;C 命令开始执行
 # 置于 precmd_functions 队首并在末尾 return $exit_code,既不丢失上一条命令的 $?,也不破坏后续 hook 的 $?。
+typeset -gi __vibeterm_cmd_running=0
 __vibeterm_precmd() {
 	local exit_code=$?
-	builtin printf '\e]133;D;%d\e\\' "$exit_code"
+	if (( __vibeterm_cmd_running )); then
+		__vibeterm_cmd_running=0
+		builtin printf '\e]133;D;%d\e\\' "$exit_code"
+	fi
 	builtin printf '\e]133;A\e\\'
 	builtin return "$exit_code"
 }
 __vibeterm_preexec() {
+	__vibeterm_cmd_running=1
 	builtin printf '\e]133;C\e\\'
 }
 # OSC 7 — 上报当前工作目录(纯 zsh 按字节做 RFC 3986 百分号编码,兼容空格/特殊字符/CJK)
@@ -92,7 +98,7 @@ __vibeterm_chpwd  # 首次 cwd 上报
 # 若启用了跨任务桥接(`VIBETERM_BIN_DIR`),确保内置 `vibeterm` CLI 目录始终留在 PATH 首位,
 # 防止 `/etc/zprofile` 的 `path_helper` 或用户 `.zshrc` 中硬编码 `export PATH=...` 覆盖掉它。
 if [[ -n "${VIBETERM_BIN_DIR:-}" && -d "$VIBETERM_BIN_DIR" ]]; then
-	path=("$VIBETERM_BIN_DIR" ${path:#$VIBETERM_BIN_DIR})
+	path=("$VIBETERM_BIN_DIR" ${path:#"$VIBETERM_BIN_DIR"})
 	export PATH
 fi
 

@@ -1,10 +1,10 @@
-//! 零侵入跨任务 AI 沟通桥接(`vibeterm` 内置 CLI + 本机回环鉴权 RPC)
+//! 跨任务 AI 沟通与工头军团控制面桥接(`vibeterm` 内置 CLI + 本机回环鉴权 RPC)
 //!
-//! 设计要点(严守 CLAUDE.md 红线):
-//! 1. **100% 零侵入**:绝不修改 `~/.claude`、`~/.codex` 或用户 shell dotfiles;平时 0 Prompt 注入、0 Token 占用。
-//! 2. **自然语言自发现**:仅在子进程内存环境变量注入 `VIBETERM_TASK_NAME` / `VIBETERM_CLI_HINT` 并将内置 `vibeterm`
-//!    包装脚本目录加入子进程 `PATH`。用户对窗口 A 的 AI 说「你去和 B(标题)窗口沟通」时,AI 探测环境变量即可通过
-//!    `vibeterm list` / `vibeterm ask "B" "..."` 自动寻址、自动排队上屏并等回纯净回复。
+//! 设计要点:
+//! 1. **渐进式全局 Skill 发现**:由 [`crate::skill_sync`] 托管精炼全局 `vibeterm/SKILL.md`(~35 tokens 渐进披露,
+//!    绝不污染用户业务 Git 仓库或 shell dotfiles,关闭开关即自动卸载干净);子进程仅注入连接凭据与 `PATH`。
+//! 2. **跨任务对等沟通与工头军团编排**:统一承载 `list / whoami / ask / send / read / wait / diff` 对等联调,
+//!    以及 `spawn / inbox / report / verify / set-status / cleanup` 工头 → 子 Worker 军团生命周期。
 //! 3. **安全护栏**:
 //!    - 仅绑定本机 `127.0.0.1:0` 随机端口 + 256-bit 随机 Bearer Token 恒定时间校验(仅本实例衍生的终端子进程可调);
 //!    - CLI 客户端强制校验目标地址 `ip().is_loopback()`,杜绝环境变量篡改触发任何外网连接;
@@ -33,24 +33,20 @@ const ROUND_RESET_IDLE: Duration = Duration::from_secs(600);
 /// 单行直投的最大字符数;超出或含换行时自动落盘到 `<bridge_dir>/messages/*.md` 并单行引用路径,
 /// 避免撑爆目标 TUI 输入框或因内嵌换行提前触发提交。
 const INLINE_MSG_MAX_CHARS: usize = 600;
-/// 临时跨任务消息文件保留上限(FIFO 淘汰)。
-const BRIDGE_MSG_MAX_FILES: usize = 64;
+/// 临时跨任务消息文件保留上限(FIFO 淘汰;容纳 100+ 并发军团长消息派发而不提前驱逐未读文件)。
+const BRIDGE_MSG_MAX_FILES: usize = 512;
 /// 单条 RPC 请求最大字节数(256KB)。
 const MAX_REQ_LINE_BYTES: usize = 256 * 1024;
 /// 默认 `--wait` 超时时间(秒)。
 const DEFAULT_WAIT_TIMEOUT_SECS: u64 = 300;
 /// `--wait` 允许的最大超时时间(秒)。
 const MAX_WAIT_TIMEOUT_SECS: u64 = 1800;
+/// 本机回环 RPC 服务端最大并发连接数(防本机异常脚本洪泛连接耗尽运行时资源)。
+const BRIDGE_MAX_CONCURRENT_CONNS: usize = 128;
 
 /// 内部 CLI 包装脚本传入的哨兵参数:确保即使裸敲 `vibeterm` 或拼错子命令也走纯 CLI 模式,
 /// 绝不误触发 `tauri_plugin_single_instance` 抢主窗口焦点。
 pub(crate) const CLI_SENTINEL_FLAG: &str = "--__vt-cli";
-
-/// 注入到终端子进程内存环境变量 `VIBETERM_AI_PROTOCOL` 的单行自描述跨任务沟通协议:
-/// - **严格单行(无 `\n`)**:保证 AI 执行 `env | grep -iE 'vibe|term'` 时一行完整输出、不被 grep 截断后半段,省掉额外一次 `vibeterm --help` 调用;
-/// - **平时 0 Token 占用**:CLI Agent 不会自动把宿主环境变量塞进系统提示词,仅在用户开口要求跨窗口沟通、AI 主动探测 `env` 时才被读取;
-/// - **内嵌防乒乓约定**:明确告知调用方 `vibeterm ask` 会自动上屏入队并取回回复,无需让目标窗口反向回拨 `vibeterm send`。
-pub(crate) const BRIDGE_AI_PROTOCOL_ENV: &str = "VibeTerm Cross-Task Protocol v1 | 1. Discover windows/tasks: `vibeterm list --json` (match peer by task title, #id, or repo folder; skip is_self=true) | 2. Ask & wait for clean reply: `vibeterm ask \"<title_or_#id>\" \"<concise context & question>\"` (auto-queues onto target screen and returns its reply; target just answers normally—do NOT ask target to call vibeterm back) | 3. Other ops: `vibeterm send \"<target>\" \"<msg>\"` (async), `vibeterm read \"<target>\"`, `vibeterm diff \"<target>\"` | 4. Safety: exit code 3 means target is at a human permission prompt (waiting_input) or hit the 8-round loop guard—stop and report to the user.";
 
 pub(crate) type DetectorMap = Arc<Mutex<HashMap<TerminalId, Arc<Mutex<StatusDetector>>>>>;
 
@@ -133,6 +129,62 @@ enum BridgeOp {
         #[serde(default = "default_wait_timeout")]
         timeout_secs: u64,
     },
+    Spawn {
+        name: String,
+        prompt: String,
+        #[serde(default)]
+        agent: Option<String>,
+        #[serde(default)]
+        worktree: Option<Option<String>>,
+        #[serde(default)]
+        no_worktree: bool,
+        #[serde(default)]
+        base_ref: Option<String>,
+        #[serde(default)]
+        cwd: Option<String>,
+        #[serde(default)]
+        verify_cmd: Option<String>,
+        #[serde(default = "default_max_verify_retries")]
+        max_retries: u32,
+    },
+    Inbox {
+        #[serde(default)]
+        all: bool,
+        #[serde(default)]
+        peek: bool,
+        #[serde(default)]
+        ack_id: Option<u64>,
+        #[serde(default)]
+        ack_all: bool,
+    },
+    Report {
+        #[serde(default)]
+        target: Option<String>,
+        message: String,
+        #[serde(default)]
+        status_pill: Option<String>,
+    },
+    Verify {
+        #[serde(default)]
+        target: Option<String>,
+        command: String,
+        #[serde(default = "default_verify_timeout")]
+        timeout_secs: u64,
+    },
+    SetStatus {
+        #[serde(default)]
+        pill: Option<String>,
+    },
+    Cleanup {
+        #[serde(default)]
+        target: Option<String>,
+        #[serde(default)]
+        done_only: bool,
+        #[serde(default)]
+        delete_branch: bool,
+        #[serde(default)]
+        force: bool,
+    },
 }
 
 fn default_read_lines() -> usize {
@@ -146,6 +198,15 @@ fn default_true() -> bool {
 }
 fn default_wait_timeout() -> u64 {
     DEFAULT_WAIT_TIMEOUT_SECS
+}
+fn default_verify_timeout() -> u64 {
+    crate::fleet::DEFAULT_VERIFY_TIMEOUT_SECS
+}
+fn default_max_verify_retries() -> u32 {
+    crate::fleet::DEFAULT_MAX_VERIFY_RETRIES
+}
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -162,6 +223,16 @@ pub(crate) struct BridgeTaskInfo {
     pub branch: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_task_id: Option<TaskId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_pill: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_phase: Option<crate::fleet::WorkerPhase>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub unread_inbox: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -241,13 +312,22 @@ impl BridgeResponse {
 // Bridge Server State & Lifecycle
 // ============================
 
+pub(crate) type PtySpawnFn =
+    Arc<dyn Fn(TaskId, Option<String>) -> Result<TerminalId, String> + Send + Sync>;
+
 pub(crate) struct BridgeHandle {
     addr: SocketAddr,
-    token: String,
+    master_key: [u8; 32],
     bin_dir: Option<PathBuf>,
-    cli_path: Option<PathBuf>,
     pair_rounds: Mutex<HashMap<(TaskId, TaskId), (u32, Instant)>>,
+    /// 单目标终端异步发送互斥锁:防止多个任务并发向同一目标终端注入消息时发生 PTY 字节流与 `\r` 穿插。
+    send_locks: Mutex<HashMap<TerminalId, Arc<tokio::sync::Mutex<()>>>>,
+    /// 每个终端最近输入时刻与是否存在未提交草稿 `(last_input_at, has_unsubmitted_user_text)`:
+    /// 防止空闲工头唤醒提示打断用户正在输入的未提交文本或紧随回车后的 3s 轮询窗口。
+    terminal_input_state: Mutex<HashMap<TerminalId, (Instant, bool)>>,
     msg_seq: AtomicU64,
+    /// 工头军团编排状态机(并发池队列、外部 Worktree 仓库锁、`--verify` 门禁、结构化持久化 `Inbox`)。
+    pub(crate) fleet: crate::fleet::FleetState,
 }
 
 pub(crate) struct BridgeContext {
@@ -255,10 +335,12 @@ pub(crate) struct BridgeContext {
     pub tasks: Arc<TaskRegistry>,
     pub status_detectors: DetectorMap,
     pub bridge: Arc<BridgeHandle>,
+    pub app_handle: Option<tauri::AppHandle>,
     pub on_tasks_dirty: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub spawn_task_pty: Option<PtySpawnFn>,
 }
 
-fn generate_random_token_hex() -> String {
+fn generate_random_key_bytes() -> [u8; 32] {
     let mut raw = [0u8; 32];
     if getrandom::getrandom(&mut raw).is_err() {
         let mut hasher = blake3::Hasher::new();
@@ -270,12 +352,7 @@ fn generate_random_token_hex() -> String {
         hasher.update(&addr.to_le_bytes());
         raw.copy_from_slice(hasher.finalize().as_bytes());
     }
-    let mut out = String::with_capacity(64);
-    for b in raw {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
+    raw
 }
 
 fn constant_time_eq(a: &str, b: &str) -> bool {
@@ -296,7 +373,7 @@ fn posix_single_quote(s: &str) -> String {
 }
 
 /// 生成内置 `vibeterm` CLI 包装脚本目录(`<bridge_runtime_dir>/bin`),指向当前可执行文件 `--__vt-cli`。
-pub(crate) fn ensure_bridge_cli_wrappers_for(exe_path: &Path) -> Option<(PathBuf, PathBuf)> {
+pub(crate) fn ensure_bridge_cli_wrappers_for(exe_path: &Path) -> Option<PathBuf> {
     let bin_dir = vibeterm_config::bridge_runtime_dir().ok()?.join("bin");
     std::fs::create_dir_all(&bin_dir).ok()?;
     let exe_clean = vibeterm_config::strip_verbatim_drive(&exe_path.to_string_lossy());
@@ -327,13 +404,9 @@ pub(crate) fn ensure_bridge_cli_wrappers_for(exe_path: &Path) -> Option<(PathBuf
         if std::fs::read(&cmd_path).ok().as_deref() != Some(cmd_content.as_bytes()) {
             vibeterm_config::atomic_write(&cmd_path, cmd_content.as_bytes()).ok()?;
         }
-        return Some((bin_dir, cmd_path));
     }
 
-    #[cfg(not(windows))]
-    {
-        Some((bin_dir, sh_path))
-    }
+    Some(bin_dir)
 }
 
 impl BridgeHandle {
@@ -343,19 +416,19 @@ impl BridgeHandle {
         let std_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         std_listener.set_nonblocking(true)?;
         let addr = std_listener.local_addr()?;
-        let token = generate_random_token_hex();
-        let (bin_dir, cli_path) = std::env::current_exe()
+        let master_key = generate_random_key_bytes();
+        let bin_dir = std::env::current_exe()
             .ok()
-            .and_then(|exe| ensure_bridge_cli_wrappers_for(&exe))
-            .map(|(b, c)| (Some(b), Some(c)))
-            .unwrap_or((None, None));
+            .and_then(|exe| ensure_bridge_cli_wrappers_for(&exe));
         let handle = Arc::new(Self {
             addr,
-            token,
+            master_key,
             bin_dir,
-            cli_path,
             pair_rounds: Mutex::new(HashMap::new()),
+            send_locks: Mutex::new(HashMap::new()),
+            terminal_input_state: Mutex::new(HashMap::new()),
             msg_seq: AtomicU64::new(1),
+            fleet: crate::fleet::FleetState::new(),
         });
         Ok((handle, std_listener))
     }
@@ -364,16 +437,110 @@ impl BridgeHandle {
         self.addr
     }
 
-    pub(crate) fn token(&self) -> &str {
-        &self.token
+    /// 签发绑定调用方 `(task_id, slot_id)` 作用域的不可伪造令牌(`vt1.<tid>.<sid>.<blake3_keyed_hex>`)。
+    /// 服务端鉴权后仅从令牌提取调用方身份,彻底杜绝子 Worker 篡改 `VIBETERM_TASK_ID` 冒充父工头越权。
+    pub(crate) fn token_for_scope(&self, task_id: Option<TaskId>, slot_id: Option<u32>) -> String {
+        let t_part = task_id
+            .map(|t| t.to_string())
+            .unwrap_or_else(|| "none".into());
+        let s_part = slot_id
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "none".into());
+        let payload = format!("vibeterm-bridge-v1:{t_part}:{s_part}");
+        let mac = blake3::keyed_hash(&self.master_key, payload.as_bytes()).to_hex();
+        format!("vt1.{t_part}.{s_part}.{mac}")
+    }
+
+    /// 恒定时间校验作用域令牌并返回已认证的 `(caller_task_id, caller_slot_id)`。
+    pub(crate) fn verify_scoped_token(&self, token: &str) -> Option<(Option<TaskId>, Option<u32>)> {
+        let mut it = token.split('.');
+        let ver = it.next()?;
+        let t_part = it.next()?;
+        let s_part = it.next()?;
+        let mac = it.next()?;
+        if ver != "vt1" || it.next().is_some() {
+            return None;
+        }
+        let task_id = if t_part == "none" {
+            None
+        } else {
+            Some(t_part.parse::<TaskId>().ok()?)
+        };
+        let slot_id = if s_part == "none" {
+            None
+        } else {
+            Some(s_part.parse::<u32>().ok()?)
+        };
+        let payload = format!("vibeterm-bridge-v1:{t_part}:{s_part}");
+        let expected = blake3::keyed_hash(&self.master_key, payload.as_bytes()).to_hex();
+        if !constant_time_eq(mac, expected.as_str()) {
+            return None;
+        }
+        Some((task_id, slot_id))
     }
 
     pub(crate) fn bin_dir(&self) -> Option<&Path> {
         self.bin_dir.as_deref()
     }
 
-    pub(crate) fn cli_path(&self) -> Option<&Path> {
-        self.cli_path.as_deref()
+    /// 记录人工在终端的键入:重置跨任务连续轮数,并更新未提交草稿标记。
+    pub(crate) fn record_user_input(&self, tasks: &TaskRegistry, term_id: TerminalId, data: &[u8]) {
+        self.reset_rounds_for_terminal(tasks, term_id);
+        let finishes_or_clears = data
+            .iter()
+            .any(|&b| matches!(b, b'\r' | b'\n' | 0x03 | 0x15));
+        let mut map = self
+            .terminal_input_state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if map.len() > 256 {
+            let now = Instant::now();
+            map.retain(|_, (t, _)| now.duration_since(*t) < Duration::from_secs(600));
+        }
+        map.insert(term_id, (Instant::now(), !finishes_or_clears));
+    }
+
+    /// 记录宿主桥接向目标终端的注入时刻,防止紧随其后的巡检在 3s 窗口内重复唤醒。
+    pub(crate) fn record_bridge_input(&self, term_id: TerminalId, submitted: bool) {
+        let mut map = self
+            .terminal_input_state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        map.insert(term_id, (Instant::now(), !submitted));
+    }
+
+    /// 判断终端是否已安静且不存在人工未提交草稿(供工头空闲唤醒使用)。
+    pub(crate) fn terminal_quiet_for_nudge(
+        &self,
+        term_id: TerminalId,
+        min_quiet: Duration,
+    ) -> bool {
+        let map = self
+            .terminal_input_state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some(&(last_at, has_unsubmitted)) = map.get(&term_id) else {
+            return true;
+        };
+        let elapsed = last_at.elapsed();
+        if elapsed < min_quiet {
+            return false;
+        }
+        if has_unsubmitted && elapsed < Duration::from_secs(120) {
+            return false;
+        }
+        true
+    }
+
+    /// 获取特定目标终端的异步发送锁(保证 `[text_payload -> submit_delay -> \r]` 原子串行化)。
+    pub(crate) fn terminal_send_lock(&self, term_id: TerminalId) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.send_locks.lock().unwrap_or_else(|p| p.into_inner());
+        if map.len() > 256 {
+            map.retain(|_, arc| Arc::strong_count(arc) > 1);
+        }
+        map.entry(term_id)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     /// 人工在终端键入时重置与该任务相关的所有跨任务连续对话轮次计数。
@@ -409,7 +576,7 @@ impl BridgeHandle {
         Ok(())
     }
 
-    fn next_marker(&self) -> String {
+    pub(crate) fn next_marker(&self) -> String {
         let seq = self.msg_seq.fetch_add(1, Ordering::Relaxed);
         let millis = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -425,6 +592,7 @@ pub(crate) fn start_bridge_server(
     ctx: Arc<BridgeContext>,
 ) -> std::io::Result<tokio::task::JoinHandle<()>> {
     let listener = tokio::net::TcpListener::from_std(std_listener)?;
+    let conn_sem = Arc::new(tokio::sync::Semaphore::new(BRIDGE_MAX_CONCURRENT_CONNS));
     Ok(tokio::spawn(async move {
         loop {
             let Ok((stream, peer)) = listener.accept().await else {
@@ -434,8 +602,13 @@ pub(crate) fn start_bridge_server(
             if !peer.ip().is_loopback() {
                 continue;
             }
+            let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                drop(stream);
+                continue;
+            };
             let ctx_clone = ctx.clone();
             tokio::spawn(async move {
+                let _permit = permit;
                 let _ = handle_connection(stream, ctx_clone).await;
             });
         }
@@ -506,10 +679,10 @@ async fn handle_connection(
 // Server Request Dispatch
 // ============================
 
-async fn dispatch_request(req: BridgeRequest, ctx: &BridgeContext) -> BridgeResponse {
-    if !constant_time_eq(&req.token, ctx.bridge.token()) {
+async fn dispatch_request(req: BridgeRequest, ctx: &Arc<BridgeContext>) -> BridgeResponse {
+    let Some((scoped_task_id, scoped_slot_id)) = ctx.bridge.verify_scoped_token(&req.token) else {
         return BridgeResponse::err(1, "unauthorized: invalid VibeTerm bridge token");
-    }
+    };
     if !agent_bridge_enabled() {
         return BridgeResponse::err(
             1,
@@ -517,7 +690,9 @@ async fn dispatch_request(req: BridgeRequest, ctx: &BridgeContext) -> BridgeResp
         );
     }
 
-    let caller_task_id = resolve_caller_task_id(ctx, req.caller_task_id, req.caller_slot_id);
+    // 仅从服务端已鉴权的 scoped token 解析调用方身份,忽略客户端自报的 caller_task_id / caller_slot_id。
+    let _ = (req.caller_task_id, req.caller_slot_id);
+    let caller_task_id = resolve_caller_task_id(ctx, scoped_task_id, scoped_slot_id);
 
     match req.op {
         BridgeOp::List => {
@@ -577,6 +752,112 @@ async fn dispatch_request(req: BridgeRequest, ctx: &BridgeContext) -> BridgeResp
             Ok(payload) => BridgeResponse::ok(payload),
             Err((code, msg)) => BridgeResponse::err(code, msg),
         },
+        BridgeOp::Spawn {
+            name,
+            prompt,
+            agent,
+            worktree,
+            no_worktree,
+            base_ref,
+            cwd,
+            verify_cmd,
+            max_retries,
+        } => {
+            let spec = crate::fleet::SpawnSpec {
+                name,
+                prompt,
+                agent,
+                worktree,
+                no_worktree,
+                base_ref,
+                cwd,
+                verify_cmd,
+                max_retries,
+            };
+            match crate::fleet::handle_spawn(ctx, caller_task_id, scoped_slot_id, spec).await {
+                Ok(payload) => BridgeResponse::ok(payload),
+                Err((code, msg)) => BridgeResponse::err(code, msg),
+            }
+        }
+        BridgeOp::Inbox {
+            all,
+            peek,
+            ack_id,
+            ack_all,
+        } => {
+            match crate::fleet::handle_inbox(ctx, caller_task_id, all, peek, ack_id, ack_all).await
+            {
+                Ok(payload) => BridgeResponse::ok(payload),
+                Err((code, msg)) => BridgeResponse::err(code, msg),
+            }
+        }
+        BridgeOp::Report {
+            target,
+            message,
+            status_pill,
+        } => {
+            match crate::fleet::handle_report(
+                ctx,
+                caller_task_id,
+                target.as_deref(),
+                &message,
+                status_pill.as_deref(),
+            )
+            .await
+            {
+                Ok(payload) => BridgeResponse::ok(payload),
+                Err((code, msg)) => BridgeResponse::err(code, msg),
+            }
+        }
+        BridgeOp::Verify {
+            target,
+            command,
+            timeout_secs,
+        } => {
+            match crate::fleet::handle_verify(
+                ctx,
+                caller_task_id,
+                target.as_deref(),
+                &command,
+                timeout_secs,
+            )
+            .await
+            {
+                Ok(payload) => BridgeResponse {
+                    ok: true,
+                    exit_code: if payload.passed { 0 } else { 4 },
+                    error: None,
+                    data: serde_json::to_value(payload).ok(),
+                },
+                Err((code, msg)) => BridgeResponse::err(code, msg),
+            }
+        }
+        BridgeOp::SetStatus { pill } => {
+            match crate::fleet::handle_set_status(ctx, caller_task_id, pill) {
+                Ok(payload) => BridgeResponse::ok(payload),
+                Err((code, msg)) => BridgeResponse::err(code, msg),
+            }
+        }
+        BridgeOp::Cleanup {
+            target,
+            done_only,
+            delete_branch,
+            force,
+        } => {
+            match crate::fleet::handle_cleanup(
+                ctx,
+                caller_task_id,
+                target.as_deref(),
+                done_only,
+                delete_branch,
+                force,
+            )
+            .await
+            {
+                Ok(payload) => BridgeResponse::ok(payload),
+                Err((code, msg)) => BridgeResponse::err(code, msg),
+            }
+        }
     }
 }
 
@@ -596,7 +877,7 @@ fn resolve_caller_task_id(
 }
 
 /// 选择任务内的主交互终端:优先挑选已识别出 AI Agent 的分屏终端,否则回退 `terminal_ids[0]`。
-fn pick_target_terminal(
+pub(crate) fn pick_target_terminal(
     ctx: &BridgeContext,
     dto: &TaskDto,
     procs_fallback: Option<&vibeterm_status::ProcessTable>,
@@ -625,7 +906,7 @@ fn pick_target_terminal(
     Some((dto.terminal_ids[0], dto.agent_kind.clone()))
 }
 
-fn live_cwd_for_task(
+pub(crate) fn live_cwd_for_task(
     ctx: &BridgeContext,
     dto: &TaskDto,
     primary_tid: Option<TerminalId>,
@@ -637,85 +918,182 @@ fn live_cwd_for_task(
         .or_else(|| dto.cwd.clone())
 }
 
-fn live_terminal_status(ctx: &BridgeContext, tid: TerminalId, fallback: TaskStatus) -> TaskStatus {
+/// 短锁推进 `StatusDetector::tick()` 并在释放锁后把状态边沿同步写回 `TaskRegistry`。
+/// 杜绝直接丢弃 `tick()` 返回值导致 Running->Idle 跃迁丢失或持锁重入回调。
+pub(crate) fn tick_and_sync_detector(
+    ctx: &BridgeContext,
+    tid: TerminalId,
+    fallback: TaskStatus,
+) -> (TaskStatus, bool, u128) {
     let det = ctx
         .status_detectors
         .lock()
         .ok()
         .and_then(|m| m.get(&tid).cloned());
-    if let Some(d) = det {
-        if let Ok(mut guard) = d.lock() {
-            let _ = guard.tick();
-            return guard.current();
+    let Some(d) = det else {
+        return (fallback, false, 0);
+    };
+    let (ticked, cur, by_osc, ep, since_ms) = match d.lock() {
+        Ok(mut g) => {
+            let t = g.tick();
+            (
+                t,
+                g.current(),
+                g.idle_by_osc(),
+                g.epoch(),
+                g.since_last_chunk_ms(),
+            )
+        }
+        Err(_) => return (fallback, false, 0),
+    };
+    if let Some(new_s) = ticked {
+        if ctx
+            .tasks
+            .update_terminal_status_with_epoch(tid, new_s, by_osc, ep)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            if let Some(cb) = &ctx.on_tasks_dirty {
+                cb();
+            }
         }
     }
-    fallback
+    (cur, by_osc, since_ms)
 }
 
-async fn collect_task_infos(
+pub(crate) fn live_terminal_status(
+    ctx: &BridgeContext,
+    tid: TerminalId,
+    fallback: TaskStatus,
+) -> TaskStatus {
+    tick_and_sync_detector(ctx, tid, fallback).0
+}
+
+/// 纯 Rust 零子进程读取 `dir` 所属 Git 工作树的当前分支名(支持常规 `.git/HEAD` 与 linked worktree `.git` gitdir 文件)。
+/// 消除 `collect_task_infos` 在 100 并发任务下每次 CLI 请求串行拉起 100 次 `git status` 子进程的秒级延迟。
+pub(crate) fn read_git_head_branch_fast(dir: &Path) -> Option<String> {
+    for anc in dir.ancestors().take(12) {
+        let dot_git = anc.join(".git");
+        let Ok(meta) = std::fs::symlink_metadata(&dot_git) else {
+            continue;
+        };
+        let head_path = if meta.file_type().is_dir() {
+            dot_git.join("HEAD")
+        } else if meta.file_type().is_file() && meta.len() <= 2048 {
+            let raw = std::fs::read_to_string(&dot_git).ok()?;
+            let gitdir_str = raw
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("gitdir:"))?
+                .trim();
+            let gitdir_path = Path::new(gitdir_str);
+            let resolved = if gitdir_path.is_absolute() {
+                gitdir_path.to_path_buf()
+            } else {
+                anc.join(gitdir_path)
+            };
+            resolved.join("HEAD")
+        } else {
+            return None;
+        };
+        let Ok(hmeta) = std::fs::symlink_metadata(&head_path) else {
+            return None;
+        };
+        if !hmeta.file_type().is_file() || hmeta.len() > 1024 {
+            return None;
+        }
+        let head_raw = std::fs::read_to_string(&head_path).ok()?;
+        let first = head_raw.lines().next()?.trim();
+        return first
+            .strip_prefix("ref: refs/heads/")
+            .map(|b| b.trim().to_string())
+            .filter(|b| !b.is_empty());
+    }
+    None
+}
+
+pub(crate) async fn collect_task_infos(
     ctx: &BridgeContext,
     caller_task_id: Option<TaskId>,
 ) -> Vec<BridgeTaskInfo> {
-    let Ok(list) = ctx.tasks.list() else {
-        return Vec::new();
+    let ctx_clone = BridgeContext {
+        terminals: ctx.terminals.clone(),
+        tasks: ctx.tasks.clone(),
+        status_detectors: ctx.status_detectors.clone(),
+        bridge: ctx.bridge.clone(),
+        app_handle: None,
+        on_tasks_dirty: None,
+        spawn_task_pty: None,
     };
-    let need_proc_scan = list
-        .iter()
-        .any(|d| d.agent_kind.is_none() && !d.terminal_ids.is_empty());
-    let procs = if need_proc_scan {
-        tokio::task::spawn_blocking(vibeterm_status::ProcessTable::snapshot)
-            .await
-            .ok()
-    } else {
-        None
-    };
-
-    let mut out = Vec::with_capacity(list.len());
-    for dto in list {
-        let picked = pick_target_terminal(ctx, &dto, procs.as_ref());
-        let primary_tid = picked.as_ref().map(|(tid, _)| *tid);
-        let agent = picked.and_then(|(_, k)| k);
-        let cwd = live_cwd_for_task(ctx, &dto, primary_tid);
-        let branch = match dto.worktree.as_ref().and_then(|w| w.branch.clone()) {
-            Some(b) => Some(b),
-            None => match cwd.as_deref().and_then(crate::safe_cwd) {
-                Some(path) => vibeterm_git::worktree_status(&path)
-                    .await
-                    .ok()
-                    .and_then(|s| s.branch),
-                None => None,
-            },
+    tokio::task::spawn_blocking(move || {
+        let Ok(list) = ctx_clone.tasks.list() else {
+            return Vec::new();
         };
-        let status = match primary_tid {
-            Some(tid) => {
-                let term_st = live_terminal_status(ctx, tid, dto.status);
-                if term_st == TaskStatus::WaitingInput || dto.status == TaskStatus::WaitingInput {
-                    TaskStatus::WaitingInput
-                } else if term_st == TaskStatus::Running || dto.status == TaskStatus::Running {
-                    TaskStatus::Running
-                } else {
-                    dto.status
-                }
-            }
-            None => dto.status,
-        };
-        let last_output = if dto.terminal_ids.is_empty() {
-            None
+        let need_proc_scan = list
+            .iter()
+            .any(|d| d.agent_kind.is_none() && !d.terminal_ids.is_empty());
+        let procs = if need_proc_scan {
+            Some(vibeterm_status::ProcessTable::snapshot())
         } else {
-            ctx.terminals.most_recent_tail(&dto.terminal_ids)
+            None
         };
-        out.push(BridgeTaskInfo {
-            id: dto.id,
-            name: dto.name,
-            is_self: caller_task_id == Some(dto.id),
-            status,
-            agent,
-            cwd,
-            branch,
-            last_output,
-        });
-    }
-    out
+
+        let mut out = Vec::with_capacity(list.len());
+        for dto in list {
+            let picked = pick_target_terminal(&ctx_clone, &dto, procs.as_ref());
+            let primary_tid = picked.as_ref().map(|(tid, _)| *tid);
+            let agent = picked.and_then(|(_, k)| k);
+            let cwd = live_cwd_for_task(&ctx_clone, &dto, primary_tid);
+            let branch = dto
+                .worktree
+                .as_ref()
+                .and_then(|w| w.branch.clone())
+                .or_else(|| {
+                    cwd.as_deref()
+                        .and_then(crate::safe_cwd)
+                        .and_then(|p| read_git_head_branch_fast(&p))
+                });
+            let status = match primary_tid {
+                Some(tid) => {
+                    let term_st = live_terminal_status(&ctx_clone, tid, dto.status);
+                    if term_st == TaskStatus::WaitingInput || dto.status == TaskStatus::WaitingInput
+                    {
+                        TaskStatus::WaitingInput
+                    } else if term_st == TaskStatus::Running || dto.status == TaskStatus::Running {
+                        TaskStatus::Running
+                    } else {
+                        dto.status
+                    }
+                }
+                None => dto.status,
+            };
+            let last_output = if dto.terminal_ids.is_empty() {
+                None
+            } else {
+                ctx_clone.terminals.most_recent_tail(&dto.terminal_ids)
+            };
+            let worker_phase = ctx_clone.bridge.fleet.worker_phase(dto.id);
+            let unread_inbox = ctx_clone.bridge.fleet.unread_inbox_count(dto.id);
+            out.push(BridgeTaskInfo {
+                id: dto.id,
+                name: dto.name,
+                is_self: caller_task_id == Some(dto.id),
+                status,
+                agent,
+                cwd,
+                branch,
+                last_output,
+                parent_task_id: dto.parent_task_id,
+                status_pill: dto.status_pill,
+                verify_status: dto.verify_status,
+                worker_phase,
+                unread_inbox,
+            });
+        }
+        out
+    })
+    .await
+    .unwrap_or_default()
 }
 
 /// 按任务标题 / `#id` / 唯一标题子串 / CWD 目录名解析目标任务。
@@ -856,7 +1234,11 @@ pub(crate) fn resolve_target_from_list(
     ))
 }
 
-fn clean_terminal_lines(raw_bytes: &[u8], max_lines: usize, skip_marker: Option<&str>) -> String {
+pub(crate) fn clean_terminal_lines(
+    raw_bytes: &[u8],
+    max_lines: usize,
+    skip_marker: Option<&str>,
+) -> String {
     let stripped = vibeterm_status::strip_ansi_bytes(raw_bytes);
     let text = String::from_utf8_lossy(&stripped);
     // 处理回车覆写行(`\r` 不带 `\n` 的进度条/重绘只保留每行最后一次 `\r` 之后的片段)
@@ -1074,7 +1456,7 @@ async fn handle_diff(
 }
 
 /// 将多行或超长跨任务消息写入 `<bridge_runtime_dir>/messages/` 并做 FIFO 淘汰。
-fn write_bridge_message_file(
+pub(crate) fn write_bridge_message_file(
     sender_header: &str,
     marker: &str,
     body: &str,
@@ -1137,6 +1519,92 @@ fn sanitize_single_line_for_pty(s: &str) -> String {
         .collect::<String>()
         .trim()
         .to_string()
+}
+
+/// 原子化向目标终端注入单行文本并按需敲回车提交(自带每终端异步互斥锁、黄灯拦截、Bracketed Paste 与防抖延时)。
+/// 返回 `(was_busy, baseline_bytes)`。
+pub(crate) async fn deliver_single_line_to_terminal(
+    ctx: &BridgeContext,
+    target_tid: TerminalId,
+    target_name: &str,
+    raw_line: &str,
+    submit: bool,
+) -> Result<(bool, u64), (i32, String)> {
+    let line_to_inject = sanitize_single_line_for_pty(raw_line);
+    let send_lock = ctx.bridge.terminal_send_lock(target_tid);
+    let _send_guard = send_lock.lock().await;
+
+    let live_after_lock = live_terminal_status(ctx, target_tid, TaskStatus::Idle);
+    if live_after_lock == TaskStatus::WaitingInput {
+        return Err((
+            3,
+            format!(
+                "target task \"{target_name}\" entered waiting_input before delivery. Ask the user to resolve the prompt first."
+            ),
+        ));
+    }
+
+    let was_busy = live_after_lock == TaskStatus::Running;
+    let baseline_bytes = ctx
+        .terminals
+        .total_bytes(target_tid)
+        .map_err(|e| (1, format!("target terminal unavailable: {e}")))?;
+
+    let bracketed = ctx
+        .status_detectors
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&target_tid).cloned())
+        .and_then(|d| d.lock().ok().map(|g| g.bracketed_paste_enabled()))
+        .unwrap_or(false);
+
+    let line_char_len = line_to_inject.chars().count();
+    let text_payload = if bracketed {
+        let mut v = Vec::with_capacity(line_to_inject.len() + 12);
+        v.extend_from_slice(b"\x1b[200~");
+        v.extend_from_slice(line_to_inject.as_bytes());
+        v.extend_from_slice(b"\x1b[201~");
+        v
+    } else {
+        line_to_inject.into_bytes()
+    };
+
+    let terminals_for_text = ctx.terminals.clone();
+    tokio::task::spawn_blocking(move || terminals_for_text.write(target_tid, &text_payload))
+        .await
+        .map_err(|e| (1, format!("pty write join error: {e}")))?
+        .map_err(|e| (1, format!("pty write failed: {e}")))?;
+
+    if submit {
+        let delay_ms = submit_delay_ms(bracketed, line_char_len);
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        if live_terminal_status(ctx, target_tid, TaskStatus::Idle) == TaskStatus::WaitingInput {
+            return Err((
+                3,
+                format!(
+                    "target task \"{target_name}\" entered waiting_input right before submit; left text unsubmitted in input bar for safety"
+                ),
+            ));
+        }
+        if let Some(d) = ctx
+            .status_detectors
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&target_tid).cloned())
+        {
+            if let Ok(mut g) = d.lock() {
+                g.notify_input_submitted();
+            }
+        }
+        let terminals_for_cr = ctx.terminals.clone();
+        tokio::task::spawn_blocking(move || terminals_for_cr.write(target_tid, b"\r"))
+            .await
+            .map_err(|e| (1, format!("pty submit join error: {e}")))?
+            .map_err(|e| (1, format!("pty submit failed: {e}")))?;
+    }
+    ctx.bridge.record_bridge_input(target_tid, submit);
+
+    Ok((was_busy, baseline_bytes))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1231,7 +1699,7 @@ async fn handle_send(
             write_bridge_message_file(&sender_header, &marker, trimmed_msg).map_err(|e| (1, e))?;
         let clean_path = vibeterm_config::strip_verbatim_drive(&path.to_string_lossy());
         let line = format!(
-            "[{sender_header}]: {first_line} ... (Full message saved at {clean_path} — please read that file and respond)"
+            "[{sender_header}]: {first_line} ... (Full message saved at '{clean_path}' — please read that file and respond)"
         );
         (sanitize_single_line_for_pty(&line), Some(clean_path))
     } else {
@@ -1239,64 +1707,15 @@ async fn handle_send(
         (sanitize_single_line_for_pty(&line), None)
     };
 
-    let was_busy = live_status == TaskStatus::Running || target_info.status == TaskStatus::Running;
-    let baseline_bytes = ctx
-        .terminals
-        .total_bytes(target_tid)
-        .map_err(|e| (1, format!("target terminal unavailable: {e}")))?;
-
-    let bracketed = ctx
-        .status_detectors
-        .lock()
-        .ok()
-        .and_then(|m| m.get(&target_tid).cloned())
-        .and_then(|d| d.lock().ok().map(|g| g.bracketed_paste_enabled()))
-        .unwrap_or(false);
-
-    let text_payload = if bracketed {
-        let mut v = Vec::with_capacity(line_to_inject.len() + 12);
-        v.extend_from_slice(b"\x1b[200~");
-        v.extend_from_slice(line_to_inject.as_bytes());
-        v.extend_from_slice(b"\x1b[201~");
-        v
-    } else {
-        line_to_inject.into_bytes()
-    };
-
-    let terminals_for_text = ctx.terminals.clone();
-    tokio::task::spawn_blocking(move || terminals_for_text.write(target_tid, &text_payload))
-        .await
-        .map_err(|e| (1, format!("pty write join error: {e}")))?
-        .map_err(|e| (1, format!("pty write failed: {e}")))?;
-
-    if submit {
-        // 留 60ms 让 Ink / Crossterm TUI 将粘贴文本提交进输入态,随后单独下发 CR 触发上屏/入队
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        if live_terminal_status(ctx, target_tid, TaskStatus::Idle) == TaskStatus::WaitingInput {
-            return Err((
-                3,
-                format!(
-                    "target task \"{}\" entered waiting_input right before submit; left text unsubmitted in input bar for safety",
-                    target_info.name
-                ),
-            ));
-        }
-        if let Some(d) = ctx
-            .status_detectors
-            .lock()
-            .ok()
-            .and_then(|m| m.get(&target_tid).cloned())
-        {
-            if let Ok(mut g) = d.lock() {
-                g.notify_input_submitted();
-            }
-        }
-        let terminals_for_cr = ctx.terminals.clone();
-        tokio::task::spawn_blocking(move || terminals_for_cr.write(target_tid, b"\r"))
-            .await
-            .map_err(|e| (1, format!("pty submit join error: {e}")))?
-            .map_err(|e| (1, format!("pty submit failed: {e}")))?;
-    }
+    let (was_busy_det, baseline_bytes) = deliver_single_line_to_terminal(
+        ctx,
+        target_tid,
+        &target_info.name,
+        &line_to_inject,
+        submit,
+    )
+    .await?;
+    let was_busy = was_busy_det || target_info.status == TaskStatus::Running;
 
     if !wait || !submit {
         return Ok(BridgeSendPayload {
@@ -1399,6 +1818,43 @@ async fn handle_wait(
     })
 }
 
+/// 计算文本注入 PTY 后到下发 `\r` 提交之间的等待毫秒数。
+/// 必须大于主流 Agent TUI 的 paste-burst 防抖窗口(`codex` ~120ms `paste_burst`,
+/// `agy` `model.pasteBurst` / `absorbUnbracketedPasteNewline`, `claude` Ink 粘贴缓冲),
+/// 避免紧随其后的 `\r` 被吞成换行符而不触发提交; 同时严禁补发第二次 `\r`(防误确认弹窗)。
+fn submit_delay_ms(bracketed: bool, line_chars: usize) -> u64 {
+    if bracketed && line_chars <= 200 {
+        150
+    } else {
+        220
+    }
+}
+
+/// 判断在 `wait_for_reply` 轮询中是否允许触发 PTY 静默回退返回。
+/// 当目标为已知 transcript-backed Agent (`claude`/`codex`/`agy`/`grok`) 且已观测到活跃 transcript 时,
+/// 严禁因模型长思考期间的 PTY 静默提前截断并返回 TUI 底部栏, 必须等待 transcript `saw_marker && turn_done`。
+fn should_fallback_on_pty_silence(
+    is_non_transcript: bool,
+    saw_live_transcript: bool,
+    saw_second_activity: bool,
+    saw_marker_in_pty: bool,
+    was_busy: bool,
+    since_chunk_ms: u128,
+) -> bool {
+    if !(saw_second_activity || saw_marker_in_pty) {
+        return false;
+    }
+    if is_non_transcript {
+        let settle_ms: u128 = if was_busy { 2400 } else { 1600 };
+        since_chunk_ms >= settle_ms
+    } else if saw_live_transcript {
+        false
+    } else {
+        // 仅在自定义目录 / transcript 不可读的罕见降级路径下允许 PTY 静默回退, 静默窗口放宽至 8s
+        since_chunk_ms >= 8000
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn wait_for_reply(
     ctx: &BridgeContext,
@@ -1418,6 +1874,7 @@ async fn wait_for_reply(
     let mut agent_kind: Option<String> = initial_agent.map(str::to_owned);
     let mut saw_post_send_output = false;
     let mut saw_marker_in_pty = marker.is_none();
+    let mut saw_live_transcript = false;
     let mut saw_idle_gap_after_busy = !was_busy;
     let mut saw_second_activity = !was_busy;
     let mut consecutive_waiting_input = 0u8;
@@ -1453,37 +1910,8 @@ async fn wait_for_reply(
                 .flatten();
         }
 
-        let (det_status, idle_by_osc, since_chunk_ms) = {
-            let det = ctx
-                .status_detectors
-                .lock()
-                .ok()
-                .and_then(|m| m.get(&term_id).cloned());
-            match det {
-                Some(d) => match d.lock() {
-                    Ok(mut g) => {
-                        if let Some(new_s) = g.tick() {
-                            let epoch = g.epoch();
-                            let by_osc = g.idle_by_osc();
-                            if ctx
-                                .tasks
-                                .update_terminal_status_with_epoch(term_id, new_s, by_osc, epoch)
-                                .ok()
-                                .flatten()
-                                .is_some()
-                            {
-                                if let Some(cb) = &ctx.on_tasks_dirty {
-                                    cb();
-                                }
-                            }
-                        }
-                        (g.current(), g.idle_by_osc(), g.since_last_chunk_ms())
-                    }
-                    Err(_) => (TaskStatus::Idle, false, 0),
-                },
-                None => (TaskStatus::Idle, false, 0),
-            }
-        };
+        let (det_status, idle_by_osc, since_chunk_ms) =
+            tick_and_sync_detector(ctx, term_id, TaskStatus::Idle);
 
         // 1) 目标中途弹出黄灯权限确认框(连续 3 次采样 = ~750ms 确认为真暂停而非瞬态)
         if det_status == TaskStatus::WaitingInput {
@@ -1554,8 +1982,14 @@ async fn wait_for_reply(
             .flatten();
 
             if let Some(r) = rep {
-                if r.saw_marker && r.turn_done && !r.text.trim().is_empty() {
-                    return Ok(("transcript".into(), r.text, TaskStatus::Idle, None));
+                saw_live_transcript = true;
+                if r.saw_marker && r.turn_done {
+                    let reply_body = if r.text.trim().is_empty() {
+                        "(completed turn)".into()
+                    } else {
+                        r.text
+                    };
+                    return Ok(("transcript".into(), reply_body, TaskStatus::Idle, None));
                 }
             }
         }
@@ -1599,14 +2033,15 @@ async fn wait_for_reply(
                 let out = clean_terminal_lines(&delta_bytes, 100, marker);
                 return Ok(("terminal".into(), out, TaskStatus::Idle, None));
             }
-            // 非 JSONL Agent 或 transcript 未命中的回退路径:静默稳定后返回去 ANSI 输出
-            let settle_ms: u128 = if was_busy { 2400 } else { 1600 };
-            let ready = if is_non_transcript {
-                (saw_second_activity || saw_marker_in_pty) && since_chunk_ms >= settle_ms
-            } else {
-                // Claude/Codex 若处于自定义目录/未落标准 JSONL 的罕见降级:要求更长静默窗口(4s)
-                (saw_second_activity || saw_marker_in_pty) && since_chunk_ms >= 4000
-            };
+            // 非 JSONL Agent 或 transcript 不可读的回退路径:静默稳定后返回去 ANSI 输出
+            let ready = should_fallback_on_pty_silence(
+                is_non_transcript,
+                saw_live_transcript,
+                saw_second_activity,
+                saw_marker_in_pty,
+                was_busy,
+                since_chunk_ms,
+            );
             if ready {
                 let out = clean_terminal_lines(&delta_bytes, 120, marker);
                 if !out.is_empty() {
@@ -1662,6 +2097,30 @@ USAGE:
 
   vibeterm whoami [--json]
       Show the current VibeTerm task info for this terminal.
+
+FOREMAN LEGION COMMANDS:
+  vibeterm spawn --name <title> --prompt <spec> [--agent claude|codex|agy|grok|shell]
+                 [--worktree [<branch>] | --no-worktree] [--base <ref>] [--cwd <dir>]
+                 [--verify <cmd>] [--max-retries <n>] [--json]
+      Spawn an isolated child worker task under the current Foreman task.
+      Automatically creates an external git worktree under ~/.vibeterm/worktrees/,
+      hydrates .env* files, inherits your CLI approval mode, and enforces --verify gates.
+
+  vibeterm inbox [--all] [--peek] [--ack [<id> | --all]] [--json]
+      Read structured completion, verification-failure, or human-approval events.
+
+  vibeterm report <message> [--to <target>] [--status <pill>] [--json]
+      Post a structured report to your parent Foreman's (or <target>'s) inbox.
+
+  vibeterm verify [<target>] --cmd <command> [--timeout <secs>] [--json]
+      Run an out-of-band verification command in <target>'s working directory
+      (returns exit code 0 when passed, 4 when failed).
+
+  vibeterm set-status <text | --clear> [--json]
+      Update your live sidebar status pill in VibeTerm.
+
+  vibeterm cleanup [<target> | --done] [--delete-branch] [--force] [--json]
+      Close finished child worker tasks and prune their external git worktrees.
 ";
 
 /// Windows GUI 子系统二进制从无管道的交互式 cmd/pwsh 直接运行时附加父控制台,
@@ -1690,7 +2149,8 @@ pub(crate) fn try_run_cli_from_env_args() -> Option<i32> {
         Some(CLI_SENTINEL_FLAG) => &args[2..],
         Some(
             "list" | "ls" | "peers" | "tasks" | "whoami" | "self" | "ask" | "send" | "read"
-            | "wait" | "diff" | "help" | "--help" | "-h" | "--version" | "-V",
+            | "wait" | "diff" | "spawn" | "inbox" | "report" | "verify" | "set-status" | "cleanup"
+            | "help" | "--help" | "-h" | "--version" | "-V",
         ) => &args[1..],
         _ => return None,
     };
@@ -1811,7 +2271,11 @@ pub(crate) fn run_cli_with_io(
             serde_json::to_string_pretty(&resp).unwrap_or_else(|_| line.trim().to_string())
         };
         let _ = writeln!(stdout, "{rendered}");
-        return if resp.ok { 0 } else { resp.exit_code.max(1) };
+        return if resp.ok {
+            resp.exit_code
+        } else {
+            resp.exit_code.max(1)
+        };
     }
 
     if !resp.ok {
@@ -1826,7 +2290,7 @@ pub(crate) fn run_cli_with_io(
     if let Some(data) = resp.data {
         format_human_output(&req.op, data, stdout);
     }
-    0
+    resp.exit_code
 }
 
 fn parse_cli_args(args: &[String]) -> Result<Option<(BridgeOp, bool, u64)>, String> {
@@ -2041,6 +2505,344 @@ fn parse_cli_args(args: &[String]) -> Result<Option<(BridgeOp, bool, u64)>, Stri
                 wait_budget,
             )))
         }
+        "spawn" => {
+            let mut name: Option<String> = None;
+            let mut prompt: Option<String> = None;
+            let mut prompt_file: Option<String> = None;
+            let mut agent: Option<String> = None;
+            let mut worktree: Option<Option<String>> = None;
+            let mut no_worktree = false;
+            let mut base_ref: Option<String> = None;
+            let mut cwd: Option<String> = None;
+            let mut verify_cmd: Option<String> = None;
+            let mut max_retries: u32 = crate::fleet::DEFAULT_MAX_VERIFY_RETRIES;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--json" => json_out = true,
+                    "--name" | "-n" => {
+                        i += 1;
+                        let v = rest
+                            .get(i)
+                            .ok_or_else(|| "--name requires a task title".to_string())?;
+                        name = Some(v.clone());
+                    }
+                    "--prompt" | "-p" | "-m" => {
+                        i += 1;
+                        let v = rest
+                            .get(i)
+                            .ok_or_else(|| "--prompt requires a task specification".to_string())?;
+                        prompt = Some(v.clone());
+                    }
+                    "--prompt-file" => {
+                        i += 1;
+                        let v = rest
+                            .get(i)
+                            .ok_or_else(|| "--prompt-file requires a file path".to_string())?;
+                        prompt_file = Some(v.clone());
+                    }
+                    "--agent" | "-a" => {
+                        i += 1;
+                        let v = rest.get(i).ok_or_else(|| {
+                            "--agent requires claude|codex|agy|grok|shell".to_string()
+                        })?;
+                        agent = Some(v.clone());
+                    }
+                    "--worktree" | "-w" => {
+                        if let Some(next) = rest.get(i + 1) {
+                            if !next.starts_with('-') {
+                                worktree = Some(Some(next.clone()));
+                                i += 1;
+                            } else {
+                                worktree = Some(None);
+                            }
+                        } else {
+                            worktree = Some(None);
+                        }
+                    }
+                    "--no-worktree" => {
+                        no_worktree = true;
+                    }
+                    "--base" => {
+                        i += 1;
+                        let v = rest
+                            .get(i)
+                            .ok_or_else(|| "--base requires a git ref".to_string())?;
+                        base_ref = Some(v.clone());
+                    }
+                    "--cwd" => {
+                        i += 1;
+                        let v = rest
+                            .get(i)
+                            .ok_or_else(|| "--cwd requires a directory path".to_string())?;
+                        cwd = Some(v.clone());
+                    }
+                    "--verify" => {
+                        i += 1;
+                        let v = rest
+                            .get(i)
+                            .ok_or_else(|| "--verify requires a shell command".to_string())?;
+                        verify_cmd = Some(v.clone());
+                    }
+                    "--max-retries" => {
+                        i += 1;
+                        let v = rest
+                            .get(i)
+                            .ok_or_else(|| "--max-retries requires a number".to_string())?;
+                        max_retries = v
+                            .parse::<u32>()
+                            .map_err(|_| format!("invalid --max-retries value '{v}'"))?;
+                    }
+                    s if s.starts_with('-') => {
+                        return Err(format!("unknown flag '{s}' for 'spawn'"));
+                    }
+                    s => {
+                        if name.is_none() {
+                            name = Some(s.to_string());
+                        } else if prompt.is_none() {
+                            prompt = Some(s.to_string());
+                        } else {
+                            return Err(format!("unexpected extra argument '{s}' for 'spawn'"));
+                        }
+                    }
+                }
+                i += 1;
+            }
+            if prompt.is_none() {
+                if let Some(pf) = prompt_file {
+                    let content = std::fs::read_to_string(&pf)
+                        .map_err(|e| format!("failed to read --prompt-file '{pf}': {e}"))?;
+                    prompt = Some(content);
+                }
+            }
+            let name = name.ok_or_else(|| "spawn requires --name <title>".to_string())?;
+            let prompt = prompt
+                .ok_or_else(|| "spawn requires --prompt <task> (or --prompt-file)".to_string())?;
+            Ok(Some((
+                BridgeOp::Spawn {
+                    name,
+                    prompt,
+                    agent,
+                    worktree,
+                    no_worktree,
+                    base_ref,
+                    cwd,
+                    verify_cmd,
+                    max_retries,
+                },
+                json_out,
+                30,
+            )))
+        }
+        "inbox" => {
+            let mut all = false;
+            let mut peek = false;
+            let mut ack_id: Option<u64> = None;
+            let mut ack_all = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--json" => json_out = true,
+                    "--all" => all = true,
+                    "--peek" => peek = true,
+                    "--ack-all" => ack_all = true,
+                    "--ack" => {
+                        if let Some(next) = rest.get(i + 1) {
+                            if next == "--all" {
+                                ack_all = true;
+                                i += 1;
+                            } else if !next.starts_with('-') {
+                                ack_id =
+                                    Some(next.parse::<u64>().map_err(|_| {
+                                        format!("invalid --ack message id '{next}'")
+                                    })?);
+                                i += 1;
+                            } else {
+                                ack_all = true;
+                            }
+                        } else {
+                            ack_all = true;
+                        }
+                    }
+                    other => return Err(format!("unexpected argument '{other}' for 'inbox'")),
+                }
+                i += 1;
+            }
+            Ok(Some((
+                BridgeOp::Inbox {
+                    all,
+                    peek,
+                    ack_id,
+                    ack_all,
+                },
+                json_out,
+                10,
+            )))
+        }
+        "report" => {
+            let mut target: Option<String> = None;
+            let mut status_pill: Option<String> = None;
+            let mut msg_parts: Vec<String> = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--json" => json_out = true,
+                    "--to" | "--target" => {
+                        i += 1;
+                        let v = rest.get(i).ok_or_else(|| {
+                            "--to requires a target task title or #id".to_string()
+                        })?;
+                        target = Some(v.clone());
+                    }
+                    "--status" => {
+                        i += 1;
+                        let v = rest
+                            .get(i)
+                            .ok_or_else(|| "--status requires a short status text".to_string())?;
+                        status_pill = Some(v.clone());
+                    }
+                    "--" => {
+                        msg_parts.extend_from_slice(&rest[i + 1..]);
+                        break;
+                    }
+                    s if s.starts_with('-') => {
+                        return Err(format!("unknown flag '{s}' for 'report'"));
+                    }
+                    s => msg_parts.push(s.to_string()),
+                }
+                i += 1;
+            }
+            let message = msg_parts.join(" ");
+            if message.trim().is_empty() {
+                return Err("report requires a <message> summary".into());
+            }
+            Ok(Some((
+                BridgeOp::Report {
+                    target,
+                    message,
+                    status_pill,
+                },
+                json_out,
+                15,
+            )))
+        }
+        "verify" => {
+            let mut target: Option<String> = None;
+            let mut command: Option<String> = None;
+            let mut timeout_secs = crate::fleet::DEFAULT_VERIFY_TIMEOUT_SECS;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--json" => json_out = true,
+                    "--cmd" | "-c" => {
+                        i += 1;
+                        let v = rest
+                            .get(i)
+                            .ok_or_else(|| "--cmd requires a verification command".to_string())?;
+                        command = Some(v.clone());
+                    }
+                    "--timeout" | "-t" => {
+                        i += 1;
+                        let v = rest
+                            .get(i)
+                            .ok_or_else(|| "--timeout requires seconds".to_string())?;
+                        timeout_secs = v
+                            .parse::<u64>()
+                            .map_err(|_| format!("invalid --timeout value '{v}'"))?;
+                    }
+                    s if s.starts_with('-') => {
+                        return Err(format!("unknown flag '{s}' for 'verify'"));
+                    }
+                    s => {
+                        if target.is_none() {
+                            target = Some(s.to_string());
+                        } else if command.is_none() {
+                            command = Some(s.to_string());
+                        } else {
+                            return Err(format!("unexpected extra argument '{s}' for 'verify'"));
+                        }
+                    }
+                }
+                i += 1;
+            }
+            let command = command.ok_or_else(|| "verify requires --cmd <command>".to_string())?;
+            Ok(Some((
+                BridgeOp::Verify {
+                    target,
+                    command,
+                    timeout_secs,
+                },
+                json_out,
+                timeout_secs,
+            )))
+        }
+        "set-status" => {
+            let mut clear = false;
+            let mut parts: Vec<String> = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--json" => json_out = true,
+                    "--clear" => clear = true,
+                    "--" => {
+                        parts.extend_from_slice(&rest[i + 1..]);
+                        break;
+                    }
+                    s if s.starts_with('-') => {
+                        return Err(format!("unknown flag '{s}' for 'set-status'"));
+                    }
+                    s => parts.push(s.to_string()),
+                }
+                i += 1;
+            }
+            let pill = if clear {
+                None
+            } else {
+                let text = parts.join(" ");
+                if text.trim().is_empty() {
+                    return Err("set-status requires <text> or --clear".into());
+                }
+                Some(text)
+            };
+            Ok(Some((BridgeOp::SetStatus { pill }, json_out, 10)))
+        }
+        "cleanup" => {
+            let mut target: Option<String> = None;
+            let mut done_only = false;
+            let mut delete_branch = false;
+            let mut force = false;
+            for a in rest {
+                match a.as_str() {
+                    "--json" => json_out = true,
+                    "--done" => done_only = true,
+                    "--delete-branch" => delete_branch = true,
+                    "--force" | "-f" => force = true,
+                    s if s.starts_with('-') => {
+                        return Err(format!("unknown flag '{s}' for 'cleanup'"));
+                    }
+                    s => {
+                        if target.is_none() {
+                            target = Some(s.to_string());
+                        } else {
+                            return Err(format!("unexpected extra argument '{s}' for 'cleanup'"));
+                        }
+                    }
+                }
+            }
+            if target.is_none() && !done_only {
+                return Err("cleanup requires <target> or --done".into());
+            }
+            Ok(Some((
+                BridgeOp::Cleanup {
+                    target,
+                    done_only,
+                    delete_branch,
+                    force,
+                },
+                json_out,
+                30,
+            )))
+        }
         other => Err(format!("unknown subcommand '{other}'")),
     }
 }
@@ -2051,6 +2853,10 @@ fn format_human_output(op: &BridgeOp, data: serde_json::Value, out: &mut dyn Wri
             if let Ok(items) = serde_json::from_value::<Vec<BridgeTaskInfo>>(data) {
                 for t in items {
                     let self_mark = if t.is_self { " (self)" } else { "" };
+                    let parent_mark = t
+                        .parent_task_id
+                        .map(|pid| format!(" [child of #{pid}]"))
+                        .unwrap_or_default();
                     let agent = t.agent.as_deref().unwrap_or("shell");
                     let cwd = t.cwd.as_deref().unwrap_or("-");
                     let branch = t
@@ -2058,24 +2864,49 @@ fn format_human_output(op: &BridgeOp, data: serde_json::Value, out: &mut dyn Wri
                         .as_deref()
                         .map(|b| format!(" [{b}]"))
                         .unwrap_or_default();
+                    let pill = t
+                        .status_pill
+                        .as_deref()
+                        .map(|p| format!(" ({p})"))
+                        .unwrap_or_default();
+                    let inbox_mark = if t.unread_inbox > 0 {
+                        format!(" [inbox: {} unread]", t.unread_inbox)
+                    } else {
+                        String::new()
+                    };
                     let _ = writeln!(
                         out,
-                        "#{} \"{}\" — status={:?} agent={} cwd={}{}{}",
-                        t.id, t.name, t.status, agent, cwd, branch, self_mark
+                        "#{} \"{}\"{} — status={:?}{} agent={} cwd={}{}{}{}",
+                        t.id,
+                        t.name,
+                        parent_mark,
+                        t.status,
+                        pill,
+                        agent,
+                        cwd,
+                        branch,
+                        inbox_mark,
+                        self_mark
                     );
                 }
             }
         }
         BridgeOp::Whoami => {
             if let Ok(t) = serde_json::from_value::<BridgeTaskInfo>(data) {
+                let parent_part = t
+                    .parent_task_id
+                    .map(|pid| format!(", parent=#{pid}"))
+                    .unwrap_or_default();
                 let _ = writeln!(
                     out,
-                    "#{} \"{}\" (agent={}, status={:?}, cwd={})",
+                    "#{} \"{}\" (agent={}, status={:?}{}, cwd={}, unread_inbox={})",
                     t.id,
                     t.name,
                     t.agent.as_deref().unwrap_or("shell"),
                     t.status,
-                    t.cwd.as_deref().unwrap_or("-")
+                    parent_part,
+                    t.cwd.as_deref().unwrap_or("-"),
+                    t.unread_inbox
                 );
             }
         }
@@ -2150,6 +2981,143 @@ fn format_human_output(op: &BridgeOp, data: serde_json::Value, out: &mut dyn Wri
                 }
             }
         }
+        BridgeOp::Spawn { .. } => {
+            if let Ok(p) = serde_json::from_value::<crate::fleet::BridgeSpawnPayload>(data) {
+                let state_desc = if p.queue_position > 0 {
+                    format!("{:?} (queue #{})", p.state, p.queue_position)
+                } else {
+                    format!("{:?}", p.state)
+                };
+                let _ = writeln!(
+                    out,
+                    "Spawned child worker #{} \"{}\" — state={} agent={} approval={} cwd={}{}",
+                    p.task.id,
+                    p.task.name,
+                    state_desc,
+                    p.agent,
+                    p.inherited_approval,
+                    p.task.cwd.as_deref().unwrap_or("-"),
+                    p.branch
+                        .as_deref()
+                        .map(|b| format!(" [{b}]"))
+                        .unwrap_or_default()
+                );
+                if let Some(v) = p.verify_cmd {
+                    let _ = writeln!(out, "  verify gate: `{v}` (max_retries={})", p.max_retries);
+                }
+            }
+        }
+        BridgeOp::Inbox { .. } => {
+            if let Ok(p) = serde_json::from_value::<crate::fleet::BridgeInboxPayload>(data) {
+                if p.messages.is_empty() {
+                    let _ = writeln!(
+                        out,
+                        "[Inbox for task #{} | 0 messages ({} total)]",
+                        p.task_id, p.total_count
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "[Inbox for task #{} | showing {} message(s), {} unread remaining]",
+                        p.task_id,
+                        p.messages.len(),
+                        p.unread_remaining
+                    );
+                    for m in p.messages {
+                        let br = m
+                            .branch
+                            .as_deref()
+                            .map(|b| format!(" [{b}]"))
+                            .unwrap_or_default();
+                        let vf = m
+                            .verify_status
+                            .as_deref()
+                            .map(|v| format!(" verify={v}"))
+                            .unwrap_or_default();
+                        let _ = writeln!(
+                            out,
+                            "--- [msg #{} | {} | from #{} \"{}\"{}{}] ---",
+                            m.id,
+                            m.kind.label(),
+                            m.from_task_id,
+                            m.from_task_name,
+                            br,
+                            vf
+                        );
+                        if let Some(ds) = m.diff_stat {
+                            let _ = writeln!(out, "git: {ds}");
+                        }
+                        let _ = writeln!(out, "{}", m.summary);
+                    }
+                }
+            }
+        }
+        BridgeOp::Report { .. } => {
+            if let Ok(p) = serde_json::from_value::<crate::fleet::BridgeReportPayload>(data) {
+                let _ = writeln!(
+                    out,
+                    "Reported to task #{} \"{}\" (inbox msg #{}).",
+                    p.delivered_to_task_id, p.delivered_to_task_name, p.message_id
+                );
+            }
+        }
+        BridgeOp::Verify { .. } => {
+            if let Ok(p) = serde_json::from_value::<crate::fleet::BridgeVerifyPayload>(data) {
+                let verdict = if p.passed { "PASSED" } else { "FAILED" };
+                let _ = writeln!(
+                    out,
+                    "[Verify {} | task #{} \"{}\" | cmd=`{}` | exit={:?} | {}ms]",
+                    verdict, p.task.id, p.task.name, p.command, p.exit_code, p.duration_ms
+                );
+                if !p.output.is_empty() {
+                    let _ = writeln!(out, "{}", p.output);
+                }
+            }
+        }
+        BridgeOp::SetStatus { .. } => {
+            if let Ok(p) = serde_json::from_value::<crate::fleet::BridgeSetStatusPayload>(data) {
+                match p.status_pill {
+                    Some(s) => {
+                        let _ = writeln!(out, "Task #{} status pill set to \"{s}\".", p.task_id);
+                    }
+                    None => {
+                        let _ = writeln!(out, "Task #{} status pill cleared.", p.task_id);
+                    }
+                }
+            }
+        }
+        BridgeOp::Cleanup { .. } => {
+            if let Ok(p) = serde_json::from_value::<crate::fleet::BridgeCleanupPayload>(data) {
+                if p.cleaned.is_empty() && p.skipped.is_empty() {
+                    let _ = writeln!(out, "No matching completed child workers to clean up.");
+                }
+                for item in p.cleaned {
+                    let wt = item
+                        .worktree_removed
+                        .as_deref()
+                        .map(|w| format!(" worktree_removed={w}"))
+                        .unwrap_or_default();
+                    let br = item
+                        .branch
+                        .as_deref()
+                        .map(|b| format!(" branch={b}(deleted={})", item.branch_deleted))
+                        .unwrap_or_default();
+                    let note = item
+                        .note
+                        .as_deref()
+                        .map(|n| format!(" ({n})"))
+                        .unwrap_or_default();
+                    let _ = writeln!(
+                        out,
+                        "Cleaned worker #{} \"{}\"{}{}{}",
+                        item.task_id, item.name, wt, br, note
+                    );
+                }
+                for sk in p.skipped {
+                    let _ = writeln!(out, "Skipped: {sk}");
+                }
+            }
+        }
     }
 }
 
@@ -2201,6 +3169,11 @@ mod tests {
                 cwd: Some("/Users/demo/dev/mall-web".into()),
                 branch: Some("feat/cart".into()),
                 last_output: None,
+                parent_task_id: None,
+                status_pill: None,
+                verify_status: None,
+                worker_phase: None,
+                unread_inbox: 0,
             },
             BridgeTaskInfo {
                 id: 2,
@@ -2211,6 +3184,11 @@ mod tests {
                 cwd: Some("/Users/demo/dev/mall-api".into()),
                 branch: Some("feat/order".into()),
                 last_output: None,
+                parent_task_id: None,
+                status_pill: None,
+                verify_status: None,
+                worker_phase: None,
+                unread_inbox: 0,
             },
             BridgeTaskInfo {
                 id: 3,
@@ -2221,6 +3199,11 @@ mod tests {
                 cwd: Some("/Users/demo/dev/pay-service".into()),
                 branch: Some("main".into()),
                 last_output: None,
+                parent_task_id: None,
+                status_pill: None,
+                verify_status: None,
+                worker_phase: None,
+                unread_inbox: 0,
             },
         ]
     }
@@ -2256,15 +3239,6 @@ mod tests {
         // 不存在的目标应列出当前可用任务供 AI 自纠偏
         let err = resolve_target_from_list(&list, "不存在的窗口", Some(1)).unwrap_err();
         assert!(err.contains("订单后端") && err.contains("#2"), "err={err}");
-    }
-
-    #[test]
-    fn ai_protocol_env_is_single_line_for_grep_discovery() {
-        assert!(!BRIDGE_AI_PROTOCOL_ENV.contains('\n'));
-        assert!(!BRIDGE_AI_PROTOCOL_ENV.contains('\r'));
-        assert!(!BRIDGE_AI_PROTOCOL_ENV.contains('\0'));
-        assert!(BRIDGE_AI_PROTOCOL_ENV.contains("vibeterm list --json"));
-        assert!(BRIDGE_AI_PROTOCOL_ENV.contains("vibeterm ask"));
     }
 
     #[test]
@@ -2313,13 +3287,15 @@ mod tests {
 
         let (bridge, listener) = BridgeHandle::bind_local().expect("bind bridge");
         let addr_str = bridge.addr().to_string();
-        let token_str = bridge.token().to_string();
+        let token_str = bridge.token_for_scope(Some(task_a), Some(0));
         let ctx = Arc::new(BridgeContext {
             terminals: terminals.clone(),
             tasks: tasks.clone(),
             status_detectors: detectors.clone(),
             bridge: bridge.clone(),
+            app_handle: None,
             on_tasks_dirty: None,
+            spawn_task_pty: None,
         });
         let server_task = start_bridge_server(listener, ctx).expect("start server");
 
@@ -2457,13 +3433,15 @@ mod tests {
 
         let (bridge, listener) = BridgeHandle::bind_local().expect("bind bridge");
         let addr_str = bridge.addr().to_string();
-        let token_str = bridge.token().to_string();
+        let token_str = bridge.token_for_scope(Some(task_a), Some(0));
         let ctx = Arc::new(BridgeContext {
             terminals: terminals.clone(),
             tasks: tasks.clone(),
             status_detectors: detectors.clone(),
             bridge: bridge.clone(),
+            app_handle: None,
             on_tasks_dirty: None,
+            spawn_task_pty: None,
         });
         let server_task = start_bridge_server(listener, ctx).expect("start server");
 
@@ -2500,6 +3478,390 @@ mod tests {
             "expected clean reply from B, got: {out}"
         );
 
+        server_task.abort();
+        terminals.close_all();
+    }
+
+    #[test]
+    fn submit_delay_clears_tui_paste_burst_windows() {
+        assert_eq!(submit_delay_ms(true, 40), 150);
+        assert_eq!(submit_delay_ms(true, 200), 150);
+        assert_eq!(submit_delay_ms(true, 201), 220);
+        assert_eq!(submit_delay_ms(false, 20), 220);
+        assert_eq!(submit_delay_ms(false, 260), 220);
+    }
+
+    #[test]
+    fn live_transcript_blocks_premature_pty_silence_fallback() {
+        // 已知 transcript-backed Agent 且观测到活跃 transcript 时, 即便模型静默思考 30s 也不得误回退
+        assert!(!should_fallback_on_pty_silence(
+            false, true, true, true, false, 30_000
+        ));
+        // transcript 尚未落盘/不可读时, 4s 静默仍不得提前截断; 满 8s 才允许降级
+        assert!(!should_fallback_on_pty_silence(
+            false, false, false, true, false, 4_000
+        ));
+        assert!(!should_fallback_on_pty_silence(
+            false, false, false, true, false, 7_999
+        ));
+        assert!(should_fallback_on_pty_silence(
+            false, false, false, true, false, 8_000
+        ));
+        // 非 transcript Agent(aider/shell 等)保持原有快速静默判定
+        assert!(!should_fallback_on_pty_silence(
+            true, false, false, true, false, 1_599
+        ));
+        assert!(should_fallback_on_pty_silence(
+            true, false, false, true, false, 1_600
+        ));
+        assert!(!should_fallback_on_pty_silence(
+            true, false, true, false, true, 2_399
+        ));
+        assert!(should_fallback_on_pty_silence(
+            true, false, true, false, true, 2_400
+        ));
+        // 既无 marker 回显也无二次活动时一律不回退
+        assert!(!should_fallback_on_pty_silence(
+            true, false, false, false, true, 10_000
+        ));
+    }
+
+    #[test]
+    fn read_git_head_branch_fast_handles_repo_subdir_and_worktree_gitfile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/feat/fleet-v1\n").unwrap();
+        let sub = repo.join("crates/core/src");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert_eq!(
+            read_git_head_branch_fast(&sub).as_deref(),
+            Some("feat/fleet-v1")
+        );
+
+        // Linked worktree: `.git` 为指向主仓库 `.git/worktrees/wt1` 的文本文件
+        let wt_meta = repo.join(".git/worktrees/wt1");
+        std::fs::create_dir_all(&wt_meta).unwrap();
+        std::fs::write(wt_meta.join("HEAD"), "ref: refs/heads/vt/worker-7\n").unwrap();
+        let wt_dir = tmp.path().join("wt1");
+        std::fs::create_dir_all(&wt_dir).unwrap();
+        std::fs::write(
+            wt_dir.join(".git"),
+            format!("gitdir: {}\n", wt_meta.display()),
+        )
+        .unwrap();
+        assert_eq!(
+            read_git_head_branch_fast(&wt_dir).as_deref(),
+            Some("vt/worker-7")
+        );
+
+        // Detached HEAD -> None
+        std::fs::write(
+            repo.join(".git/HEAD"),
+            "0123456789abcdef0123456789abcdef01234567\n",
+        )
+        .unwrap();
+        assert!(read_git_head_branch_fast(&repo).is_none());
+    }
+
+    /// 军团全链路闭环集成测试(外部 Worktree 零污染创建 + `.env*` 水合 + `max_depth=1` 深度锁 +
+    /// `--verify` 自动门禁 + `inbox` 结构化收取 + `set-status` / `report` / `verify` + `cleanup --done` 回收)。
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fleet_e2e_spawn_worktree_verify_inbox_and_cleanup() {
+        let _iso = IsolatedBridgeEnv::new();
+
+        // 1) 初始化真实临时 Git 仓库 + 未跟踪 `.env.local`
+        let repo_tmp = tempfile::tempdir().unwrap();
+        let repo_dir = repo_tmp.path().join("demo-app");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        for git_args in [
+            &["init", "-b", "main"][..],
+            &["config", "user.email", "test@vibeterm.local"][..],
+            &["config", "user.name", "VibeTerm Test"][..],
+        ] {
+            let st = std::process::Command::new("git")
+                .args(git_args)
+                .current_dir(&repo_dir)
+                .status()
+                .unwrap();
+            assert!(st.success());
+        }
+        std::fs::write(repo_dir.join("README.md"), "# Demo\n").unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["add", "README.md"])
+            .current_dir(&repo_dir)
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new("git")
+            .args(["commit", "-m", "init"])
+            .current_dir(&repo_dir)
+            .status()
+            .unwrap()
+            .success());
+        // 未跟踪的本地环境变量文件:应被自动水合到外部 Worktree,且主仓库保持 0 新增污染
+        std::fs::write(repo_dir.join(".env.local"), "API_PORT=9090\n").unwrap();
+
+        let terminals = Arc::new(TerminalRegistry::new());
+        let tasks = Arc::new(TaskRegistry::new());
+        let detectors: DetectorMap = Arc::new(Mutex::new(HashMap::new()));
+
+        let repo_cwd = repo_dir.to_string_lossy().into_owned();
+        let foreman_id = tasks
+            .create("主工头".into(), Some(repo_cwd.clone()), None)
+            .unwrap();
+
+        struct TestDetectorSink {
+            det: Arc<Mutex<StatusDetector>>,
+        }
+        impl vibeterm_pty::ChunkSink for TestDetectorSink {
+            fn push(&self, chunk: Vec<u8>) {
+                if let Ok(mut g) = self.det.lock() {
+                    let _ = g.feed(&chunk);
+                }
+            }
+        }
+
+        let terms_for_spawner = terminals.clone();
+        let tasks_for_spawner = tasks.clone();
+        let dets_for_spawner = detectors.clone();
+        let spawner: PtySpawnFn = Arc::new(move |task_id, cwd| {
+            let det = Arc::new(Mutex::new(StatusDetector::new("sh")));
+            let tid = terms_for_spawner
+                .spawn(
+                    vibeterm_pty::SpawnOpts {
+                        rows: 24,
+                        cols: 120,
+                        cwd: cwd.unwrap_or_else(|| ".".into()),
+                        command: "/bin/sh".into(),
+                        args: vec![],
+                        env: vec![],
+                    },
+                    TestDetectorSink { det: det.clone() },
+                )
+                .map_err(|e| e.to_string())?;
+            dets_for_spawner.lock().unwrap().insert(tid, det);
+            tasks_for_spawner
+                .attach_terminal(task_id, tid)
+                .map_err(|e| e.to_string())?;
+            tasks_for_spawner
+                .bind_slot(task_id, 0, tid)
+                .map_err(|e| e.to_string())?;
+            Ok(tid)
+        });
+
+        let (bridge, listener) = BridgeHandle::bind_local().expect("bind bridge");
+        let addr_str = bridge.addr().to_string();
+        let ctx = Arc::new(BridgeContext {
+            terminals: terminals.clone(),
+            tasks: tasks.clone(),
+            status_detectors: detectors.clone(),
+            bridge: bridge.clone(),
+            app_handle: None,
+            on_tasks_dirty: None,
+            spawn_task_pty: Some(spawner),
+        });
+        let monitor_task = crate::fleet::start_fleet_monitor(ctx.clone());
+        let server_task = start_bridge_server(listener, ctx.clone()).expect("start server");
+
+        let call_cli = |caller: TaskId, cli_args: Vec<String>| -> (i32, String, String) {
+            let addr_c = addr_str.clone();
+            let tok_c = bridge.token_for_scope(Some(caller), Some(0));
+            let caller_s = caller.to_string();
+            std::thread::spawn(move || {
+                let env_fn = |k: &str| match k {
+                    "VIBETERM_BRIDGE_ADDR" => Some(addr_c.clone()),
+                    "VIBETERM_BRIDGE_TOKEN" => Some(tok_c.clone()),
+                    "VIBETERM_TASK_ID" => Some(caller_s.clone()),
+                    _ => None,
+                };
+                let mut out = Vec::new();
+                let mut err = Vec::new();
+                let code = run_cli_with_io(&cli_args, &env_fn, &mut out, &mut err);
+                (
+                    code,
+                    String::from_utf8_lossy(&out).into_owned(),
+                    String::from_utf8_lossy(&err).into_owned(),
+                )
+            })
+            .join()
+            .unwrap()
+        };
+
+        // 2) 工头派生子 Worker:自动建外部 Worktree + 水合 `.env.local` + 提交并通过 `--verify`
+        let (code, spawn_out, spawn_err) = call_cli(
+            foreman_id,
+            vec![
+                "spawn".into(),
+                "--name".into(),
+                "auth-worker".into(),
+                "--agent".into(),
+                "shell".into(),
+                "--prompt".into(),
+                "cp .env.local verified.txt && git add verified.txt && git commit -m 'worker commit'"
+                    .into(),
+                "--verify".into(),
+                "grep -q 'API_PORT=9090' verified.txt".into(),
+                "--json".into(),
+            ],
+        );
+        assert_eq!(code, 0, "spawn failed: err={spawn_err} out={spawn_out}");
+        let spawned: crate::fleet::BridgeSpawnPayload =
+            serde_json::from_str(&spawn_out).expect("parse spawn json");
+        let child_id = spawned.task.id;
+        assert_eq!(spawned.task.parent_task_id, Some(foreman_id));
+        let wt_path = PathBuf::from(spawned.worktree_path.as_ref().expect("worktree_path"));
+        assert!(wt_path.is_dir());
+        assert!(
+            !wt_path.starts_with(&repo_dir),
+            "worktree must live outside business repo: {}",
+            wt_path.display()
+        );
+        // 主业务仓库内绝无 `.worktrees` 或 `.vibeterm` 污染
+        assert!(!repo_dir.join(".worktrees").exists());
+        assert!(!repo_dir.join(".vibeterm").exists());
+
+        // 3) `max_depth = 1` 硬锁:子 Worker 再次 `spawn` 孙任务必须以退出码 2 被拒绝
+        let (sub_code, _, sub_err) = call_cli(
+            child_id,
+            vec![
+                "spawn".into(),
+                "--name".into(),
+                "grandchild".into(),
+                "--agent".into(),
+                "shell".into(),
+                "--prompt".into(),
+                "echo nope".into(),
+            ],
+        );
+        assert_eq!(sub_code, 2);
+        assert!(sub_err.contains("max_depth = 1"), "sub_err={sub_err}");
+
+        // 3b) Token 作用域防伪造校验:即便子 Worker 在环境变量中把 VIBETERM_TASK_ID 篡改为父工头 ID,
+        //     服务端仍严格以 scoped token 绑定的 child_id 判定身份并拦截越权 spawn / cleanup。
+        {
+            let addr_c = addr_str.clone();
+            let child_tok = bridge.token_for_scope(Some(child_id), Some(0));
+            let spoofed_foreman = foreman_id.to_string();
+            let (sp_code, _, sp_err) = std::thread::spawn(move || {
+                let env_fn = |k: &str| match k {
+                    "VIBETERM_BRIDGE_ADDR" => Some(addr_c.clone()),
+                    "VIBETERM_BRIDGE_TOKEN" => Some(child_tok.clone()),
+                    "VIBETERM_TASK_ID" => Some(spoofed_foreman.clone()),
+                    _ => None,
+                };
+                let mut out = Vec::new();
+                let mut err = Vec::new();
+                let code = run_cli_with_io(
+                    &[
+                        "spawn".into(),
+                        "--name".into(),
+                        "spoof".into(),
+                        "--prompt".into(),
+                        "echo no".into(),
+                    ],
+                    &env_fn,
+                    &mut out,
+                    &mut err,
+                );
+                (code, out, String::from_utf8_lossy(&err).into_owned())
+            })
+            .join()
+            .unwrap();
+            assert_eq!(sp_code, 2, "spoofed VIBETERM_TASK_ID must still be blocked");
+            assert!(sp_err.contains("max_depth = 1"), "sp_err={sp_err}");
+        }
+
+        // 4) 子任务 `set-status` 与 `report`
+        let (st_code, _, st_err) =
+            call_cli(child_id, vec!["set-status".into(), "1/1 checks".into()]);
+        assert_eq!(st_code, 0, "set-status err={st_err}");
+        let (rep_code, _, rep_err) = call_cli(
+            child_id,
+            vec!["report".into(), "progress checkpoint".into()],
+        );
+        assert_eq!(rep_code, 0, "report err={rep_err}");
+
+        // 5) 轮询等待后台 FleetMonitor 完成 `--verify` 并将 `worker_done` 投递进工头 Inbox
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let mut saw_verified_done = false;
+        while Instant::now() < deadline {
+            let (ib_code, ib_out, _) = call_cli(
+                foreman_id,
+                vec!["inbox".into(), "--peek".into(), "--json".into()],
+            );
+            assert_eq!(ib_code, 0);
+            let inbox: crate::fleet::BridgeInboxPayload =
+                serde_json::from_str(&ib_out).expect("parse inbox");
+            if inbox.messages.iter().any(|m| {
+                m.from_task_id == child_id
+                    && m.kind == crate::fleet::InboxEventKind::WorkerDone
+                    && m.verify_status.as_deref() == Some("passed")
+            }) {
+                saw_verified_done = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        assert!(saw_verified_done, "expected verified worker_done in inbox");
+
+        // 正式读取并消费 Inbox(unread 归零)
+        let (ib_code, ib_out, _) = call_cli(foreman_id, vec!["inbox".into(), "--json".into()]);
+        assert_eq!(ib_code, 0);
+        let consumed: crate::fleet::BridgeInboxPayload = serde_json::from_str(&ib_out).unwrap();
+        assert_eq!(consumed.unread_remaining, 0);
+        assert!(consumed.messages.len() >= 2);
+
+        // 6) 独立 `vibeterm verify` 命令:通过返回 0,失败返回退出码 4
+        let (v_ok, _, _) = call_cli(
+            foreman_id,
+            vec![
+                "verify".into(),
+                format!("#{child_id}"),
+                "--cmd".into(),
+                "test -f verified.txt".into(),
+            ],
+        );
+        assert_eq!(v_ok, 0);
+        let (v_fail, _, _) = call_cli(
+            foreman_id,
+            vec![
+                "verify".into(),
+                format!("#{child_id}"),
+                "--cmd".into(),
+                "test -f nonexistent_file.xyz".into(),
+            ],
+        );
+        assert_eq!(v_fail, 4);
+
+        // 7) 保留自动水合的未改动 `.env.local` 在外部 Worktree 中(验证宿主不会把自带水合文件误判为未提交脏改动),
+        //    把分支合并回主工头后测试 `vibeterm cleanup --done` 一键回收子任务、外部 Worktree 目录及已合并 `vt/*` 分支
+        assert!(wt_path.join(".env.local").is_file());
+        let worker_branch = spawned.branch.expect("worker branch");
+        assert!(std::process::Command::new("git")
+            .args(["merge", "--ff-only", &worker_branch])
+            .current_dir(&repo_dir)
+            .status()
+            .unwrap()
+            .success());
+
+        let (cl_code, cl_out, cl_err) = call_cli(
+            foreman_id,
+            vec!["cleanup".into(), "--done".into(), "--json".into()],
+        );
+        assert_eq!(cl_code, 0, "cleanup err={cl_err} out={cl_out}");
+        let cl_payload: crate::fleet::BridgeCleanupPayload = serde_json::from_str(&cl_out).unwrap();
+        assert_eq!(cl_payload.cleaned.len(), 1);
+        assert_eq!(cl_payload.cleaned[0].task_id, child_id);
+        assert!(cl_payload.cleaned[0].branch_deleted);
+        assert!(
+            !wt_path.exists(),
+            "external worktree directory must be removed"
+        );
+        assert!(tasks.task_dto(child_id).unwrap().is_none());
+
+        monitor_task.abort();
         server_task.abort();
         terminals.close_all();
     }

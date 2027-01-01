@@ -327,6 +327,25 @@ fn find_unix_user_cli(name: &str, cwd: &std::path::Path) -> Option<std::path::Pa
     which::which_in(name, Some(&joined), cwd).ok()
 }
 
+/// 检测指定 AI CLI(`claude` / `codex` / `agy` / `grok`)是否在本机可用(兼容 GUI 启动 PATH、Windows `.ps1` shim 与用户级 `~/.local/bin`、`~/.grok/bin`)。
+pub(crate) fn is_ai_cli_installed(target: &str) -> bool {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    #[cfg(target_os = "windows")]
+    {
+        let search_path = build_windows_search_path();
+        which::which_in(target, Some(&search_path), &cwd).is_ok()
+            || find_windows_ps1(target, &search_path).is_some()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        which::which(target).is_ok()
+            || find_unix_user_cli(target, &cwd).is_some()
+            || login_shell_path()
+                .and_then(|p| which::which_in(target, Some(&p), &cwd).ok())
+                .is_some()
+    }
+}
+
 fn detect_ai_clis_blocking() -> Vec<CliStatus> {
     // 深度适配的四家 AI CLI (claude / codex / agy / grok)
     let targets = ["claude", "codex", "agy", "grok"];

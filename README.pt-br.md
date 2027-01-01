@@ -23,8 +23,8 @@ Um gerenciador de terminal moderno para vibe coding. Local primeiro, CJK nativo.
 
 ## Ele não roda seus agentes por você. Só fica de olho neles.
 
-- **Nunca toca na sua config** — Descobre o estado observando: lê a saída e monitora arquivos só de leitura. Nunca escreve em ~/.claude ou ~/.codex, não instala hooks, não sobe serviços em segundo plano. Nem um byte da config dos seus agentes é tocado.
-- **Mantém um monte de agentes sob controle** — Com alguns agentes já vira bagunça. Ele joga pra cima os travados e os que estão te esperando, então você não precisa abrir cada um pra ver quem precisa de você.
+- **Nunca toca na sua config** — Detecta o estado apenas observando a saída e lendo sessões em modo somente leitura — sem hooks, sem editar dotfiles e zero poluição nos seus repositórios Git. A comunicação entre tarefas e frotas Foreman usa um único vibeterm/SKILL.md global e leve, removido de forma limpa ao desativar.
+- **Mantém um monte de agentes sob controle** — Destaca tarefas aguardando aprovação, travadas ou com conflito de arquivos, além de permitir diálogo entre janelas e frotas de workers em worktrees externos (Claude / Codex / Antigravity / Grok) com validação --verify.
 - **Um terminal continua um terminal** — Faz bem o básico de um terminal. Sem inchaço de recursos, sem pretensão de virar uma bancada de agentes.
 - **CJK que simplesmente funciona** — Caracteres largos, entrada IME, copiar com emoji no meio — aquilo que os terminais em inglês vivem errando, aqui resolvido.
 - **Tudo fica na sua máquina** — Sem login, sem coleta de dados, offline por padrão. Só se conecta à internet quando você mesmo verifica se há atualizações, e mesmo assim só lê.
@@ -66,10 +66,10 @@ _Todos os recursos comuns de terminal, mais percepção de estado e orquestraç�
 Três jeitos de observar, mais monitoramento de arquivos só de leitura. Sem hooks, sem login, nada escrito.
 
 1. **Sequências OSC 133 / 633** — Marcadores de limite de comando da integração do shell. A camada mais confiável: sabe exatamente quando um comando começa, termina ou fica esperando entrada.
-2. **Ler a saída do agente** — Compara os prompts de autorização de 12 agentes comuns para identificar quando algum deles está esperando você.
+2. **Ler a saída do agente** — Compara os prompts de autorização de 14 agentes comuns (com suporte profundo para Claude Code, Codex, Antigravity e Grok) para identificar quando algum está esperando você.
 3. **Aquele spinner no título** — Se o spinner braille no título da janela está girando, o agente está trabalhando.
 
-> **A regra: não mexe nas suas coisas** — Nunca escreve em ~/.claude ou ~/.codex, não instala hook, não sobe serviço em segundo plano. Todo estado é observado, nunca injetado.
+> **A regra: não mexe nas suas coisas** — Zero hooks, zero alterações em dotfiles, zero sujeira nos seus repositórios Git (worktrees externos ficam em ~/.vibeterm/worktrees/). O SKILL.md global opcional é removido sem deixar rastros ao desligar.
 
 ## Nenhum dos grandes terminais de IA em inglês leva o CJK a sério.
 

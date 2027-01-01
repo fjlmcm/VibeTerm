@@ -70,12 +70,14 @@ export const TerminalTab: Component = () => {
   const [shellIntegration, setShellIntegrationSig] = createSignal(true);
   const [agentBridge, setAgentBridgeSig] = createSignal(true);
   const [newTaskPosition, setNewTaskPositionSig] = createSignal<NewTaskPosition>("bottom");
+  const [maxConcurrentWorkers, setMaxConcurrentWorkersSig] = createSignal(6);
   onMount(async () => {
     try {
       const cfg = await ipc.getConfig();
       setShellIntegrationSig(cfg.shell_integration);
       setAgentBridgeSig(cfg.agent_bridge ?? true);
       setNewTaskPositionSig(cfg.new_task_position ?? "bottom");
+      setMaxConcurrentWorkersSig(cfg.max_concurrent_workers ?? 6);
     } catch {
       /* 取不到就保持默认 */
     }
@@ -93,6 +95,13 @@ export const TerminalTab: Component = () => {
     ipc
       .setNewTaskPosition(pos)
       .catch((e) => console.warn("[settings] setNewTaskPosition failed", e));
+  };
+  const changeMaxConcurrentWorkers = (raw: number) => {
+    const clamped = Math.max(1, Math.min(64, Math.round(raw)));
+    setMaxConcurrentWorkersSig(clamped);
+    ipc
+      .setMaxConcurrentWorkers(clamped)
+      .catch((e) => console.warn("[settings] setMaxConcurrentWorkers failed", e));
   };
 
   return (
@@ -351,6 +360,32 @@ export const TerminalTab: Component = () => {
         <div style={{ "font-size": "11px", color: "var(--color-text-2)", "line-height": "1.5", "padding-left": "24px" }}>
           {t("settings.terminal.agent_bridge_hint")}
         </div>
+
+        <Field
+          label={t("settings.terminal.max_concurrent_workers")}
+          hint={t("settings.terminal.max_concurrent_workers_hint")}
+        >
+          <input
+            type="number"
+            data-testid="input-max-concurrent-workers"
+            min={1}
+            max={64}
+            value={maxConcurrentWorkers()}
+            onInput={(e) => {
+              const n = parseInt(e.currentTarget.value, 10);
+              if (Number.isFinite(n)) changeMaxConcurrentWorkers(n);
+            }}
+            onChange={(e) => {
+              const n = parseInt(e.currentTarget.value, 10);
+              const next = Number.isFinite(n)
+                ? Math.max(1, Math.min(64, Math.round(n)))
+                : maxConcurrentWorkers();
+              changeMaxConcurrentWorkers(next);
+              e.currentTarget.value = String(next);
+            }}
+            style={{ ...inputStyle(), width: "72px" }}
+          />
+        </Field>
       </section>
     </div>
   );

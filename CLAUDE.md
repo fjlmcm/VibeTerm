@@ -3,7 +3,7 @@
 ---
 
 ## 一句话项目定位
-> 一个**现代化、CJK 一等公民的本地优先终端管理器**(Tauri 2 + Rust + SolidJS + xterm.js);为多 AI agent 工作流提供**纯嗅探的 agent 状态(OSC 0/2 标题 spinner + OSC 133/633 + 输出时序)/ Stalled 卡死检测**等针对性增强;坚守"**终端是终端**",不做 agent 工作台。**零侵入**——纯嗅探 + 只读文件监听,绝不写 `~/.claude`/`~/.codex`,无 hook、无账号、无遥测、不主动联网。MIT 开源。
+> 一个**现代化、CJK 一等公民的本地优先终端与多 Agent 军团控制面**(Tauri 2 + Rust + SolidJS + xterm.js);为多 AI agent 工作流提供**纯嗅探的 agent 状态(OSC 0/2 标题 spinner + OSC 133/633 + 输出时序)/ Stalled 卡死检测**与**跨任务沟通及工头 → 军团(`vibeterm spawn / inbox / verify`)编排**。状态采集坚持纯嗅探 + 只读会话监听(无 hook、无账号、无遥测、不主动联网);跨任务能力仅托管可一键干净卸载的全局 `vibeterm/SKILL.md`,自动 Worktree 统一落 `~/.vibeterm/worktrees/`,**零业务 Git 仓库污染**。MIT 开源。
 
 ---
 
@@ -88,7 +88,7 @@ CI(`.github/workflows/ci.yml`):lint(含 `cargo test --bin vibeterm`、`eslint --
 
 ## 红线与约束(务必遵守)
 
-1. **零侵入是底线**:agent 状态只能纯嗅探 + 只读监听;**绝不写** `~/.claude`/`~/.codex`。agent hook 层已彻底删除——**不要复活**,不要为"更精确"再引入任何写 agent 配置 / 起 hook server 的方案。改动后用 `grep` 确认无 install 调用、`ps` 确认无多余 server。
+1. **零业务仓库污染 & 无 Hook 纯嗅探**:agent 状态只能纯嗅探 + 只读监听(不装任何 agent hook / 不改用户 shell dotfiles / 绝不在用户业务 Git 仓库内写 `.worktrees` 或 `.vibeterm` 文件)。唯一允许落入用户级 AI 目录的是由 `skill_sync.rs` 托管的精炼全局 `vibeterm/SKILL.md`(带 `managed-by: vibeterm` 守卫,关闭 `agent_bridge` 即自动卸载干净);军团自动创建的 Worktree 一律落 `~/.vibeterm/worktrees/`。
 2. **配置隔离(踩过坑,排查绕过很久)**:`VIBETERM_CONFIG_DIR` 仅在 **debug 构建**生效,release 无条件落 `~/Library/Application Support/VibeTerm`(防环境变量注入的安全门,在 `vibeterm-config::config_dir()`)。
    - 任何 smoke / 手动启动二进制前先 `export VIBETERM_CONFIG_DIR=/tmp/vt-$$`,否则抢用户真实 `tasks.json`——用户已删任务会"复活"。
    - `cargo test` 里凡用 `TaskRegistry::new()` 的测试,**首行必须** `let _cfg = isolated_config();`(见 `vibeterm-core/tests/flows.rs`),否则污染真实 `tasks.json`。

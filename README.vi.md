@@ -23,8 +23,8 @@ Trình quản lý terminal hiện đại cho vibe coding. Cục bộ trước, C
 
 ## Nó không chạy agent thay bạn. Chỉ trông chừng chúng thôi.
 
-- **Không bao giờ đụng vào cấu hình của bạn** — Nó hiểu trạng thái bằng cách quan sát: đọc output, theo dõi tệp ở chế độ chỉ đọc. Không bao giờ ghi vào ~/.claude hay ~/.codex, không cài hook, không chạy dịch vụ nền. Không một byte cấu hình agent nào bị đụng tới.
-- **Quản được cả đống agent** — Chỉ cần vài agent là đã rối. Nó đẩy lên trên những cái bị kẹt và những cái đang đợi bạn, để bạn khỏi phải mở từng cái xem ai cần mình.
+- **Không bao giờ đụng vào cấu hình của bạn** — Nhận diện trạng thái thuần túy bằng cách đọc output và theo dõi phiên ở chế độ chỉ đọc — không cài hook, không sửa dotfiles, không làm bẩn kho Git dự án. Giao tiếp liên tác vụ và quân đoàn Foreman chỉ dùng một tệp vibeterm/SKILL.md toàn cục gọn nhẹ, tự gỡ sạch khi tắt.
+- **Quản được cả đống agent** — Làm nổi bật các tác vụ đang chờ duyệt, bị kẹt hoặc xung đột tệp, đồng thời hỗ trợ AI trao đổi xuyên cửa sổ và khởi chạy quân đoàn worker trên worktree ngoài (Claude / Codex / Antigravity / Grok) kèm cổng kiểm tra --verify.
 - **Terminal vẫn là terminal** — Làm tốt những thứ cơ bản của một terminal. Không nhồi tính năng, không tham vọng thành bàn làm việc cho agent.
 - **CJK chạy ngon lành** — Ký tự rộng, nhập IME, sao chép có emoji bên trong — những thứ terminal phương Tây hay làm hỏng, ở đây xử lý đàng hoàng.
 - **Mọi thứ ở lại trên máy bạn** — Không đăng nhập, không thu thập dữ liệu, mặc định ngoại tuyến. Chỉ lên mạng khi bạn tự kiểm tra cập nhật, mà cũng chỉ đọc.
@@ -66,10 +66,10 @@ _Đủ các tính năng terminal thường thấy, cộng thêm nhận biết tr
 Ba cách quan sát, cộng theo dõi tệp chỉ đọc. Không hook, không đăng nhập, không ghi gì cả.
 
 1. **Chuỗi OSC 133 / 633** — Dấu ranh giới lệnh từ tích hợp shell. Lớp đáng tin nhất: biết chính xác khi nào một lệnh bắt đầu, kết thúc hay đang chờ nhập.
-2. **Đọc output của agent** — Đối chiếu lời nhắc cấp quyền của 12 agent phổ biến để biết khi nào một cái đang đợi bạn.
+2. **Đọc output của agent** — Đối chiếu lời nhắc cấp quyền của 14 agent phổ biến (tích hợp sâu phiên làm việc cho Claude Code, Codex, Antigravity và Grok) để biết chính xác khi nào agent đang đợi bạn.
 3. **Spinner trên thanh tiêu đề** — Nếu biểu tượng quay kiểu braille trên thanh tiêu đề cửa sổ đang chạy, tức là agent đang làm việc.
 
-> **Lằn ranh: không đụng vào đồ của bạn** — Không bao giờ ghi vào ~/.claude hay ~/.codex, không cài hook, không chạy dịch vụ nền. Mọi trạng thái đều được quan sát, không bao giờ chèn vào.
+> **Lằn ranh: không đụng vào đồ của bạn** — Không hook, không sửa dotfiles, không làm bẩn kho Git dự án (worktree ngoài nằm tại ~/.vibeterm/worktrees/). Tệp SKILL.md toàn cục tùy chọn sẽ được gỡ sạch ngay khi bạn tắt công tắc.
 
 ## Không một terminal AI lớn nào bằng tiếng Anh coi trọng CJK.
 

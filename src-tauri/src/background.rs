@@ -8,7 +8,7 @@ use vibeterm_ipc::TerminalId;
 use vibeterm_status::StatusDetector;
 
 use crate::{
-    emit_tasks_changed, maybe_persistent_remind, notify_status_transition, now_ms,
+    emit_tasks_changed_coalesced, maybe_persistent_remind, notify_status_transition, now_ms,
     poll_agent_turn_for_terminal, refresh_dock_badge, validated_worktree_path, AppState,
 };
 
@@ -116,6 +116,7 @@ pub(crate) fn start_background_tasks(app: &tauri::AppHandle) {
             }
             let procs = vibeterm_status::ProcessTable::snapshot();
             let mut any_changed = false;
+            let mut turn_dirty = false;
             for (task_id, term_ids) in pairs {
                 // **per-terminal**:一个 task 可分屏多个 agent,逐终端独立识别 + 独立完成检测,
                 // 不再只认第一个 agent(否则后开的 agent 完成检测不到 → 不通知 + 答完误判黄圈)。
@@ -138,14 +139,16 @@ pub(crate) fn start_background_tasks(app: &tauri::AppHandle) {
                 // (watcher 不可靠 + 不知 per-terminal 归属;这里 task_id + term_id + cwd 都精确。)
                 for (term_id, kind, agent_pid) in &agent_per_term {
                     if let Some(kind) = kind {
-                        poll_agent_turn_for_terminal(
+                        if poll_agent_turn_for_terminal(
                             &app_for_agent,
                             &state,
                             task_id,
                             *term_id,
                             kind,
                             *agent_pid,
-                        );
+                        ) {
+                            turn_dirty = true;
+                        }
                     }
                 }
                 // 按 per-terminal 嗅探到的 agent kind:
@@ -199,8 +202,11 @@ pub(crate) fn start_background_tasks(app: &tauri::AppHandle) {
                     }
                 }
             }
-            if any_changed {
-                emit_tasks_changed(&app_for_agent, &state.tasks);
+            if any_changed || turn_dirty {
+                emit_tasks_changed_coalesced(&app_for_agent);
+                if turn_dirty {
+                    refresh_dock_badge(&app_for_agent, &state.tasks);
+                }
             }
         });
     if let Err(e) = spawned {
@@ -244,18 +250,19 @@ pub(crate) fn start_background_tasks(app: &tauri::AppHandle) {
             // 清理已删任务的快照
             prev.retain(|k, _| alive.contains(k));
             if any_changed {
-                emit_tasks_changed(&app_for_tail, &state.tasks);
+                emit_tasks_changed_coalesced(&app_for_tail);
             }
         }
     });
 
-    // worktree 状态轮询(5s/轮)
-    //   仅扫挂了 worktree 的 task,对每个跑 `git status --porcelain=v2 --branch`。
-    //   有任意字段变化 → emit tasks_changed。
-    //   只在内存更新(update_worktree_status 不写盘),IO 噪音低。
+    // worktree 状态轮询(活跃任务 5s/轮,静默任务 60s/轮,最多 4 路并发)
+    //   避免 50~100 个静默 worktree 每 5s 串行拉起 100 次 `git status` 子进程风暴。
     let app_for_poll = app.clone();
     tauri::async_runtime::spawn(async move {
         let interval = std::time::Duration::from_secs(5);
+        let idle_refresh = std::time::Duration::from_secs(60);
+        let mut last_polled: std::collections::HashMap<vibeterm_ipc::TaskId, std::time::Instant> =
+            std::collections::HashMap::new();
         loop {
             tokio::time::sleep(interval).await;
             let state = match app_for_poll.try_state::<AppState>() {
@@ -267,47 +274,92 @@ pub(crate) fn start_background_tasks(app: &tauri::AppHandle) {
                 Err(_) => continue,
             };
             if pairs.is_empty() {
+                last_polled.clear();
                 continue;
             }
-            let mut any_changed = false;
+            let alive_ids: std::collections::HashSet<vibeterm_ipc::TaskId> =
+                pairs.iter().map(|(id, _)| *id).collect();
+            last_polled.retain(|id, _| alive_ids.contains(id));
+
+            let active_main = state.tasks.active_main();
+            let term_map: std::collections::HashMap<vibeterm_ipc::TaskId, Vec<TerminalId>> = state
+                .tasks
+                .task_terminal_ids()
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+
+            let mut due: Vec<(vibeterm_ipc::TaskId, vibeterm_ipc::WorktreeRef)> = Vec::new();
             for (task_id, wt) in pairs {
-                let raw_wt = wt.worktree_path.clone();
-                let wt_path =
-                    match tokio::task::spawn_blocking(move || validated_worktree_path(&raw_wt))
-                        .await
-                        .ok()
-                        .flatten()
-                    {
-                        Some(p) => p,
-                        None => continue,
-                    };
-                let st = match vibeterm_git::worktree_status(&wt_path).await {
-                    Ok(s) => s,
-                    Err(e) => {
-                        tracing::debug!(?task_id, err = %e, "worktree status poll failed");
-                        continue;
-                    }
+                let is_active = active_main == Some(task_id);
+                let has_recent_pty = term_map
+                    .get(&task_id)
+                    .map(|tids| {
+                        tids.iter().any(|tid| {
+                            state
+                                .status_detectors
+                                .lock()
+                                .ok()
+                                .and_then(|m| m.get(tid).cloned())
+                                .and_then(|d| {
+                                    d.lock().ok().map(|g| g.since_last_chunk_ms() <= 15_000)
+                                })
+                                .unwrap_or(false)
+                        })
+                    })
+                    .unwrap_or(false);
+                let stale = match last_polled.get(&task_id) {
+                    None => true,
+                    Some(t) => t.elapsed() >= idle_refresh,
                 };
-                let changed = st.head != wt.head
-                    || st.branch != wt.branch
-                    || st.is_dirty != wt.is_dirty
-                    || st.ahead != wt.ahead
-                    || st.behind != wt.behind;
-                if changed {
-                    let _ = state.tasks.update_worktree_status(
-                        task_id,
-                        st.head,
-                        st.branch,
-                        st.is_dirty,
-                        st.ahead,
-                        st.behind,
-                        now_ms(),
-                    );
-                    any_changed = true;
+                if is_active || has_recent_pty || stale {
+                    last_polled.insert(task_id, std::time::Instant::now());
+                    due.push((task_id, wt));
+                }
+            }
+            if due.is_empty() {
+                continue;
+            }
+
+            let mut any_changed = false;
+            for chunk in due.chunks(4) {
+                let mut set = tokio::task::JoinSet::new();
+                for (task_id, wt) in chunk.iter().cloned() {
+                    set.spawn(async move {
+                        let raw_wt = wt.worktree_path.clone();
+                        let wt_path =
+                            tokio::task::spawn_blocking(move || validated_worktree_path(&raw_wt))
+                                .await
+                                .ok()
+                                .flatten()?;
+                        let st = vibeterm_git::worktree_status(&wt_path).await.ok()?;
+                        Some((task_id, wt, st))
+                    });
+                }
+                while let Some(res) = set.join_next().await {
+                    let Some((task_id, _wt, st)) = res.ok().flatten() else {
+                        continue;
+                    };
+                    if state
+                        .tasks
+                        .update_worktree_status_with_files(
+                            task_id,
+                            st.head,
+                            st.branch,
+                            st.is_dirty,
+                            st.ahead,
+                            st.behind,
+                            st.changed_files,
+                            now_ms(),
+                        )
+                        .unwrap_or(false)
+                    {
+                        any_changed = true;
+                    }
                 }
             }
             if any_changed {
-                emit_tasks_changed(&app_for_poll, &state.tasks);
+                emit_tasks_changed_coalesced(&app_for_poll);
             }
         }
     });
@@ -330,6 +382,7 @@ pub(crate) fn start_background_tasks(app: &tauri::AppHandle) {
                     Ok(m) => m.iter().map(|(k, v)| (*k, v.clone())).collect(),
                     Err(_) => continue,
                 };
+            let mut any_tick_changed = false;
             for (tid, det) in detectors {
                 let (new_state, idle_by_osc, epoch) = {
                     let mut d = det.lock().unwrap_or_else(|p| p.into_inner());
@@ -342,11 +395,11 @@ pub(crate) fn start_background_tasks(app: &tauri::AppHandle) {
                     .tasks
                     .update_terminal_status_with_epoch(tid, s, idle_by_osc, epoch)
                 {
+                    any_tick_changed = true;
                     let _ = app_for_status_tick.emit(
                         "task_status_changed",
                         serde_json::json!({"task_id": task_id, "status": s}),
                     );
-                    emit_tasks_changed(&app_for_status_tick, &state.tasks);
                     let app_n = app_for_status_tick.clone();
                     let tasks_n = state.tasks.clone();
                     let _ = tokio::task::spawn_blocking(move || {
@@ -363,6 +416,9 @@ pub(crate) fn start_background_tasks(app: &tauri::AppHandle) {
                     })
                     .await;
                 }
+            }
+            if any_tick_changed {
+                emit_tasks_changed_coalesced(&app_for_status_tick);
             }
             // 每轮 tick 末尾:仅在存在未看完成或活跃计时器时才进 blocking 池检查持续提醒,
             // 避免每 200ms 阻塞 tokio worker 线程。

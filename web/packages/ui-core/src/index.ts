@@ -7,7 +7,13 @@ export { t, tOr, promptDisplayName, promptDisplayContent, setLang, currentLang, 
 export type { Lang } from "./i18n";
 export { Terminal, getTerminalFontSize, setTerminalFontSize, requestRenderRepair, performEditCopy, performSelectAll, performFindInTerminal } from "./terminal";
 export { shellQuoteOne, shellQuotePaths } from "./terminal/shell-quote";
-export { loadSavedScrollback, startScrollbackAutosave, flushScrollbackNow } from "./scrollback";
+export {
+  loadSavedScrollback,
+  startScrollbackAutosave,
+  flushScrollbackNow,
+  markScrollbackDirty,
+  pruneScrollbackForTasks,
+} from "./scrollback";
 export {
   terminalFontFamily,
   terminalLineHeight,
@@ -40,7 +46,7 @@ export {
   type CursorStyle,
   type ExternalEditor,
 } from "./terminal/prefs";
-export { TaskList } from "./tasklist";
+export { TaskList, computeTreeTaskOrder, isTaskAttention } from "./tasklist";
 export { Titlebar } from "./titlebar";
 export {
   SplitView,

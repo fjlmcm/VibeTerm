@@ -123,6 +123,10 @@ export async function closeTask(id: TaskId): Promise<void> {
   return invoke("close_task", { id });
 }
 
+export async function cleanupDoneWorkers(parentId: TaskId | null): Promise<number> {
+  return invoke<number>("cleanup_done_workers", { parentId });
+}
+
 export async function renameTask(id: TaskId, name: string): Promise<void> {
   return invoke("rename_task", { id, name });
 }
@@ -196,6 +200,10 @@ export async function setNewTaskPosition(
   position: NewTaskPosition,
 ): Promise<void> {
   return invoke<void>("set_new_task_position", { position });
+}
+
+export async function setMaxConcurrentWorkers(count: number): Promise<void> {
+  return invoke<void>("set_max_concurrent_workers", { count });
 }
 
 export async function setActiveTheme(id: string): Promise<Theme> {
@@ -578,6 +586,16 @@ export async function gitRemoveWorktree(
 
 export async function setMenuLang(lang: string): Promise<void> {
   return invoke("set_menu_lang", { lang });
+}
+
+/** 某终端底层 PTY 退出时后端发出的清理事件 — 供主窗口同步剔除失效的 slotToTerm 映射。 */
+export function onTerminalExited(
+  handler: (p: { terminal_id: TerminalId; exit_code: number | null }) => void,
+): Promise<UnlistenFn> {
+  return tauriListen<{ terminal_id: TerminalId; exit_code: number | null }>(
+    "terminal_exited",
+    (e) => handler(e.payload),
+  );
 }
 
 /** macOS 菜单投递给当前聚焦窗口的窗口级动作(edit_copy / edit_select_all / find_in_terminal / split_* / close_terminal 等)。 */

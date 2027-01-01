@@ -65,6 +65,18 @@ pub(crate) fn is_safe_session_id(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
+/// 读取经过安全校验的自定义本地配置目录环境变量(如 `CODEX_HOME` / `CLAUDE_CONFIG_DIR`):
+/// 必须为非空、绝对本地路径,且非 UNC/设备路径。
+pub(crate) fn validated_env_dir(var: &str) -> Option<std::path::PathBuf> {
+    let raw = std::env::var(var).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || is_unc_or_device_path(trimmed) {
+        return None;
+    }
+    let p = std::path::PathBuf::from(trimmed);
+    p.is_absolute().then_some(p)
+}
+
 /// 规范化工作目录字符串(剥离 Windows `\\?\` / `\\?\UNC\` 扩展前缀与尾部斜杠,Windows 下统一小写反斜杠)。
 pub(crate) fn normalize_cwd_str(p: &str) -> String {
     let trimmed = p.trim();
@@ -86,7 +98,7 @@ pub(crate) fn normalize_cwd_str(p: &str) -> String {
     }
     #[cfg(windows)]
     {
-        s.replace('/', "\\").to_ascii_lowercase()
+        s.replace('/', "\\").to_lowercase()
     }
     #[cfg(not(windows))]
     {

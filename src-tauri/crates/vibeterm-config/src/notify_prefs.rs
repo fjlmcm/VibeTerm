@@ -167,8 +167,8 @@ pub struct NotifyFile {
     #[serde(default)]
     pub quiet_hours: QuietHours,
     /// 主窗口在前台、但完成的不是当前选中任务时,仍轻提示(前端音效 + 任务列表行高亮,
-    /// 不弹系统横幅 —— macOS 前台横幅本就常被吞)。关 → 维持"前台一律静默"。默认开。
-    #[serde(default = "default_true")]
+    /// 不弹系统横幅 —— macOS 前台横幅本就常被吞)。关 → 维持"前台一律静默"。默认不启用。
+    #[serde(default)]
     pub notify_focused_other_task: bool,
     /// Dock 图标角标显示"未看完成数"(聚合状态 = Done 的任务数),用户切到该任务后自动减一。
     /// 安静的持续提醒,不响铃、不弹横幅,复用现有 seen/Done 模型。默认开。
@@ -197,7 +197,7 @@ impl Default for NotifyFile {
             enabled: true,
             events: EventsPrefs::default(),
             quiet_hours: QuietHours::default(),
-            notify_focused_other_task: true,
+            notify_focused_other_task: false,
             dock_badge_unseen: true,
             persistent_unseen_sound: false,
             persistent_remind_secs: 30,
@@ -299,7 +299,10 @@ mod tests {
         assert_eq!(parsed.events.done.sound.as_deref(), Some("ringtone2"));
         assert_eq!(parsed.events.waiting_input.sound.as_deref(), Some("tone20"));
         // 多 agent 提醒新字段默认值
-        assert!(parsed.notify_focused_other_task, "前台非当前任务提示默认开");
+        assert!(
+            !parsed.notify_focused_other_task,
+            "前台非当前任务提示默认不启用"
+        );
         assert!(parsed.dock_badge_unseen, "Dock 角标默认开");
         assert!(!parsed.persistent_unseen_sound, "持续声音提醒默认关");
     }
@@ -332,7 +335,10 @@ mod tests {
         assert!(parsed.enabled);
         assert_eq!(parsed.events.waiting_input.sound.as_deref(), Some("Tink"));
         // 旧 notify.toml 缺新字段 → 走 #[serde(default)],不破坏现有配置
-        assert!(parsed.notify_focused_other_task, "旧 toml 缺字段 → 默认开");
+        assert!(
+            !parsed.notify_focused_other_task,
+            "旧 toml 缺字段 → 默认不启用"
+        );
         assert!(parsed.dock_badge_unseen, "旧 toml 缺字段 → 默认开");
         assert!(!parsed.persistent_unseen_sound, "旧 toml 缺字段 → 默认关");
     }

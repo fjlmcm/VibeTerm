@@ -23,8 +23,8 @@ Vibe coding için modern bir terminal yöneticisi. Önce yerel, CJK doğal. Ajan
 
 ## Ajanlarını senin yerine çalıştırmaz. Sadece onlara göz kulak olur.
 
-- **Yapılandırmana asla dokunmaz** — Durumu izleyerek anlar: çıktıyı okur, dosyaları salt okunur izler. ~/.claude veya ~/.codex'e asla yazmaz, hook kurmaz, arka plan servisi başlatmaz. Ajan yapılandırmanın tek baytına bile dokunulmaz.
-- **Bir sürü ajanı dizginler** — Ajan sayısı artınca işler karışır. Takılanları ve seni bekleyenleri yukarı çıkarır, böylece kime bakman gerektiğini görmek için hepsini tek tek açmana gerek kalmaz.
+- **Yapılandırmana asla dokunmaz** — Durumu yalnızca terminal çıktısını koklayarak ve oturum dosyalarını salt okunur izleyerek anlar — hook yok, dotfile değişikliği yok, proje Git depolarında sıfır kirlilik. Görevler arası iletişim ve Foreman filosu, kapatıldığında tertemiz kaldırılan tek bir hafif global vibeterm/SKILL.md kullanır.
+- **Bir sürü ajanı dizginler** — Onay bekleyen, takılan veya dosya çakışması yaşayan görevleri öne çıkarır; pencereler arası AI iletişimini ve harici worktree üzerinde çalışan worker filolarını (Claude / Codex / Antigravity / Grok + --verify kapıları) destekler.
 - **Terminal terminal kalır** — Terminalin temel işlerini iyi yapar. Özellik şişkinliği yok, ajan tezgâhına dönüşme hevesi yok.
 - **Çalışan CJK** — Geniş karakterler, IME girişi, içinde emoji olan kopyalama — İngilizce terminallerin sürekli yanlış yaptığı şeyler, burada doğru çözülmüş.
 - **Her şey senin makinende kalır** — Giriş yok, veri toplama yok, varsayılan çevrimdışı. Yalnızca sen güncelleme kontrol ettiğinde çevrimiçi olur, o zaman da sadece okur.
@@ -66,10 +66,10 @@ _Her zamanki terminal özellikleri, artı ekranı dolduran yapay zekâ ajanları
 Üç izleme yolu, artı salt okunur dosya izleme. Hook yok, giriş yok, hiçbir şey yazılmaz.
 
 1. **OSC 133 / 633 dizileri** — Kabuk entegrasyonundan gelen komut sınırı işaretleri. En güvenilir katman: bir komutun ne zaman başladığını, bittiğini ya da giriş beklediğini tam olarak bilir.
-2. **Ajan çıktısını okuma** — 12 yaygın ajanın onay istemlerini eşleştirerek birinin seni ne zaman beklediğini anlar.
+2. **Ajan çıktısını okuma** — 14 yaygın ajanın (Claude Code, Codex, Antigravity ve Grok derin oturum desteği dahil) onay istemlerini eşleştirerek birinin seni ne zaman beklediğini yakalar.
 3. **Başlıktaki o döner ikon** — Pencere başlığındaki braille döner ikon dönüyorsa, ajan çalışıyor.
 
-> **Kural: senin şeylerine dokunmak yok** — ~/.claude veya ~/.codex'e asla yazmaz, hook kurmaz, arka plan servisi başlatmaz. Her durum gözlemlenir, asla içeri sokulmaz.
+> **Kural: senin şeylerine dokunmak yok** — Sıfır hook, sıfır dotfile müdahalesi, sıfır proje Git deposu kirliliği (harici worktree'ler ~/.vibeterm/worktrees/ altında tutulur). İsteğe bağlı global SKILL.md kapatıldığında iz bırakmadan silinir.
 
 ## Büyük İngilizce yapay zekâ terminallerinin hiçbiri CJK'yi ciddiye almıyor.
 

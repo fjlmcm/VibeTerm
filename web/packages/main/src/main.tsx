@@ -9,6 +9,8 @@ import { render } from "solid-js/web";
 import {
   Terminal,
   TaskList,
+  computeTreeTaskOrder,
+  isTaskAttention,
   Titlebar,
   theme as themeMod,
   ipc,
@@ -39,6 +41,7 @@ import {
   terminalDimInactiveSplits,
   loadSavedScrollback,
   startScrollbackAutosave,
+  pruneScrollbackForTasks,
   isMacPlatform,
   isWindowsPlatform,
   shellQuoteOne,
@@ -210,12 +213,105 @@ function App() {
     disposeNotifyAudio();
   });
   const [activeTerminalId, setActiveTerminalId] = createSignal<number | null>(null);
+  const [tasksLoaded, setTasksLoaded] = createSignal(false);
+  const [collapsedParents, setCollapsedParents] = createSignal<Set<number>>(new Set());
+  const toggleCollapsedParent = (pid: number) => {
+    setCollapsedParents((prev) => {
+      const next = new Set(prev);
+      if (next.has(pid)) next.delete(pid);
+      else next.add(pid);
+      return next;
+    });
+  };
+
+  // O(1) 任务查询索引 + 100 并发任务前端 XTerm LRU 虚拟化挂载池(上限 12 个实例):
+  //   - Queued 排队态子任务与尚未首次点击访问的后台无头子 Worker 延迟挂载(杜绝 display:none 24×80 尺寸失配与排队态提前拉起 PTY);
+  //   - <= 12 个顶层/已访问任务时常驻挂载,保持零延迟切页;
+  //   - > 12 个任务时仅挂载「当前激活 + 待执行启动命令 + 最近访问 MRU」最多 12 个主窗口 XTerm,
+  //     被淘汰任务的 PTY 在 Rust 后台由 HeadlessStatusSink 无损保活,切回时从 Rust 256KB 环形缓冲毫秒级回放。
+  const TERMINAL_MOUNT_CAP = 12;
+  const taskById = createMemo<Map<number, TaskDto>>(() => {
+    const m = new Map<number, TaskDto>();
+    for (const tk of tasks()) m.set(tk.id, tk);
+    return m;
+  });
+  const orderedTasks = createMemo<TaskDto[]>(() => computeTreeTaskOrder(tasks()));
+  const [mruTaskIds, setMruTaskIds] = createSignal<number[]>([]);
+  createEffect(() => {
+    const cur = activeTaskId();
+    if (cur === null) return;
+    setMruTaskIds((prev) => {
+      if (prev[0] === cur) return prev;
+      return [cur, ...prev.filter((id) => id !== cur)].slice(0, TERMINAL_MOUNT_CAP * 3);
+    });
+  });
+  createEffect(() => {
+    const list = tasks();
+    if (!tasksLoaded()) return;
+    const alive = new Set(list.map((t) => t.id));
+    pruneScrollbackForTasks(alive);
+  });
+  const mountedTaskIds = createMemo<Set<number>>(
+    () => {
+      const list = tasks();
+      const byId = taskById();
+      const active = activeTaskId();
+      const visited = new Set<number>(mruTaskIds());
+      if (active !== null) visited.add(active);
+      const pendingKeys = [...pendingCommands().keys()];
+      const pendingTaskIds = new Set<number>();
+      for (const k of pendingKeys) {
+        const colon = k.indexOf(":");
+        if (colon > 0) pendingTaskIds.add(Number(k.slice(0, colon)));
+      }
+      // 排队态(Queued)尚未分配 PTY,绝不挂载 <Terminal> 抢跑创建 PTY;
+      // 后台自动派生的子 Worker(parent_task_id != null)仅在用户首次激活查看或带前端启动命令时按需挂载。
+      const eligible = list.filter(
+        (tk) =>
+          tk.worker_phase !== "queued" &&
+          (tk.parent_task_id == null || visited.has(tk.id) || pendingTaskIds.has(tk.id)),
+      );
+      const eligibleIds = new Set<number>(eligible.map((t) => t.id));
+      if (eligible.length <= TERMINAL_MOUNT_CAP) {
+        return eligibleIds;
+      }
+      const keep = new Set<number>();
+      if (active !== null && eligibleIds.has(active)) {
+        keep.add(active);
+      }
+      for (const tk of eligible) {
+        if (pendingTaskIds.has(tk.id)) keep.add(tk.id);
+      }
+      for (const id of mruTaskIds()) {
+        if (keep.size >= TERMINAL_MOUNT_CAP) break;
+        const tk = byId.get(id);
+        if (tk && tk.location.kind !== "Floating" && eligibleIds.has(id)) {
+          keep.add(id);
+        }
+      }
+      for (const tk of eligible) {
+        if (keep.size >= TERMINAL_MOUNT_CAP) break;
+        if (tk.location.kind !== "Floating") keep.add(tk.id);
+      }
+      return keep;
+    },
+    new Set<number>(),
+    {
+      equals: (a, b) => {
+        if (a.size !== b.size) return false;
+        for (const id of a) {
+          if (!b.has(id)) return false;
+        }
+        return true;
+      },
+    },
+  );
 
   // 单点同步后端 active_main:只要激活的是非浮窗任务即通知后端(memo 去重,避免 tasks_changed 高频重发)。
   const activeMainTaskId = createMemo<number | null>(() => {
     const tid = activeTaskId();
     if (tid === null) return null;
-    const tk = tasks().find((t) => t.id === tid);
+    const tk = taskById().get(tid);
     if (!tk || tk.location.kind === "Floating") return null;
     return tid;
   });
@@ -242,35 +338,116 @@ function App() {
     return null;
   };
 
-  // 切换 task (点 sidebar) 时, activeTerminalId 不会自动跟随 —
-  // 这里同步: task → 它的 active slot (或第一个有 terminal 的 slot) → terminal_id
-  // 状态栏 / executeAction / 浮窗等都依赖 activeTerminalId 跟随当前可见终端
+  // 判定当前是否允许把键盘焦点自动交回主工作区终端(无模态遮挡、且焦点不在侧栏重命名/搜索等普通输入框内)
+  const canAutoFocusWorkspaceTerminal = (): boolean => {
+    if (
+      paletteOpen() ||
+      settingsOpen() ||
+      promptPickerOpen() ||
+      newTaskOpen() ||
+      closeTarget() !== null ||
+      diffCwd() !== null
+    ) {
+      return false;
+    }
+    if (document.querySelector('[role="dialog"][aria-modal="true"]')) {
+      return false;
+    }
+    const ae = document.activeElement as HTMLElement | null;
+    if (
+      ae &&
+      (ae.tagName === "INPUT" ||
+        (ae.tagName === "TEXTAREA" && !ae.classList.contains("xterm-helper-textarea")) ||
+        ae.isContentEditable)
+    ) {
+      return false;
+    }
+    return true;
+  };
+
+  let focusRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  onCleanup(() => {
+    if (focusRetryTimer !== null) clearTimeout(focusRetryTimer);
+  });
+
+  const scheduleFocusTaskTerminal = (expectedTaskId: number, termId: number) => {
+    requestAnimationFrame(() => {
+      if (disposed || activeTaskId() !== expectedTaskId || isActiveTaskInFloating()) return;
+      if (!canAutoFocusWorkspaceTerminal()) return;
+      focusTerminal(termId);
+      if (focusRetryTimer !== null) clearTimeout(focusRetryTimer);
+      focusRetryTimer = setTimeout(() => {
+        focusRetryTimer = null;
+        if (disposed || activeTaskId() !== expectedTaskId || isActiveTaskInFloating()) return;
+        if (!canAutoFocusWorkspaceTerminal()) return;
+        focusTerminal(termId);
+      }, 40);
+    });
+  };
+
+  const resolveReadyTermForTask = (tid: number): number | undefined => {
+    const slot = activeSlotOf(tid);
+    if (slot !== null) {
+      const mapped = slotToTerm().get(slotKey(tid, slot));
+      if (mapped !== undefined) return mapped;
+    }
+    const tk = taskById().get(tid);
+    if (tk) {
+      for (const s of collectSlots(tk.split_tree)) {
+        const t2 = slotToTerm().get(slotKey(tid, s));
+        if (t2 !== undefined) return t2;
+      }
+    }
+    return undefined;
+  };
+
+  // 切换 task (点 sidebar / Cmd+1..9 / Mod+[/] / 新建任务) 时同步 activeTerminalId
   createEffect(() => {
     const tid = activeTaskId();
     if (tid === null) {
       setActiveTerminalId(null);
       return;
     }
-    const slot = activeSlotOf(tid);
-    let termId: number | undefined;
-    if (slot !== null) {
-      termId = slotToTerm().get(slotKey(tid, slot));
-    }
-    if (termId === undefined) {
-      // fallback: 任务下第一个已就绪的 slot
-      const tk = tasks().find((t) => t.id === tid);
-      if (tk) {
-        for (const s of collectSlots(tk.split_tree)) {
-          const t2 = slotToTerm().get(slotKey(tid, s));
-          if (t2 !== undefined) { termId = t2; break; }
-        }
-      }
-    }
+    const termId = resolveReadyTermForTask(tid);
     // 切到新任务但其 slot→terminal 映射尚未就绪时,先清空避免下游误操作上一个
     // 任务的终端;Terminal onReady 回填后此 effect 重跑会写入正确值。
     if (termId !== undefined) setActiveTerminalId(termId);
     else setActiveTerminalId(null);
   });
+
+  // 切换任务后自动把光标落入当前激活终端的 AI 输入框(用户无需再手动点一次终端区域)。
+  // 若目标任务刚新建或从 LRU 池按需挂载(此刻 termId 尚未就绪),由下方 Terminal.onReady 接力完成回焦。
+  createEffect<number | null>((prevTaskId) => {
+    const tid = activeTaskId();
+    if (tid === null || tid === prevTaskId) return tid;
+    if (pendingFocusTermByTask().has(tid)) return tid;
+    const termId = resolveReadyTermForTask(tid);
+    if (termId !== undefined) {
+      scheduleFocusTaskTerminal(tid, termId);
+    }
+    return tid;
+  }, null);
+
+  // 模态面板(设置 / 命令面板 / 新建任务 / 关闭确认 / Diff / PromptPicker)关闭后自动恢复当前终端输入框焦点
+  createEffect<boolean>((wasModalOpen) => {
+    const isModalOpen =
+      paletteOpen() ||
+      settingsOpen() ||
+      promptPickerOpen() ||
+      newTaskOpen() ||
+      closeTarget() !== null ||
+      diffCwd() !== null;
+    if (wasModalOpen && !isModalOpen) {
+      const tid = activeTaskId();
+      if (tid !== null) {
+        const termId = resolveReadyTermForTask(tid);
+        if (termId !== undefined) {
+          scheduleFocusTaskTerminal(tid, termId);
+        }
+      }
+    }
+    return isModalOpen;
+  }, false);
 
   // 切回某 task 时:若它在"离开期间"有 agent 终端刚完成(未消费),把高亮外框 + 焦点
   // 都定位到那个终端。一次性消费(无论是否解析到 slot 都清掉,避免悬挂)。
@@ -322,26 +499,37 @@ function App() {
   });
 
   const cycleTask = (delta: number) => {
-    const order = tasks();
+    const byId = taskById();
+    const collapsed = collapsedParents();
+    // 基于与侧栏一致的树状分组顺序切换,并跳过已折叠父工头旗下的隐藏子项
+    const order = orderedTasks().filter((tk) => {
+      const pid = tk.parent_task_id;
+      return !(pid != null && pid !== tk.id && byId.has(pid) && collapsed.has(pid));
+    });
     const idx = order.findIndex((t) => t.id === activeTaskId());
     if (idx < 0) return;
     const next = idx + delta;
     if (next >= 0 && next < order.length) setActiveTaskId(order[next].id);
   };
 
-  // 一键跳到下一个等待确认(waiting_input 优先,其次 stalled)的任务
+  // 一键跳到下一个待介入任务(waiting_input 优先,其次验证失败/文件冲突/stalled)
   const jumpAttentionTask = () => {
-    const list = tasks();
+    const list = orderedTasks();
     if (list.length === 0) return;
     const curIdx = list.findIndex((t) => t.id === activeTaskId());
     const base = Math.max(0, curIdx);
-    for (const targetStatus of ["waiting_input", "stalled"] as const) {
-      for (let step = 1; step <= list.length; step++) {
-        const candidate = list[(base + step) % list.length];
-        if (candidate && candidate.status === targetStatus) {
-          setActiveTaskId(candidate.id);
-          return;
-        }
+    for (let step = 1; step <= list.length; step++) {
+      const candidate = list[(base + step) % list.length];
+      if (candidate && candidate.status === "waiting_input") {
+        setActiveTaskId(candidate.id);
+        return;
+      }
+    }
+    for (let step = 1; step <= list.length; step++) {
+      const candidate = list[(base + step) % list.length];
+      if (candidate && isTaskAttention(candidate)) {
+        setActiveTaskId(candidate.id);
+        return;
       }
     }
   };
@@ -491,7 +679,7 @@ function App() {
       e.preventDefault();
       e.stopImmediatePropagation();
       const idx = parseInt(e.key, 10) - 1;
-      const list = tasks();
+      const list = orderedTasks();
       if (list[idx]) setActiveTaskId(list[idx].id);
       return;
     }
@@ -520,6 +708,7 @@ function App() {
   const handleTasksChanged = (list: TaskDto[]) => {
     const prev = tasks();
     setTasks(list);
+    setTasksLoaded(true);
     // slot 计数器跟随后端树:浮窗里分屏产生的新 slot 写回后,主窗计数器若不同步,
     // 主窗再分屏会撞 id —— 两个 pane 叠同一矩形、绑同一 PTY、删一个连删俩。
     let maxSlot = 0;
@@ -595,18 +784,12 @@ function App() {
       case "close_terminal": closeActiveSlot(); break;
       case "new_terminal": splitActive("h"); break; // 简化:新建终端 = 水平分屏
       case "find_in_terminal": performFindInTerminal(); break;
-      case "next_task": {
-        const order = tasks();
-        const idx = order.findIndex((t) => t.id === activeTaskId());
-        if (idx >= 0 && idx + 1 < order.length) setActiveTaskId(order[idx + 1].id);
+      case "next_task":
+        cycleTask(1);
         break;
-      }
-      case "prev_task": {
-        const order = tasks();
-        const idx = order.findIndex((t) => t.id === activeTaskId());
-        if (idx > 0) setActiveTaskId(order[idx - 1].id);
+      case "prev_task":
+        cycleTask(-1);
         break;
-      }
       case "open_settings":
         setSettingsOpen(true);
         break;
@@ -673,6 +856,21 @@ function App() {
         })
         .then(registerUnlisten),
       ipc.onAgentTerminalCompleted(handleAgentDone).then(registerUnlisten),
+      ipc
+        .onTerminalExited(({ terminal_id }) => {
+          setSlotToTerm((m) => {
+            let changed = false;
+            const nx = new Map(m);
+            for (const [k, v] of m.entries()) {
+              if (v === terminal_id) {
+                nx.delete(k);
+                changed = true;
+              }
+            }
+            return changed ? nx : m;
+          });
+        })
+        .then(registerUnlisten),
     ]).catch((e) => console.error("[main] event listener setup failed", e));
 
     void initKeybindings();
@@ -733,6 +931,7 @@ function App() {
     try {
       const list = await ipc.listTasks();
       setTasks(list);
+      setTasksLoaded(true);
       // 后端 task 已带 split_tree 字段(老 tasks.json 也走 #[serde(default)]);
       // 同步 frontend 的 newSlotId 计数器,避免新 slot id 冲突
       let maxSlot = 0;
@@ -1122,46 +1321,30 @@ function App() {
       }}
     >
       <Titlebar
-        left={<strong style={{ "font-size": "12px" }}>VibeTerm</strong>}
+        left={<strong style={{ "font-size": "12px", "font-weight": 600 }}>VibeTerm</strong>}
         right={
-          <div style={{ display: "flex", "align-items": "center", gap: "4px" }}>
+          <div style={{ display: "flex", "align-items": "center", gap: "2px" }}>
             <button
+              type="button"
+              class="vt-icon-btn"
               data-testid="tips-btn"
               onClick={() => {
                 setSettingsInitialTab("tips");
                 setSettingsOpen(true);
               }}
               title={t("settings.tab.tips")}
-              style={{
-                background: "transparent",
-                color: "var(--color-text-2)",
-                border: "none",
-                "border-radius": "4px",
-                padding: "3px 6px",
-                cursor: "pointer",
-                display: "flex",
-                "align-items": "center",
-              }}
             >
-              <CircleHelp size={13} />
+              <CircleHelp size={14} strokeWidth={1.65} />
             </button>
             <button
+              type="button"
+              class="vt-icon-btn"
               data-testid="settings-btn"
               onClick={() => setSettingsOpen(true)}
               title={t("tooltip.settings", { key: chordHint("open_settings", "Mod+,", "Mod+,") })}
-              style={{
-                background: "transparent",
-                color: "var(--color-text-2)",
-                border: "none",
-                "border-radius": "4px",
-                padding: "3px 7px",
-                cursor: "pointer",
-                display: "flex",
-                "align-items": "center",
-                position: "relative",
-              }}
+              style={{ position: "relative" }}
             >
-              <SettingsIcon size={13} />
+              <SettingsIcon size={14} strokeWidth={1.65} />
               {/* 有新版可用 → 右上角 accent 小圆点(静默提示,点进设置·更新页查看) */}
               <Show when={updateAvailable()}>
                 <span
@@ -1169,13 +1352,12 @@ function App() {
                   aria-label="update available"
                   style={{
                     position: "absolute",
-                    top: "1px",
-                    right: "2px",
+                    top: "3px",
+                    right: "3px",
                     width: "6px",
                     height: "6px",
                     "border-radius": "50%",
                     background: "var(--color-accent)",
-                    "box-shadow": "0 0 4px var(--color-accent)",
                   }}
                 />
               </Show>
@@ -1243,7 +1425,7 @@ function App() {
       >
         <div
           style={{
-            height: "32px",
+            height: "34px",
             padding: "0 12px",
             "box-sizing": "border-box",
             "border-bottom": "1px solid var(--color-border)",
@@ -1253,35 +1435,37 @@ function App() {
             "justify-content": "space-between",
           }}
         >
-          <span style={{ "font-size": "11px", color: "var(--color-text-2)", "text-transform": "uppercase", "letter-spacing": "0.6px" }}>{t("sidebar.tasks")}</span>
+          <span style={{ "font-size": "12px", "font-weight": 500, color: "var(--color-text-2)" }}>{t("sidebar.tasks")}</span>
           <div style={{ display: "flex", gap: "4px", "align-items": "center" }}>
-            {/* 设置按钮已搬到 Titlebar 右侧;此处只留新建任务 */}
+            {/* 设置按钮已搬到 Titlebar 右侧;此处新建任务改为安静无框图标按钮,悬停柔和亮起 */}
             <button
+              type="button"
+              class="vt-icon-btn"
               data-testid="task-create-btn"
               onClick={handleCreateTask}
               title={t("tooltip.new_task", { key: chordHint("new_task", "Mod+N", "Ctrl+Shift+N") })}
-              style={{
-                background: "var(--color-accent)",
-                color: "var(--color-bg)",
-                border: "none",
-                padding: "2px 6px",
-                "border-radius": "4px",
-                cursor: "pointer",
-                display: "flex",
-                "align-items": "center",
-              }}
+              style={{ padding: "4px" }}
             >
-              <Plus size={12} />
+              <Plus size={14} strokeWidth={1.75} />
             </button>
           </div>
         </div>
-        <div style={{ flex: "1", "min-height": 0, "min-width": 0, overflow: "auto" }}>
+        <div style={{ flex: "1", "min-height": 0, "min-width": 0, overflow: "hidden" }}>
           <TaskList
             tasks={displayedTasks()}
             activeTaskId={activeTaskId()}
+            collapsedParents={collapsedParents()}
+            onToggleCollapse={toggleCollapsedParent}
             onActivate={(id) => {
+              const wasSame = activeTaskId() === id;
               setActiveTaskId(id);
               setActiveSlot(null);
+              if (wasSame) {
+                const termId = resolveReadyTermForTask(id);
+                if (termId !== undefined) {
+                  scheduleFocusTaskTerminal(id, termId);
+                }
+              }
             }}
             onRequestClose={(task) => {
               // 关闭确认开关(设置·终端):关掉则直接关任务、保留 worktree
@@ -1335,12 +1519,12 @@ function App() {
               display: "flex",
               background: "var(--color-surface)",
               "border-bottom": "1px solid var(--color-border)",
-              height: "32px",
+              height: "34px",
               "box-sizing": "border-box",
               "flex-shrink": 0,
               "align-items": "center",
-              padding: "0 8px",
-              gap: "4px",
+              padding: "0 12px",
+              gap: "2px",
             }}
           >
             <StatusBar activeTerminalId={activeTerminalId()} activeTask={activeTask() ?? null} />
@@ -1353,45 +1537,52 @@ function App() {
               })()}
             >
               <button
+                type="button"
+                class="vt-icon-btn"
                 data-testid="split-zoom-btn"
+                data-active={
+                  activeTaskId() !== null && zoomedSlotOf(activeTaskId()!) !== null
+                    ? "true"
+                    : undefined
+                }
                 onClick={() => toggleActiveSplitZoom()}
                 title={t("tooltip.split_zoom", {
                   key: chordHint("toggle_split_zoom", "Mod+Shift+Enter", "Ctrl+Shift+Enter"),
                 })}
-                style={tabBtnStyle(
-                  activeTaskId() !== null && zoomedSlotOf(activeTaskId()!) !== null,
-                )}
               >
                 {activeTaskId() !== null && zoomedSlotOf(activeTaskId()!) !== null ? (
-                  <Minimize2 size={12} />
+                  <Minimize2 size={13.5} strokeWidth={1.65} />
                 ) : (
-                  <Maximize2 size={12} />
+                  <Maximize2 size={13.5} strokeWidth={1.65} />
                 )}
               </button>
             </Show>
             <button
+              type="button"
+              class="vt-icon-btn"
               data-testid="split-h-btn"
               onClick={() => splitActive("h")}
               title={t("tooltip.split_h", { key: chordHint("split_horizontal", "Mod+D", "Ctrl+Shift+D") })}
-              style={tabBtnStyle(false)}
             >
-              <SplitSquareHorizontal size={12} />
+              <SplitSquareHorizontal size={13.5} strokeWidth={1.65} />
             </button>
             <button
+              type="button"
+              class="vt-icon-btn"
               data-testid="split-v-btn"
               onClick={() => splitActive("v")}
               title={t("tooltip.split_v", { key: chordHint("split_vertical", "Mod+Shift+D", "Ctrl+Alt+D") })}
-              style={tabBtnStyle(false)}
             >
-              <SplitSquareVertical size={12} />
+              <SplitSquareVertical size={13.5} strokeWidth={1.65} />
             </button>
             <button
+              type="button"
+              class="vt-icon-btn"
               data-testid="split-close-btn"
               onClick={closeActiveSlot}
               title={t("tooltip.close_slot", { key: chordHint("close_terminal", "Mod+W", "Ctrl+Shift+W") })}
-              style={tabBtnStyle(false)}
             >
-              <X size={12} />
+              <X size={13.5} strokeWidth={1.65} />
             </button>
           </div>
         </Show>
@@ -1408,13 +1599,13 @@ function App() {
         >
           <For each={taskIds()}>
             {(taskId) => {
-              const taskOf = () => tasks().find((t) => t.id === taskId);
+              const taskOf = () => taskById().get(taskId);
               const isFloating = () => taskOf()?.location.kind === "Floating";
-              // 浮窗化时 **不** unmount task pane 也不 cleanup Terminal,
-              // 否则 closePty 会杀掉 PTY,浮窗 attach 拿到死 id。
-              // 改 display:none 隐藏即可;浮窗 attach 共享同一 PTY(multi-sink)。
+              // 浮窗化时保留挂载; >12 个并发任务时按 MRU 仅挂载活跃与最近访问的 12 个 XTerm 实例,
+              // 淘汰的隐藏视图通过 detachTerminal 释放前端缓冲与监听,Rust 侧 PTY 继续无头运行。
               const visible = () =>
                 activeTaskId() === taskId && !isFloating();
+              const shouldMountTerminal = () => mountedTaskIds().has(taskId);
               return (
                 <Show when={getSplitTree(taskId)}>
                   {(tree) => (
@@ -1428,6 +1619,28 @@ function App() {
                         display: visible() ? "block" : "none",
                       }}
                     >
+                      <Show
+                        when={shouldMountTerminal()}
+                        fallback={
+                          <Show when={taskOf()?.worker_phase === "queued"}>
+                            <div
+                              data-testid={`task-queued-placeholder-${taskId}`}
+                              style={{
+                                height: "100%",
+                                display: "flex",
+                                "flex-direction": "column",
+                                "align-items": "center",
+                                "justify-content": "center",
+                                gap: "8px",
+                                color: "var(--color-text-2)",
+                                "font-size": "13px",
+                              }}
+                            >
+                              <span>{taskOf()?.status_pill ?? "queued"}</span>
+                            </div>
+                          </Show>
+                        }
+                      >
                       <div style={{ "min-height": 0, position: "relative", height: "100%" }}>
                       <SplitView
                         node={tree()}
@@ -1478,46 +1691,54 @@ function App() {
                               slotId={slotId}
                               theme={currentTheme() ?? undefined}
                               resolveInitialCwd={() => consumeInheritedCwd(taskId, slotId)}
+                              onUnmount={() => {
+                                setSlotToTerm((m) => {
+                                  const k = slotKey(taskId, slotId);
+                                  if (!m.has(k)) return m;
+                                  const nx = new Map(m);
+                                  nx.delete(k);
+                                  return nx;
+                                });
+                              }}
                               onReady={(termId) => {
                                 setSlotToTerm((m) => {
                                   const nx = new Map(m);
                                   nx.set(slotKey(taskId, slotId), termId);
                                   return nx;
                                 });
-                                if (
-                                  activeTaskId() === taskId &&
-                                  activeSlotOf(taskId) === null
-                                ) {
-                                  setActiveSlotFor(taskId, slotId);
-                                  setActiveTerminalId(termId);
+                                if (activeTaskId() === taskId) {
+                                  if (activeSlotOf(taskId) === null) {
+                                    setActiveSlotFor(taskId, slotId);
+                                  }
+                                  if (resolveActiveSlot(taskId) === slotId) {
+                                    setActiveTerminalId(termId);
+                                    scheduleFocusTaskTerminal(taskId, termId);
+                                  }
                                 }
                                 // G6:该 slot 有布局启动命令则发一次
                                 consumePendingCommand(taskId, slotId, termId);
                               }}
                             />
-                            <div
-                              aria-hidden="true"
-                              style={{
-                                position: "absolute",
-                                // 激活分屏显示 1px 内边框和微光。
-                                inset: isActiveSlot() ? "1px" : "0",
-                                "pointer-events": "none",
-                                "box-sizing": "border-box",
-                                border: isActiveSlot()
-                                  ? "1px solid var(--color-accent)"
-                                  : "none",
-                                "border-radius": activeRadius(),
-                                "box-shadow": isActiveSlot()
-                                  ? "inset 0 0 8px -3px var(--color-accent)"
-                                  : "none",
-                                transition: "box-shadow 120ms ease, border-color 120ms ease",
-                              }}
-                            />
+                            <Show when={isMultiSplit() && zoomedSlotOf(taskId) === null && isActiveSlot()}>
+                              <div
+                                aria-hidden="true"
+                                style={{
+                                  position: "absolute",
+                                  // 仅在多路分屏并排展示时用克制 1px 细线标示焦点分屏;单终端时零边框零发光。
+                                  inset: "0",
+                                  "pointer-events": "none",
+                                  "box-sizing": "border-box",
+                                  border: "1px solid color-mix(in srgb, var(--color-accent) 55%, transparent)",
+                                  "border-radius": activeRadius(),
+                                }}
+                              />
+                            </Show>
                           </div>
                           );
                         }}
                       />
                       </div>
+                      </Show>
                     </div>
                   )}
                 </Show>
@@ -1652,9 +1873,11 @@ function App() {
                 ? "running"
                 : "idle";
           const stats = task.terminal_ids.map(() => cs as "idle" | "running" | "waiting_input");
+          const childCount = tasks().filter((t) => t.parent_task_id === task.id).length;
           return (
             <ConfirmCloseDialog
               task={task}
+              childCount={childCount}
               terminalStatuses={stats}
               onCancel={() => setCloseTarget(null)}
               onConfirm={confirmCloseTask}
@@ -1683,29 +1906,12 @@ function kbdStyle() {
   return {
     background: "var(--color-surface)",
     border: "1px solid var(--color-border)",
-    "border-radius": "3px",
+    "border-radius": "var(--r-xs, 4px)",
     padding: "2px 6px",
     "font-family": "var(--font-mono)",
     "font-size": "11px",
     color: "var(--color-text)",
     "margin-right": "4px",
-  };
-}
-
-function tabBtnStyle(active: boolean) {
-  return {
-    background: active ? "var(--color-accent-subtle)" : "var(--color-bg)",
-    color: "var(--color-text)",
-    border: "1px solid var(--color-border)",
-    "border-radius": "4px",
-    padding: "4px 8px",
-    cursor: "pointer",
-    "font-size": "12px",
-    display: "flex",
-    "align-items": "center",
-    "justify-content": "center",
-    "min-width": "28px",
-    "min-height": "24px",
   };
 }
 

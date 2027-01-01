@@ -9,8 +9,8 @@ use vibeterm_core::TaskRegistry;
 use vibeterm_ipc::{IpcError, IpcResult, TaskStatus, TerminalId};
 
 use crate::{
-    current_focused_window, emit_tasks_changed, parse_floating_task_id, require_main_window,
-    AppState, NotifySoundData, AGENT_COMPLETED_COOLDOWN, AGENT_COMPLETION_OUTPUT_WINDOW_MS,
+    current_focused_window, parse_floating_task_id, require_main_window, AppState, NotifySoundData,
+    AGENT_COMPLETED_COOLDOWN, AGENT_COMPLETION_OUTPUT_WINDOW_MS,
 };
 
 type NotifyPrefsStamp = Option<(std::path::PathBuf, std::time::SystemTime, u64)>;
@@ -167,30 +167,14 @@ pub(crate) fn poll_agent_turn_for_terminal(
     term_id: TerminalId,
     kind: &str,
     agent_pid: Option<u32>,
-) {
-    // Windows 下 PowerShell 的进程 PEB cwd 停留在启动目录,但子进程(claude/codex)会继承
-    // PowerShell 真实的当前 $PWD;故 Windows 优先读 agent 自身内核 cwd,再回退 terminal_cwd_for。
-    #[cfg(target_os = "windows")]
-    let cwd = agent_pid
-        .and_then(crate::kernel_cwd_of)
-        .and_then(crate::sanitize_cwd)
-        .or_else(|| crate::terminal_cwd_for(state, term_id));
-    #[cfg(not(target_os = "windows"))]
-    let cwd = {
-        let _ = agent_pid;
-        crate::terminal_cwd_for(state, term_id)
-    };
-    let Some(cwd) = cwd else {
-        return;
-    };
-    let cwd = cwd.as_str();
-    if cwd.is_empty() {
-        return;
+) -> bool {
+    // 1) 仅 4 家支持只读 transcript 的 Agent 需要轮询;其余(aider/gemini 等)直接短路,
+    //    避免为不读 transcript 的终端白查一次进程内核 cwd。
+    if !matches!(kind, "claude" | "codex" | "agy" | "grok") {
+        return false;
     }
-    // 完成归属守门:本终端 PTY 近 AGENT_COMPLETION_OUTPUT_WINDOW_MS 内无任何产出,则
-    // transcript 里"最新会话答完一轮"不是本终端干的 —— 是同 cwd 编码目录下别的 claude
-    // (另一终端 / 另一终端 app / lossy 编码碰撞的另一项目)写的会话被 read_for_cwd 顶成最新。
-    // 据此跳过,绝不给本不相干的任务发完成通知(回退 PTY 嗅探 + 等下次轮询)。
+    // 2) 先检查本终端近期是否有 PTY 产出(纯内存短锁读取,~50ns),
+    //    避免 100 个空闲 Agent 每 3s 触发 100 次内核/sysinfo cwd 查询与磁盘扫描。
     let detector = state
         .status_detectors
         .lock()
@@ -208,7 +192,28 @@ pub(crate) fn poll_agent_turn_for_terminal(
         })
         .unwrap_or((false, None));
     if !recent_output {
-        return;
+        return false;
+    }
+
+    // 3) 通过活跃门控后再解析真实 cwd
+    // Windows 下 PowerShell 的进程 PEB cwd 停留在启动目录,但子进程(claude/codex)会继承
+    // PowerShell 真实的当前 $PWD;故 Windows 优先读 agent 自身内核 cwd,再回退 terminal_cwd_for。
+    #[cfg(target_os = "windows")]
+    let cwd = agent_pid
+        .and_then(crate::kernel_cwd_of)
+        .and_then(crate::sanitize_cwd)
+        .or_else(|| crate::terminal_cwd_for(state, term_id));
+    #[cfg(not(target_os = "windows"))]
+    let cwd = {
+        let _ = agent_pid;
+        crate::terminal_cwd_for(state, term_id)
+    };
+    let Some(cwd) = cwd else {
+        return false;
+    };
+    let cwd = cwd.as_str();
+    if cwd.is_empty() {
+        return false;
     }
     let allow_unpinned_poll = should_allow_completion_poll(recent_output, since_last_spinner_ms);
     let (done, turn_id) = match kind {
@@ -236,7 +241,7 @@ pub(crate) fn poll_agent_turn_for_terminal(
                     // 换绑/首绑在标题 spinner 可用时要求窗口内见过 spinner,防止键入回显误绑外部会话;
                     // 若本终端从未见过 spinner(如 Windows OEM 代码页转码/tmux),允许保守降级。
                     if !allow_unpinned_poll {
-                        return;
+                        return false;
                     }
                     let newest = cproj::read_for_cwd(cwd);
                     if let Some(nsid) = newest.as_ref().map(|s| s.session_id.clone()) {
@@ -248,7 +253,7 @@ pub(crate) fn poll_agent_turn_for_terminal(
                 }
             };
             let Some(sess) = sess else {
-                return;
+                return false;
             };
             let done = sess.stop_reason.as_deref() == Some("end_turn");
             (done, if done { sess.last_turn_id } else { None })
@@ -257,10 +262,10 @@ pub(crate) fn poll_agent_turn_for_terminal(
             // codex rollout 按日期平铺、`read_for_cwd` 按文件内 session_meta.cwd **精确**匹配,
             // 归属守门优先用 spinner;若标题 spinner 不可用(从未见过),允许在 recent_output 守门下保守轮询。
             if !allow_unpinned_poll {
-                return;
+                return false;
             }
             let Some(snap) = vibeterm_agent_watch::codex::session::read_for_cwd(cwd) else {
-                return;
+                return false;
             };
             let done = snap.task_completed;
             (done, if done { snap.last_turn_id } else { None })
@@ -282,7 +287,7 @@ pub(crate) fn poll_agent_turn_for_terminal(
                 }
                 _ => {
                     if !allow_unpinned_poll {
-                        return;
+                        return false;
                     }
                     let newest = agyw::read_for_cwd(cwd);
                     if let Some(nsid) = newest.as_ref().map(|s| s.session_id.clone()) {
@@ -294,7 +299,7 @@ pub(crate) fn poll_agent_turn_for_terminal(
                 }
             };
             let Some(sess) = sess else {
-                return;
+                return false;
             };
             let done = sess.turn_done;
             (done, if done { sess.last_turn_id } else { None })
@@ -316,7 +321,7 @@ pub(crate) fn poll_agent_turn_for_terminal(
                 }
                 _ => {
                     if !allow_unpinned_poll {
-                        return;
+                        return false;
                     }
                     let newest = grokw::read_for_cwd(cwd);
                     if let Some(nsid) = newest.as_ref().map(|s| s.session_id.clone()) {
@@ -328,16 +333,16 @@ pub(crate) fn poll_agent_turn_for_terminal(
                 }
             };
             let Some(sess) = sess else {
-                return;
+                return false;
             };
             let done = sess.turn_done;
             (done, if done { sess.last_turn_id } else { None })
         }
-        _ => return,
+        _ => return false,
     };
     let tasks: &TaskRegistry = &state.tasks;
     // 兜底实时窗口焦点(macOS 切 app 时 Focused 事件不可靠;每轮同步主窗与浮窗焦点)。
-    // 注意:焦点变更与完成态变更合并为轮次末尾一次 emit,避免同轮重复触发前端全量渲染。
+    // 注意:由调用方在整轮扫描结束后统一合并 emit + 更新角标,避免 100 终端在循环内重复全量广播。
     let focused_label = current_focused_window(app);
     let main_focused = focused_label.as_deref() == Some("main");
     let float_focused = focused_label.as_deref().and_then(parse_floating_task_id);
@@ -349,10 +354,6 @@ pub(crate) fn poll_agent_turn_for_terminal(
     let (changed, just_completed) = tasks
         .set_agent_turn_done(task_id, term_id, done, turn_id.as_deref())
         .unwrap_or((false, false));
-    if focus_changed || changed || just_completed {
-        emit_tasks_changed(app, tasks);
-        refresh_dock_badge(app, tasks);
-    }
     // 补发被吞的授权通知:上一轮的 agent_turn_done=Some(true) 残留期间,终端在聚合里被
     // 跳过 → 新一轮第一个授权框的 WaitingInput 跃迁不产生聚合变化、横幅被吞。此刻轮询把
     // done 翻回 false(changed && !done),若嗅探态已是 WaitingInput,把欠的通知补上。
@@ -391,6 +392,7 @@ pub(crate) fn poll_agent_turn_for_terminal(
             last.trim(),
         );
     }
+    focus_changed || changed || just_completed
 }
 
 /// 前台轻提示 / 持续提醒用的"前端可播声音名"。系统声音名(Glass 等)前端 `<audio>` 放不了,

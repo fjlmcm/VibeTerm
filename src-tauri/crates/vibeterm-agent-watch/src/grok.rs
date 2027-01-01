@@ -770,13 +770,29 @@ pub(crate) fn read_reply_for_cwd_in(
     session_pin: Option<&str>,
     after_marker: Option<&str>,
 ) -> Option<TranscriptReply> {
-    let (sid, sdir) = match session_pin.filter(|s| !s.is_empty()) {
-        Some(pin) => match find_specific_session_dir(grok_home, cwd, pin) {
-            Some((dir, _)) => (pin.to_string(), dir),
-            None => find_best_session_dir_for_cwd(grok_home, cwd)?,
-        },
-        None => find_best_session_dir_for_cwd(grok_home, cwd)?,
-    };
+    if let Some(pin) = session_pin.filter(|s| !s.is_empty()) {
+        if let Some((dir, _)) = find_specific_session_dir(grok_home, cwd, pin) {
+            let pinned_reply = parse_grok_reply(pin, &dir, after_marker);
+            if after_marker.is_none() {
+                return pinned_reply;
+            }
+            if pinned_reply.as_ref().is_some_and(|r| r.saw_marker) {
+                return pinned_reply;
+            }
+            // 目标可能通过 `/clear` 或 `/new` 切到了新会话: 若同 cwd 最新会话不同且命中 marker, 则切读新会话
+            if let Some((best_sid, best_dir)) = find_best_session_dir_for_cwd(grok_home, cwd) {
+                if best_sid != pin {
+                    if let Some(r) = parse_grok_reply(&best_sid, &best_dir, after_marker) {
+                        if r.saw_marker || pinned_reply.is_none() {
+                            return Some(r);
+                        }
+                    }
+                }
+            }
+            return pinned_reply;
+        }
+    }
+    let (sid, sdir) = find_best_session_dir_for_cwd(grok_home, cwd)?;
     parse_grok_reply(&sid, &sdir, after_marker)
 }
 
@@ -1207,6 +1223,48 @@ mod tests {
         assert!(hit.turn_done);
         assert_eq!(hit.turn_id.as_deref(), Some("2026-12-31T10:00:05Z"));
         assert_eq!(hit.text, "Service listens on `127.0.0.1:8088`.");
+
+        // 旧 pin 会话不含新 marker(例如目标执行 `/new`), 自动回退到同 cwd 最新会话并命中
+        let old_mtime = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
+        for fname in ["summary.json", "chat_history.jsonl", "events.jsonl"] {
+            let p = sdir.join(fname);
+            let _ = std::fs::File::options()
+                .write(true)
+                .open(&p)
+                .and_then(|f| f.set_modified(old_mtime));
+        }
+        let sdir_new = create_grok_session_dir(home, "/Users/demo/svc", "grok-sess-3");
+        std::fs::write(
+            sdir_new.join("chat_history.jsonl"),
+            concat!(
+                r#"{"type":"user","content":[{"type":"text","text":"[VibeTerm cross-task request [vt#gk12]]: after reset"}]}"#,
+                "\n",
+                r#"{"type":"assistant","content":"Fresh grok reply after reset.","model_id":"grok-4.5"}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            sdir_new.join("events.jsonl"),
+            concat!(
+                r#"{"ts":"2026-12-31T10:01:00Z","type":"turn_started","model_id":"grok-4.5"}"#,
+                "\n",
+                r#"{"ts":"2026-12-31T10:01:02Z","type":"turn_ended","outcome":"completed"}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        let switched = read_reply_for_cwd_in(
+            home,
+            "/Users/demo/svc",
+            Some("grok-sess-2"),
+            Some("vt#gk12"),
+        )
+        .expect("stale grok pin should fall back to newest session containing marker");
+        assert!(switched.saw_marker);
+        assert!(switched.turn_done);
+        assert_eq!(switched.text, "Fresh grok reply after reset.");
     }
 
     #[test]

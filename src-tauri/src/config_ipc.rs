@@ -80,7 +80,7 @@ pub(crate) async fn set_shell_integration(
     .await
 }
 
-/// 零侵入跨任务 AI 沟通桥接开关(`config.toml` `agent_bridge`,默认 true)。
+/// 跨任务 AI 沟通桥接与全局 `vibeterm` Skill 托管开关(`config.toml` `agent_bridge`,默认 true)。
 #[tauri::command]
 pub(crate) async fn set_agent_bridge(enabled: bool, window: tauri::WebviewWindow) -> IpcResult<()> {
     require_main_window(&window)?;
@@ -89,6 +89,12 @@ pub(crate) async fn set_agent_bridge(enabled: bool, window: tauri::WebviewWindow
     })
     .await;
     crate::invalidate_agent_bridge_cache();
+    if res.is_ok() {
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::skill_sync::sync_global_skills(enabled);
+        })
+        .await;
+    }
     res
 }
 
@@ -101,6 +107,20 @@ pub(crate) async fn set_new_task_position(
     require_main_window(&window)?;
     mutate_config("set_new_task_position", move |cfg| {
         cfg.new_task_position = position;
+    })
+    .await
+}
+
+/// 军团子 Worker 最大同时运行并发数(`1..=64`,默认 `6`)。
+#[tauri::command]
+pub(crate) async fn set_max_concurrent_workers(
+    count: u32,
+    window: tauri::WebviewWindow,
+) -> IpcResult<()> {
+    require_main_window(&window)?;
+    let clamped = count.clamp(1, 64);
+    mutate_config("set_max_concurrent_workers", move |cfg| {
+        cfg.max_concurrent_workers = clamped;
     })
     .await
 }

@@ -5,13 +5,148 @@
   --font-mono: "JetBrains Mono", "Cascadia Mono", Consolas, "Microsoft YaHei", "Microsoft JhengHei", "Yu Gothic", "Malgun Gothic", monospace;
   /* 默认直角(Windows 11 DWM 原生圆角 / Linux 由 WM 控制);仅 macOS 透明无边框窗口自绘 16px 圆角。 */
   --window-corner-radius: 0px;
+
+  /* 统一空间阶梯(4 / 6 / 8 / 12 / 16 / 20 / 24 / 32)与圆角层级 */
+  --s-1: 4px;
+  --s-2: 6px;
+  --s-3: 8px;
+  --s-4: 12px;
+  --s-5: 16px;
+  --s-6: 20px;
+  --s-7: 24px;
+  --s-8: 32px;
+  --r-lg: 10px;
+  --r-md: 8px;
+  --r-sm: 6px;
+  --r-xs: 4px;
+
+  /* 明暗自适应交互层与 AA 对比度语义状态色(暗色默认) */
+  --vt-hover: rgba(255, 255, 255, 0.055);
+  --vt-active-row: rgba(255, 255, 255, 0.08);
+  --vt-chip-bg: rgba(255, 255, 255, 0.06);
+  --vt-ok-fg: #34d399;
+  --vt-ok-bg: rgba(16, 185, 129, 0.14);
+  --vt-warn-fg: #fbbf24;
+  --vt-warn-bg: rgba(245, 158, 11, 0.15);
+  --vt-bad-fg: #f87171;
+  --vt-bad-bg: rgba(239, 68, 68, 0.15);
+  --vt-shadow-pop: 0 10px 28px rgba(0, 0, 0, 0.38);
 }
+
+:root[data-appearance="light"] {
+  --vt-hover: rgba(15, 23, 42, 0.045);
+  --vt-active-row: rgba(15, 23, 42, 0.07);
+  --vt-chip-bg: rgba(15, 23, 42, 0.055);
+  --vt-ok-fg: #187a33;
+  --vt-ok-bg: #e4f9eb;
+  --vt-warn-fg: #a15600;
+  --vt-warn-bg: #fef3c7;
+  --vt-bad-fg: #c4262e;
+  --vt-bad-bg: #ffe9ea;
+  --vt-shadow-pop: 0 10px 28px rgba(15, 23, 42, 0.12);
+}
+
 :root[data-platform="macos"] {
   --window-corner-radius: 16px;
 }
-html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg); font-family: var(--font-sans); }
+
+html, body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: var(--color-bg);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
 body { border-radius: var(--window-corner-radius); overflow: hidden; }
 #root { display: block; width: 100%; height: 100vh; border-radius: inherit; overflow: hidden; }
+
+/* 去框安静图标/次级动作按钮:常态无硬边框,悬停柔和填充,键盘 focus-visible 清晰可见 */
+.vt-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  color: var(--color-text-2);
+  border: none;
+  border-radius: var(--r-sm);
+  padding: 4px 6px;
+  cursor: pointer;
+  outline: none;
+}
+.vt-icon-btn:hover {
+  background: var(--vt-hover);
+  color: var(--color-text);
+}
+.vt-icon-btn[data-active="true"] {
+  background: var(--color-accent-subtle);
+  color: var(--color-accent);
+}
+.vt-icon-btn:focus-visible,
+.vt-ghost-btn:focus-visible,
+.vt-nav-item:focus-visible,
+button:focus-visible,
+input:focus-visible,
+select:focus-visible {
+  outline: 1.5px solid var(--color-accent);
+  outline-offset: 1px;
+}
+.xterm-helper-textarea:focus-visible {
+  outline: none;
+}
+
+.vt-ghost-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: transparent;
+  color: var(--color-text-2);
+  border: none;
+  border-radius: var(--r-sm);
+  padding: 4px 9px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.vt-ghost-btn:hover {
+  background: var(--vt-hover);
+  color: var(--color-text);
+}
+
+.vt-nav-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 1px 8px;
+  padding: 7px 10px;
+  border-radius: var(--r-sm);
+  cursor: pointer;
+  font-size: 13px;
+  color: var(--color-text-2);
+  user-select: none;
+}
+.vt-nav-item:hover {
+  background: var(--vt-hover);
+  color: var(--color-text);
+}
+.vt-nav-item[data-active="true"] {
+  background: var(--color-accent-subtle);
+  color: var(--color-text);
+  font-weight: 500;
+}
+
+.vt-tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .vt-icon-btn,
+  .vt-ghost-btn,
+  .vt-nav-item {
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+}
+
 *::-webkit-scrollbar { width: 10px; height: 10px; }
 *::-webkit-scrollbar-track { background: transparent; }
 *::-webkit-scrollbar-thumb { background: var(--color-border); border-radius: 5px; }

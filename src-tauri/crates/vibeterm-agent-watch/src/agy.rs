@@ -628,19 +628,29 @@ pub(crate) fn read_reply_for_cwd_in(
     if cwd.trim().is_empty() {
         return None;
     }
-    let (cid, tp) = match session_pin.filter(|s| !s.is_empty()) {
-        Some(sid) => match transcript_path_for_id(root, sid) {
-            Some((p, _)) => (sid.to_string(), p),
-            None => {
-                let (c, p, _) = find_best_for_cwd_in(root, cwd)?;
-                (c, p)
+    if let Some(sid) = session_pin.filter(|s| !s.is_empty()) {
+        if let Some((tp, _)) = transcript_path_for_id(root, sid) {
+            let pinned_reply = parse_agy_reply(sid, &tp, after_marker);
+            if after_marker.is_none() {
+                return pinned_reply;
             }
-        },
-        None => {
-            let (c, p, _) = find_best_for_cwd_in(root, cwd)?;
-            (c, p)
+            if pinned_reply.as_ref().is_some_and(|r| r.saw_marker) {
+                return pinned_reply;
+            }
+            // 目标可能通过 `/new` 或 `/clear` 切到了新对话: 若同 cwd 最新会话不同且命中 marker, 则切读新会话
+            if let Some((best_cid, best_tp, _)) = find_best_for_cwd_in(root, cwd) {
+                if best_cid != sid {
+                    if let Some(r) = parse_agy_reply(&best_cid, &best_tp, after_marker) {
+                        if r.saw_marker || pinned_reply.is_none() {
+                            return Some(r);
+                        }
+                    }
+                }
+            }
+            return pinned_reply;
         }
-    };
+    }
+    let (cid, tp, _) = find_best_for_cwd_in(root, cwd)?;
     parse_agy_reply(&cid, &tp, after_marker)
 }
 
@@ -1002,6 +1012,34 @@ mod tests {
             hit.text,
             "Full untruncated schema answer: use `order_id: String`."
         );
+
+        // 旧 pin 会话未收到新 marker(例如目标执行 `/new`), 自动回退到同 cwd 最新会话并命中
+        let old_mtime = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
+        let _ = std::fs::File::options()
+            .write(true)
+            .open(&tp)
+            .and_then(|f| f.set_modified(old_mtime));
+        std::fs::write(
+            root.join("cache").join("last_conversations.json"),
+            r#"{"/Users/demo/api":"conv-api-v2"}"#,
+        )
+        .unwrap();
+        let _ = write_transcript(
+            root,
+            "conv-api-v2",
+            concat!(
+                r#"{"step_index":0,"type":"USER_INPUT","status":"DONE","content":"[VibeTerm cross-task request [vt#agy9]]: after new"}"#,
+                "\n",
+                r#"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","content":"Fresh agy conversation reply."}"#,
+                "\n",
+            ),
+        );
+        let switched =
+            read_reply_for_cwd_in(root, "/Users/demo/api", Some("conv-api"), Some("vt#agy9"))
+                .expect("stale agy pin should fall back to newest conversation containing marker");
+        assert!(switched.saw_marker);
+        assert!(switched.turn_done);
+        assert_eq!(switched.text, "Fresh agy conversation reply.");
     }
 
     #[test]

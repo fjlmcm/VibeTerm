@@ -17,6 +17,7 @@ import {
   onMount,
   type Component,
 } from "solid-js";
+import { Info } from "lucide-solid";
 import {
   getClaudeUsageCache,
   onClaudeUsageChanged,
@@ -576,8 +577,11 @@ export const StatusBar: Component<StatusBarProps> = (props) => {
           }}
         >
           <button
+            type="button"
+            class="vt-icon-btn"
             ref={triggerRef}
             data-status-toggle="true"
+            data-active={popoverOpen() ? "true" : undefined}
             onClick={togglePopover}
             title={
               popoverOpen()
@@ -585,18 +589,11 @@ export const StatusBar: Component<StatusBarProps> = (props) => {
                 : t("statusbar.popover.toggle_open")
             }
             style={{
-              padding: "2px 6px",
-              background: popoverOpen() ? "var(--color-border)" : "transparent",
-              border: "1px solid var(--color-border)",
-              "border-radius": "4px",
-              color: "var(--color-text-2)",
-              cursor: "pointer",
-              "font-size": "11px",
-              "line-height": "1",
+              padding: "3px 5px",
               "flex-shrink": 0,
             }}
           >
-            ⓘ
+            <Info size={13.5} strokeWidth={1.65} />
           </button>
           <For each={activeItems()}>{(item) => <WidgetSlot item={item} ctx={ctx} />}</For>
         </div>

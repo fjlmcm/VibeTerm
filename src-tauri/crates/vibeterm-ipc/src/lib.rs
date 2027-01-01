@@ -40,6 +40,33 @@ pub struct TaskDto {
     /// 来源:嗅探 claude 工作动画 "thinking with <effort> effort"(零侵入)。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// 父工头任务 ID(None = 顶层任务/工头; Some(pid) = 由工头 `vibeterm spawn` 派生的子 Worker 任务)。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_task_id: Option<TaskId>,
+    /// Agent 或军团调度器写入的简短侧栏进度胶囊(如 `"queued"` / `"verifying..."` / `"3/8 passed"`),不持久化。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_pill: Option<String>,
+    /// 宿主确定性验证门禁状态(`"pending"` / `"running"` / `"passed"` / `"failed"`),不持久化。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_status: Option<String>,
+    /// 同一主仓库下与其他并发 Worktree 重叠修改的文件路径预警(Conflict Radar,最多 5 条,不持久化)。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict_files: Option<Vec<String>>,
+    /// 宿主军团子 Worker 生命周期阶段(仅 `vibeterm spawn` 派生的受管 Worker 携带,不持久化)。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_phase: Option<WorkerPhaseDto>,
+}
+
+/// 受管子 Worker 的宿主状态机阶段(供前端精确区分排队/运行/验证/完成/失败/异常退出)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerPhaseDto {
+    Queued,
+    Running,
+    Verifying,
+    Completed,
+    VerifyFailed,
+    Exited,
 }
 
 /// 任务挂载的 git worktree 信息(L1)。
@@ -144,6 +171,10 @@ pub struct SpawnPtyResult {
     /// 否则浮窗每次开关都给共享 PTY 永久多挂一个 sink。全新 spawn 为 None(初始
     /// sink 是状态嗅探主 sink,随 PTY 生命周期存续,不可 detach)。
     pub sink_id: Option<u64>,
+    /// 本次调用是否全新创建了底层 PTY(`true` = 冷启动或已退出后重建,前端可回放持久化快照;
+    /// `false` = 幂等附着已存活 PTY,后端 `add_sink` 已回放内存 ring,前端切勿重复灌入旧快照)。
+    #[serde(default)]
+    pub created: bool,
 }
 
 // ---- Statistics 等(暂不用,留 schema) ----

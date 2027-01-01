@@ -23,6 +23,17 @@ use crate::{
 // IPC commands — Terminal
 // ============================
 
+struct PassThroughSink {
+    channel: Channel<Vec<u8>>,
+}
+
+impl vibeterm_pty::ChunkSink for PassThroughSink {
+    fn push(&self, chunk: Vec<u8>) {
+        let _ = self.channel.send(chunk);
+    }
+    fn finish(&self, _info: vibeterm_pty::ExitInfo) {}
+}
+
 // 在指定 task 下 spawn(可选 slot_id 做幂等)
 #[tauri::command]
 pub(crate) async fn spawn_terminal_in_task(
@@ -39,9 +50,9 @@ pub(crate) async fn spawn_terminal_in_task(
     tokio::task::spawn_blocking(move || {
         let state = app.state::<AppState>();
         // (task, slot) 幂等 — 用 slot_lock 序列化"查 + spawn + bind",避免并发 race。
-        // 没 slot_id 走旧 spawn 路径(不做幂等)。
+        // 没 slot_id 走无幂等直接 spawn 路径。
         let Some(sid) = slot_id else {
-            return spawn_inner(opts, channel, Some(task_id), None, &state, &app);
+            return spawn_and_attach_channel(opts, channel, Some(task_id), None, &state, &app);
         };
 
         let lock = state.tasks.slot_lock(task_id, sid).map_err(map_task_err)?;
@@ -50,18 +61,8 @@ pub(crate) async fn spawn_terminal_in_task(
         })?;
 
         // 临界区:lock 拿到后,先查;还没绑 → spawn 后写回;已绑 → attach 共享 PTY。
-        // 若已绑终端刚退出被回收(NotFound)→ 清理陈旧 slot 映射后落入 spawn_inner 重建。
+        // 若已绑终端刚退出被回收(NotFound)→ 清理陈旧 slot 映射后落入全新重建。
         if let Ok(Some(existing)) = state.tasks.terminal_for_slot(task_id, sid) {
-            // PassThroughSink:只透传字节,不做 status 嗅探(主 sink 已在做)
-            struct PassThroughSink {
-                channel: Channel<Vec<u8>>,
-            }
-            impl vibeterm_pty::ChunkSink for PassThroughSink {
-                fn push(&self, chunk: Vec<u8>) {
-                    let _ = self.channel.send(chunk);
-                }
-                fn finish(&self, _info: vibeterm_pty::ExitInfo) {}
-            }
             match state.terminals.attach_sink(
                 existing,
                 PassThroughSink {
@@ -69,11 +70,12 @@ pub(crate) async fn spawn_terminal_in_task(
                 },
             ) {
                 Ok(sink_id) => {
-                    // sink_id 回传给前端:组件卸载(浮窗关闭等)时 detach,否则每次开关浮窗都给
-                    // 共享 PTY 永久多挂一个 sink(fan-out 给死 webview + 重复 clone,无界累积)。
+                    // sink_id 回传给前端:组件卸载(浮窗关闭 / LRU 虚拟化淘汰)时 detach,
+                    // 避免给共享 PTY 残留死 WebView sink。
                     return Ok(SpawnPtyResult {
                         terminal_id: existing,
                         sink_id: Some(sink_id),
+                        created: false,
                     });
                 }
                 Err(vibeterm_core::TerminalRegistryError::NotFound(_)) => {
@@ -93,7 +95,7 @@ pub(crate) async fn spawn_terminal_in_task(
             }
         }
 
-        spawn_inner(opts, channel, Some(task_id), Some(sid), &state, &app)
+        spawn_and_attach_channel(opts, channel, Some(task_id), Some(sid), &state, &app)
     })
     .await
     .map_err(|e| IpcError::Unknown {
@@ -246,7 +248,7 @@ fn env_insert_if_absent(map: &mut std::collections::HashMap<String, String>, k: 
     map.insert(k.to_string(), v.to_string());
 }
 
-fn resolve_server_shell() -> String {
+pub(crate) fn resolve_server_shell() -> String {
     #[cfg(target_os = "windows")]
     {
         // Windows 忽略 POSIX $SHELL(Git Bash/MSYS 等可能污染),优先解析完整绝对路径,
@@ -294,7 +296,7 @@ pub(crate) fn locale_env_has_utf8(
     })
 }
 
-pub(crate) fn spawn_inner(
+fn spawn_and_attach_channel(
     opts: SpawnPtyOpts,
     channel: Channel<Vec<u8>>,
     task_id: Option<vibeterm_ipc::TaskId>,
@@ -302,6 +304,32 @@ pub(crate) fn spawn_inner(
     state: &AppState,
     app: &AppHandle,
 ) -> IpcResult<SpawnPtyResult> {
+    let (id, finished) = spawn_headless_inner(opts, task_id, slot_id, state, app)?;
+    let sink_id = state
+        .terminals
+        .attach_sink(id, PassThroughSink { channel })
+        .ok();
+    // 极速退出竞态:命令 fork 成功但瞬间退出(如 exec 失败 127)时,读线程的 finish 可能
+    // 跑在 id 回填之前;在 attach_sink 回放完残余输出后再补做收口。
+    if finished.load(std::sync::atomic::Ordering::SeqCst) {
+        reap_exited_terminal(app, state, id);
+    }
+    Ok(SpawnPtyResult {
+        terminal_id: id,
+        sink_id,
+        created: true,
+    })
+}
+
+/// 纯 Rust 无头创建 PTY 并挂载原生 `HeadlessStatusSink`(无需 WebView `Channel` 即可运行与状态嗅探,
+/// 同时供前端按需挂载/LRU 虚拟化回放与后续后台 Worker 派生复用)。
+pub(crate) fn spawn_headless_inner(
+    opts: SpawnPtyOpts,
+    task_id: Option<vibeterm_ipc::TaskId>,
+    slot_id: Option<u32>,
+    state: &AppState,
+    app: &AppHandle,
+) -> IpcResult<(TerminalId, Arc<std::sync::atomic::AtomicBool>)> {
     // 安全门:始终由服务端解析 shell 与 env.toml,忽略客户端传入的 command / args / env,
     // 防止被攻陷的 WebView 借 PTY spawn 任意执行命令或注入危险环境变量。
     let _ = (&opts.command, &opts.args, &opts.env);
@@ -343,8 +371,9 @@ pub(crate) fn spawn_inner(
         env!("CARGO_PKG_VERSION"),
     );
 
-    // 零侵入跨任务 AI 沟通路标(默认开,config.toml `agent_bridge` 可关):
-    // 平时 0 Prompt 注入、0 Token 占用;仅在用户让 AI 跨窗口沟通时由 AI 自探测环境变量发现 `vibeterm` CLI。
+    // 跨任务 AI 桥接与军团控制面运行态凭据(默认开,config.toml `agent_bridge` 可关):
+    // 命令能力发现由 `skill_sync` 托管的全局 `vibeterm/SKILL.md` 提供;此处仅注入本机回环连接凭据、
+    // 当前任务身份与内置 `vibeterm` 包装器 PATH,不再向子进程 env 塞长文本协议提示。
     if crate::agent_bridge_enabled() {
         if let Some(ref br) = state.bridge {
             env_insert(
@@ -355,33 +384,28 @@ pub(crate) fn spawn_inner(
             env_insert(
                 &mut merged,
                 "VIBETERM_BRIDGE_TOKEN".into(),
-                br.token().to_string(),
-            );
-            env_insert(
-                &mut merged,
-                "VIBETERM_AI_PROTOCOL".into(),
-                crate::BRIDGE_AI_PROTOCOL_ENV.into(),
-            );
-            env_insert(
-                &mut merged,
-                "VIBETERM_CLI_HINT".into(),
-                "See $VIBETERM_AI_PROTOCOL or run 'vibeterm --help' to list/communicate with other VibeTerm tasks by title".into(),
+                br.token_for_scope(task_id, slot_id),
             );
             if let Some(tid) = task_id {
                 env_insert(&mut merged, "VIBETERM_TASK_ID".into(), tid.to_string());
                 if let Ok(Some(dto)) = state.tasks.task_dto(tid) {
                     env_insert(&mut merged, "VIBETERM_TASK_NAME".into(), dto.name);
+                    if let Some(pid) = dto.parent_task_id {
+                        env_insert(
+                            &mut merged,
+                            "VIBETERM_PARENT_TASK_ID".into(),
+                            pid.to_string(),
+                        );
+                        env_insert(
+                            &mut merged,
+                            "VIBETERM_PORT_OFFSET".into(),
+                            (100 + (tid % 500)).to_string(),
+                        );
+                    }
                 }
             }
             if let Some(sid) = slot_id {
                 env_insert(&mut merged, "VIBETERM_SLOT_ID".into(), sid.to_string());
-            }
-            if let Some(cli) = br.cli_path() {
-                env_insert(
-                    &mut merged,
-                    "VIBETERM_CLI".into(),
-                    cli.to_string_lossy().into_owned(),
-                );
             }
             if let Some(bin_dir) = br.bin_dir() {
                 let bin_str = bin_dir.to_string_lossy().into_owned();
@@ -470,8 +494,7 @@ pub(crate) fn spawn_inner(
         Arc::new(std::sync::Mutex::new(None));
     let status = Arc::new(std::sync::Mutex::new(StatusDetector::new(&command)));
     let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let sink = LazyChannelSink {
-        channel,
+    let sink = HeadlessStatusSink {
         terminal_id_holder: term_id_holder.clone(),
         status: status.clone(),
         tasks: state.tasks.clone(),
@@ -523,15 +546,7 @@ pub(crate) fn spawn_inner(
         }
         emit_tasks_changed(app, &state.tasks);
     }
-    // 极速退出竞态:命令 fork 成功但瞬间退出(如 exec 失败 127)时,读线程的 finish 可能
-    // 跑在上面 id 回填之前 —— 那时 holder 还是 None,finish 什么都清不了。此处补收口。
-    if finished.load(std::sync::atomic::Ordering::SeqCst) {
-        reap_exited_terminal(app, state, id);
-    }
-    Ok(SpawnPtyResult {
-        terminal_id: id,
-        sink_id: None,
-    })
+    Ok((id, finished))
 }
 
 // ============================================================
@@ -687,7 +702,7 @@ fn sink_event_tx() -> &'static tokio::sync::mpsc::UnboundedSender<SinkEvent> {
                                 refresh_dock_badge(&app, &tasks);
                             }
                             if tasks_dirty {
-                                emit_tasks_changed(&app, &tasks);
+                                crate::emit_tasks_changed_coalesced(&app);
                             }
                         })
                         .await;
@@ -718,14 +733,12 @@ fn sink_event_tx() -> &'static tokio::sync::mpsc::UnboundedSender<SinkEvent> {
     })
 }
 
-pub(crate) struct LazyChannelSink {
-    channel: Channel<Vec<u8>>,
+pub(crate) struct HeadlessStatusSink {
     terminal_id_holder: Arc<std::sync::Mutex<Option<TerminalId>>>,
     status: Arc<std::sync::Mutex<StatusDetector>>,
     tasks: Arc<TaskRegistry>,
     app: AppHandle,
-    /// finish 已执行(PTY 已退出)。spawn_inner 在回填 terminal_id 后检查它,
-    /// 补做收口——命令极速退出时 finish 跑在回填之前(holder 还是 None),什么都清不了。
+    /// finish 已执行(PTY 已退出)。spawn 调用方在回填 terminal_id 后检查它补做收口。
     finished: Arc<std::sync::atomic::AtomicBool>,
     /// 上次已提交到 TaskRegistry 的 effort,避免每帧 chunk 重复查锁。
     last_effort: std::sync::Mutex<Option<String>>,
@@ -750,7 +763,7 @@ pub(crate) fn reap_exited_terminal(app: &AppHandle, state: &AppState, id: Termin
     refresh_dock_badge(app, &state.tasks);
 }
 
-impl ChunkSink for LazyChannelSink {
+impl ChunkSink for HeadlessStatusSink {
     fn push(&self, chunk: Vec<u8>) {
         let id_opt = *self
             .terminal_id_holder
@@ -813,9 +826,6 @@ impl ChunkSink for LazyChannelSink {
                 tasks_dirty,
             });
         }
-        if let Err(e) = self.channel.send(chunk) {
-            tracing::warn!(error = %e, "channel send failed");
-        }
     }
     fn finish(&self, info: ExitInfo) {
         // 先置标志:spawn_inner 回填 id 后据此补收口(极速退出竞态)。
@@ -856,7 +866,7 @@ pub(crate) async fn write_pty(
     // 排除 agent 跑完任务停在 prompt 长期空闲被误判为卡住的场景.
     if !data.is_empty() {
         if let Some(ref br) = state.bridge {
-            br.reset_rounds_for_terminal(&state.tasks, id);
+            br.record_user_input(&state.tasks, id, &data);
         }
         // 快照 Arc 后立即释放 detectors 外锁(与 status-tick 同模式):
         // 内锁可能被 PTY 读线程长持,持外锁等内锁会让所有 write_pty 堆积。
@@ -1284,66 +1294,42 @@ pub(crate) fn default_shell() -> &'static str {
     "/bin/sh"
 }
 
-/// macOS: 用 lsof 直接拿进程 cwd(内核真实工作目录,不受终端输出伪造 OSC 影响)。
-/// 加 2s 硬超时防异常挂起挂载点(NFS/SMB)卡死后台轮询与 IPC。
+/// macOS: 直接通过 XNU `proc_pidinfo(PROC_PIDVNODEPATHINFO)` 系统调用读取进程内核 cwd。
+/// 相比旧的 `lsof -p <pid>` 子进程方案:
+///   - 0 fork / 0 管道 FD / ~2µs 完成(100 并发任务下消除每秒数十次 `lsof` 子进程风暴);
+///   - 直接拿内核 vnode 原始 UTF-8 字节,不受 GUI 非 UTF-8 locale 下 `lsof` `\xNN` 转义影响;
+///   - 不扫描系统其它挂载点,不会因无关 NFS/SMB 挂起阻塞。
 #[cfg(target_os = "macos")]
 pub(crate) fn kernel_cwd_of(pid: u32) -> Option<String> {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
-
-    // 关键:GUI 从 Dock/Launchpad 启动时进程不继承 shell 的 LANG,lsof 在非 UTF-8 locale 下
-    // 会把路径里的非 ASCII 字节转义成 `\xNN` 字面串(实测中文 "剧" → `\xe5\x89\xa7`),导致顶栏
-    // cwd 乱码、且按此 cwd 找 transcript 全落空。强制 LC_CTYPE=UTF-8 让 lsof 原样输出 UTF-8 路径。
-    let mut child = Command::new("lsof")
-        .env("LC_CTYPE", "UTF-8")
-        .args(["-a", "-d", "cwd", "-p", &pid.to_string(), "-F", "n"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    tracing::warn!(pid, "kernel_cwd_of: lsof timed out after 2s, killing");
-                    let _ = child.kill();
-                    // 后台回收僵尸进程(即使 lsof 暂时卡在内核 D 态也不阻塞当前调用方)
-                    std::thread::spawn(move || {
-                        let _ = child.wait();
-                    });
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
+    let Ok(pid_i32) = libc::c_int::try_from(pid) else {
+        return None;
     };
-    if !status.success() {
+    if pid_i32 <= 0 {
         return None;
     }
-    let mut out = Vec::new();
-    let _ = child.stdout.take()?.read_to_end(&mut out);
-    let stdout = String::from_utf8_lossy(&out);
-    // 输出格式:
-    //   p<pid>
-    //   fcwd
-    //   n<path>
-    for line in stdout.lines() {
-        if let Some(path) = line.strip_prefix('n') {
-            if !path.is_empty() {
-                return Some(path.to_string());
-            }
+    // SAFETY: proc_vnodepathinfo 为纯 POD C 结构体, 全零初始化合法;
+    // proc_pidinfo 返回写入字节数 >= expected 时 pvi_cdir.vip_path 含以 NUL 结尾的 UTF-8 路径。
+    unsafe {
+        let mut info: libc::proc_vnodepathinfo = std::mem::zeroed();
+        let expected = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+        let ret = libc::proc_pidinfo(
+            pid_i32,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            (&mut info as *mut libc::proc_vnodepathinfo).cast::<libc::c_void>(),
+            expected,
+        );
+        if ret < expected {
+            return None;
         }
+        let max_len = std::mem::size_of_val(&info.pvi_cdir.vip_path);
+        let raw = std::slice::from_raw_parts(info.pvi_cdir.vip_path.as_ptr().cast::<u8>(), max_len);
+        let nul_pos = raw.iter().position(|&b| b == 0).unwrap_or(max_len);
+        if nul_pos == 0 {
+            return None;
+        }
+        std::str::from_utf8(&raw[..nul_pos]).ok().map(str::to_owned)
     }
-    None
 }
 
 /// 净化 Windows 内核进程 cwd:剥离本地 `\\?\<Drive>:` 前缀并裁剪非根尾随 `\`(保留 `C:\`)。
@@ -1506,6 +1492,37 @@ mod tests {
         assert_eq!(h_1x4.len(), 16);
         assert_eq!(h_2x2.len(), 16);
         assert_ne!(h_1x4, h_2x2);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_kernel_cwd_of_uses_proc_pidinfo_and_preserves_utf8() {
+        let got = kernel_cwd_of(std::process::id()).expect("proc_pidinfo should read own cwd");
+        let expected = std::env::current_dir()
+            .unwrap()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(got, expected);
+
+        // 验证中文子进程目录读取无 `\xNN` 转义、0 子进程泄露
+        let tmp = tempfile::tempdir().unwrap();
+        let cjk_dir = tmp.path().join("跨任务军团-剧场测试");
+        std::fs::create_dir_all(&cjk_dir).unwrap();
+        let canon_cjk = cjk_dir.canonicalize().unwrap();
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("2")
+            .current_dir(&canon_cjk)
+            .spawn()
+            .unwrap();
+        let child_cwd = kernel_cwd_of(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(
+            child_cwd.as_deref(),
+            Some(canon_cjk.to_string_lossy().as_ref())
+        );
     }
 
     #[test]

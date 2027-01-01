@@ -54,6 +54,16 @@ struct TaskRuntime {
     /// agent 当前 reasoning effort 等级 (low/medium/high/xhigh/max), 来自 hook payload 的
     /// effort.level. 实时(每个携带 effort 的 event 刷新); 比 transcript 解析更直接.
     effort: Option<String>,
+    /// 父工头任务 ID(持久化):None = 顶层任务, Some(pid) = 由工头派生的子 Worker。
+    parent_task_id: Option<TaskId>,
+    /// 运行期侧栏状态胶囊(不落盘)。
+    status_pill: Option<String>,
+    /// 运行期验证门禁状态(`"pending"`/`"running"`/`"passed"`/`"failed"`,不落盘)。
+    verify_status: Option<String>,
+    /// 当前 Worktree 已修改/暂存文件集合(不落盘,供跨 Worktree 冲突雷达内存求交)。
+    worktree_changed_files: Vec<String>,
+    /// 与同仓库其他 Worktree 重叠修改的文件列表(不落盘,最多 5 条)。
+    conflict_files: Option<Vec<String>>,
     /// agent transcript 当前轮状态,**per-terminal**(key=terminal_id):
     /// true=该终端刚答完一轮、false=正在干、缺键=非 transcript agent(走 PTY 嗅探)。
     /// 比 PTY 输出嗅探可靠 —— 压过 codex 底部状态栏持续刷新造成的"假 Running"。
@@ -281,6 +291,11 @@ impl TaskRegistry {
                 slot_terminals: HashMap::new(),
                 notify_muted: false,
                 effort: None,
+                parent_task_id: None,
+                status_pill: None,
+                verify_status: None,
+                worktree_changed_files: Vec::new(),
+                conflict_files: None,
                 agent_turn_done: HashMap::new(),
                 last_completed_turn_id: HashMap::new(),
                 agent_session_pins: HashMap::new(),
@@ -299,9 +314,135 @@ impl TaskRegistry {
         Ok(id)
     }
 
+    /// 在指定父工头任务 `parent_id` 名下创建子 Worker 任务:
+    ///   - 校验父任务存在且自身不是子任务(`max_depth = 1`,禁止递归套娃派生);
+    ///   - 默认 `notify_muted = true`(常规完成由工头 Inbox 静默汇总,不刷爆桌面横幅);
+    ///   - 插入位置紧跟在父任务及其现有子任务块末尾,保持侧栏父子分组紧凑连续;
+    ///   - 不抢夺用户当前 `active_main` 焦点。
+    pub fn create_child(
+        &self,
+        parent_id: TaskId,
+        name: String,
+        cwd: Option<String>,
+        worktree: Option<WorktreeRef>,
+        initial_pill: Option<String>,
+        initial_verify: Option<String>,
+    ) -> Result<TaskId, TaskError> {
+        let mut inner = self.lock()?;
+        let Some(parent_rt) = inner.tasks.get(&parent_id) else {
+            return Err(TaskError::NotFound(parent_id));
+        };
+        if parent_rt.parent_task_id.is_some() {
+            return Err(TaskError::NotFound(parent_id));
+        }
+        let mut id = inner.next_id;
+        while inner.tasks.contains_key(&id) {
+            id = id.wrapping_add(1);
+        }
+        inner.next_id = id.wrapping_add(1);
+        let effective_cwd = worktree.as_ref().map(|w| w.worktree_path.clone()).or(cwd);
+        inner.tasks.insert(
+            id,
+            TaskRuntime {
+                name,
+                cwd: effective_cwd,
+                terminal_ids: vec![],
+                terminal_statuses: HashMap::new(),
+                terminal_status_epochs: HashMap::new(),
+                location: TaskLocation::MainWorkspace,
+                split_tree: default_split_tree(),
+                worktree,
+                seen: true,
+                agent_kinds: HashMap::new(),
+                slot_terminals: HashMap::new(),
+                notify_muted: true,
+                effort: None,
+                parent_task_id: Some(parent_id),
+                status_pill: initial_pill,
+                verify_status: initial_verify,
+                worktree_changed_files: Vec::new(),
+                conflict_files: None,
+                agent_turn_done: HashMap::new(),
+                last_completed_turn_id: HashMap::new(),
+                agent_session_pins: HashMap::new(),
+            },
+        );
+        // 插在父任务及该父任务所有已有子任务紧后方
+        let insert_idx = inner
+            .order
+            .iter()
+            .enumerate()
+            .rfind(|(_, &tid)| {
+                tid == parent_id
+                    || inner.tasks.get(&tid).and_then(|t| t.parent_task_id) == Some(parent_id)
+            })
+            .map(|(idx, _)| idx + 1)
+            .unwrap_or(inner.order.len());
+        inner.order.insert(insert_idx, id);
+        if inner.active_main.is_none() {
+            inner.active_main = Some(id);
+        }
+        drop(inner);
+        self.save_latest();
+        Ok(id)
+    }
+
+    pub fn parent_of(&self, id: TaskId) -> Result<Option<TaskId>, TaskError> {
+        let inner = self.lock()?;
+        let t = inner.tasks.get(&id).ok_or(TaskError::NotFound(id))?;
+        Ok(t.parent_task_id)
+    }
+
+    pub fn children_of(&self, parent_id: TaskId) -> Result<Vec<TaskId>, TaskError> {
+        let inner = self.lock()?;
+        Ok(inner
+            .order
+            .iter()
+            .copied()
+            .filter(|tid| inner.tasks.get(tid).and_then(|t| t.parent_task_id) == Some(parent_id))
+            .collect())
+    }
+
+    /// 更新运行期侧栏状态胶囊(仅内存,不写 tasks.json;最多截断 40 个字符)。返回是否有实际变化。
+    pub fn set_status_pill(&self, id: TaskId, pill: Option<String>) -> Result<bool, TaskError> {
+        let normalized = pill
+            .map(|s| s.trim().chars().take(40).collect::<String>())
+            .filter(|s| !s.is_empty());
+        let mut inner = self.lock()?;
+        let t = inner.tasks.get_mut(&id).ok_or(TaskError::NotFound(id))?;
+        if t.status_pill == normalized {
+            return Ok(false);
+        }
+        t.status_pill = normalized;
+        Ok(true)
+    }
+
+    /// 更新运行期验证门禁状态(`"pending"`/`"running"`/`"passed"`/`"failed"`,仅内存)。返回是否有实际变化。
+    pub fn set_verify_status(
+        &self,
+        id: TaskId,
+        verify_status: Option<String>,
+    ) -> Result<bool, TaskError> {
+        let mut inner = self.lock()?;
+        let t = inner.tasks.get_mut(&id).ok_or(TaskError::NotFound(id))?;
+        if t.verify_status == verify_status {
+            return Ok(false);
+        }
+        t.verify_status = verify_status;
+        Ok(true)
+    }
+
     pub fn close(&self, id: TaskId) -> Result<Vec<TerminalId>, TaskError> {
         let mut inner = self.lock()?;
         let runtime = inner.tasks.remove(&id).ok_or(TaskError::NotFound(id))?;
+        // 若被关闭的是父工头任务,将其名下仍存活的子任务自动提升为顶层任务并恢复通知(解除子任务默认静音)
+        for rt in inner.tasks.values_mut() {
+            if rt.parent_task_id == Some(id) {
+                rt.parent_task_id = None;
+                rt.notify_muted = false;
+            }
+        }
+        inner.recompute_worktree_conflicts();
         inner.order.retain(|x| *x != id);
         if inner.active_main == Some(id) {
             inner.active_main = inner.order.first().copied();
@@ -828,6 +969,8 @@ impl TaskRegistry {
                 }
                 None => {
                     t.agent_kinds.remove(&term_id);
+                    // Agent 已退出回裸 Shell:同步清除 transcript 轮态,防止半途崩溃的 false 永久锁死 Running。
+                    t.agent_turn_done.remove(&term_id);
                 }
             }
         }
@@ -892,8 +1035,52 @@ impl TaskRegistry {
             w.behind = behind;
             w.status_updated_at = updated_at_ms;
         }
-        // 状态字段变更不需要每次写盘,会被显著放大 IO;只在内存更新,UI 通过 emit 拿
         Ok(())
+    }
+
+    /// 刷新 worktree 状态与变更文件列表,并重算同仓库跨 Worktree 重叠修改预警(Conflict Radar)。
+    /// 返回 `Ok(true)` 表示元数据或任一任务的 `conflict_files` 发生了实际变化(调用方据此 emit)。
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_worktree_status_with_files(
+        &self,
+        id: TaskId,
+        head: String,
+        branch: Option<String>,
+        is_dirty: bool,
+        ahead: u32,
+        behind: u32,
+        changed_files: Vec<String>,
+        updated_at_ms: u64,
+    ) -> Result<bool, TaskError> {
+        let mut inner = self.lock()?;
+        let t = inner.tasks.get_mut(&id).ok_or(TaskError::NotFound(id))?;
+        let mut meta_changed = false;
+        if let Some(w) = t.worktree.as_mut() {
+            if w.head != head
+                || w.branch != branch
+                || w.is_dirty != is_dirty
+                || w.ahead != ahead
+                || w.behind != behind
+            {
+                w.head = head;
+                w.branch = branch;
+                w.is_dirty = is_dirty;
+                w.ahead = ahead;
+                w.behind = behind;
+                meta_changed = true;
+            }
+            w.status_updated_at = updated_at_ms;
+        }
+        let files_changed = t.worktree_changed_files != changed_files;
+        if files_changed {
+            t.worktree_changed_files = changed_files;
+        }
+        let conflicts_changed = if files_changed {
+            inner.recompute_worktree_conflicts()
+        } else {
+            false
+        };
+        Ok(meta_changed || conflicts_changed)
     }
 
     /// 返回所有挂了 worktree 的 task(供后台轮询)
@@ -964,11 +1151,29 @@ impl Inner {
                     slot_terminals: HashMap::new(),
                     notify_muted: snap.notify_muted,
                     effort: None,
+                    parent_task_id: snap.parent_task_id,
+                    status_pill: None,
+                    verify_status: None,
+                    worktree_changed_files: Vec::new(),
+                    conflict_files: None,
                     agent_turn_done: HashMap::new(),
                     last_completed_turn_id: HashMap::new(),
                     agent_session_pins: HashMap::new(),
                 },
             );
+        }
+        // 若某子任务的父任务已被删除、指向自身、或父任务自身也是子任务(强制 max_depth=1),自动提升回顶层任务
+        let top_level_parents: HashSet<TaskId> = tasks
+            .iter()
+            .filter_map(|(&id, rt)| rt.parent_task_id.is_none().then_some(id))
+            .collect();
+        for (&id, rt) in tasks.iter_mut() {
+            if let Some(pid) = rt.parent_task_id {
+                if pid == id || !top_level_parents.contains(&pid) {
+                    rt.parent_task_id = None;
+                    rt.notify_muted = false;
+                }
+            }
         }
         // 清洗 order:过滤无效 id、去重,并把 f.tasks 中漏在 f.order 外的任务补到末尾。
         let mut seen_ids = HashSet::new();
@@ -1015,6 +1220,7 @@ impl Inner {
                     split_tree: t.split_tree.clone(),
                     worktree: t.worktree.clone(),
                     notify_muted: t.notify_muted,
+                    parent_task_id: t.parent_task_id,
                 })
             })
             .collect();
@@ -1066,6 +1272,210 @@ impl Inner {
             last_output: None,
             notify_muted: t.notify_muted,
             effort: t.effort.clone(),
+            parent_task_id: t.parent_task_id,
+            status_pill: t.status_pill.clone(),
+            verify_status: t.verify_status.clone(),
+            conflict_files: t.conflict_files.clone(),
+            // worker_phase 由 src-tauri 在 emit/list 前根据 FleetState 实时注入
+            worker_phase: None,
         }
+    }
+
+    /// 跨 Worktree 同文件并发修改雷达(纯内存 O(K),0 子进程开销):
+    /// 在同一 `repo_path` 下的多个活跃 Worktree 间统计重叠修改的文件,每个受影响任务最多保留前 5 条。
+    fn recompute_worktree_conflicts(&mut self) -> bool {
+        fn norm_repo_key(p: &str) -> String {
+            let mut s = p.trim().replace('\\', "/");
+            while s.len() > 1 && s.ends_with('/') {
+                if s.len() == 3 && s.as_bytes()[1] == b':' {
+                    break;
+                }
+                s.pop();
+            }
+            #[cfg(windows)]
+            {
+                s = s.to_lowercase();
+            }
+            s
+        }
+        fn norm_file_key(p: &str) -> String {
+            let s = p.trim().replace('\\', "/");
+            #[cfg(windows)]
+            {
+                s.to_lowercase()
+            }
+            #[cfg(not(windows))]
+            {
+                s
+            }
+        }
+
+        let mut counts_by_repo: HashMap<String, HashMap<String, usize>> = HashMap::new();
+        for t in self.tasks.values() {
+            let Some(ref w) = t.worktree else { continue };
+            if w.repo_path.is_empty() || t.worktree_changed_files.is_empty() {
+                continue;
+            }
+            let repo_map = counts_by_repo
+                .entry(norm_repo_key(&w.repo_path))
+                .or_default();
+            let mut seen_in_task = HashSet::new();
+            for file in &t.worktree_changed_files {
+                let fk = norm_file_key(file);
+                if !fk.is_empty() && seen_in_task.insert(fk.clone()) {
+                    *repo_map.entry(fk).or_insert(0) += 1;
+                }
+            }
+        }
+
+        let mut any_changed = false;
+        for t in self.tasks.values_mut() {
+            let next_conflicts = t.worktree.as_ref().and_then(|w| {
+                let repo_key = norm_repo_key(&w.repo_path);
+                let repo_map = counts_by_repo.get(&repo_key)?;
+                let mut overlapping: Vec<String> = t
+                    .worktree_changed_files
+                    .iter()
+                    .filter(|f| repo_map.get(&norm_file_key(f)).copied().unwrap_or(0) >= 2)
+                    .take(5)
+                    .map(|f| f.replace('\\', "/"))
+                    .collect();
+                overlapping.sort();
+                overlapping.dedup();
+                (!overlapping.is_empty()).then_some(overlapping)
+            });
+            if t.conflict_files != next_conflicts {
+                t.conflict_files = next_conflicts;
+                any_changed = true;
+            }
+        }
+        any_changed
+    }
+}
+
+#[cfg(test)]
+mod fleet_tree_and_conflict_tests {
+    use super::*;
+
+    fn dummy_wt(repo: &str, wt: &str, branch: &str) -> WorktreeRef {
+        WorktreeRef {
+            repo_path: repo.into(),
+            worktree_path: wt.into(),
+            branch: Some(branch.into()),
+            head: "abc".into(),
+            is_dirty: true,
+            ahead: 0,
+            behind: 0,
+            status_updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn child_creation_enforces_max_depth_1_and_conflict_radar_tracks_overlaps() {
+        let reg = TaskRegistry {
+            inner: Mutex::new(Inner::empty()),
+            save_lock: Mutex::new(()),
+            slot_locks: Mutex::new(HashMap::new()),
+            read_only: true,
+        };
+        let p1 = reg
+            .create("Foreman A".into(), Some("/repoA".into()), None)
+            .unwrap();
+        let p2 = reg
+            .create("Foreman B".into(), Some("/repoB".into()), None)
+            .unwrap();
+
+        let c1 = reg
+            .create_child(
+                p1,
+                "Worker 1".into(),
+                None,
+                Some(dummy_wt("/repoA", "/wt/a1", "vt/a1")),
+                Some("running".into()),
+                Some("pending".into()),
+            )
+            .unwrap();
+        let c2 = reg
+            .create_child(
+                p1,
+                "Worker 2".into(),
+                None,
+                Some(dummy_wt("/repoA", "/wt/a2", "vt/a2")),
+                Some("running".into()),
+                None,
+            )
+            .unwrap();
+        let other_repo_c = reg
+            .create_child(
+                p2,
+                "Worker B1".into(),
+                None,
+                Some(dummy_wt("/repoB", "/wt/b1", "vt/b1")),
+                None,
+                None,
+            )
+            .unwrap();
+
+        // 子任务插在父工头 p1 紧后方、p2 之前
+        let listed_ids: Vec<TaskId> = reg.list().unwrap().into_iter().map(|d| d.id).collect();
+        assert_eq!(listed_ids, vec![p1, c1, c2, p2, other_repo_c]);
+        // max_depth = 1:拒绝以子任务 c1 作为父节点再建孙任务
+        assert!(reg
+            .create_child(c1, "Grandchild".into(), None, None, None, None)
+            .is_err());
+
+        // 同仓库 c1 与 c2 同时改动 src/auth.rs -> 双双触发 conflict_files,异仓库 other_repo_c 不触发
+        reg.update_worktree_status_with_files(
+            c1,
+            "abc".into(),
+            Some("vt/a1".into()),
+            true,
+            0,
+            0,
+            vec!["src/auth.rs".into(), "src/only1.rs".into()],
+            1,
+        )
+        .unwrap();
+        reg.update_worktree_status_with_files(
+            c2,
+            "abc".into(),
+            Some("vt/a2".into()),
+            true,
+            0,
+            0,
+            vec!["src/auth.rs".into()],
+            1,
+        )
+        .unwrap();
+        reg.update_worktree_status_with_files(
+            other_repo_c,
+            "abc".into(),
+            Some("vt/b1".into()),
+            true,
+            0,
+            0,
+            vec!["src/auth.rs".into()],
+            1,
+        )
+        .unwrap();
+
+        assert_eq!(
+            reg.task_dto(c1).unwrap().unwrap().conflict_files,
+            Some(vec!["src/auth.rs".into()])
+        );
+        assert_eq!(
+            reg.task_dto(c2).unwrap().unwrap().conflict_files,
+            Some(vec!["src/auth.rs".into()])
+        );
+        assert_eq!(
+            reg.task_dto(other_repo_c).unwrap().unwrap().conflict_files,
+            None
+        );
+
+        // 关闭 c2 后,c1 的冲突预警立即自动解除;关闭父工头 p1 后,c1 自动提升为顶层任务
+        reg.close(c2).unwrap();
+        assert_eq!(reg.task_dto(c1).unwrap().unwrap().conflict_files, None);
+        reg.close(p1).unwrap();
+        assert_eq!(reg.parent_of(c1).unwrap(), None);
     }
 }

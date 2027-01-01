@@ -3,9 +3,65 @@
   --color-bg: #111;
   --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", "Yu Gothic UI", "Malgun Gothic", system-ui, sans-serif;
   --font-mono: "JetBrains Mono", "Cascadia Mono", Consolas, "Microsoft YaHei", "Microsoft JhengHei", "Yu Gothic", "Malgun Gothic", monospace;
+  --r-lg: 10px;
+  --r-md: 8px;
+  --r-sm: 6px;
+  --r-xs: 4px;
+  --vt-hover: rgba(255, 255, 255, 0.055);
+  --vt-active-row: rgba(255, 255, 255, 0.08);
+  --vt-chip-bg: rgba(255, 255, 255, 0.06);
+  --vt-ok-fg: #34d399;
+  --vt-ok-bg: rgba(16, 185, 129, 0.14);
+  --vt-warn-fg: #fbbf24;
+  --vt-warn-bg: rgba(245, 158, 11, 0.15);
+  --vt-bad-fg: #f87171;
+  --vt-bad-bg: rgba(239, 68, 68, 0.15);
+  --vt-shadow-pop: 0 10px 28px rgba(0, 0, 0, 0.38);
 }
-html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg); font-family: var(--font-sans); }
+
+:root[data-appearance="light"] {
+  --vt-hover: rgba(15, 23, 42, 0.045);
+  --vt-active-row: rgba(15, 23, 42, 0.07);
+  --vt-chip-bg: rgba(15, 23, 42, 0.055);
+  --vt-ok-fg: #187a33;
+  --vt-ok-bg: #e4f9eb;
+  --vt-warn-fg: #a15600;
+  --vt-warn-bg: #fef3c7;
+  --vt-bad-fg: #c4262e;
+  --vt-bad-bg: #ffe9ea;
+  --vt-shadow-pop: 0 10px 28px rgba(15, 23, 42, 0.12);
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: var(--color-bg);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
 #root { display: block; width: 100%; height: 100vh; }
+
+.vt-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  color: var(--color-text-2);
+  border: none;
+  border-radius: var(--r-sm);
+  padding: 4px 6px;
+  cursor: pointer;
+  outline: none;
+}
+.vt-icon-btn:hover {
+  background: var(--vt-hover);
+  color: var(--color-text);
+}
+.xterm-helper-textarea:focus-visible {
+  outline: none;
+}
+
 *::-webkit-scrollbar { width: 10px; height: 10px; }
 *::-webkit-scrollbar-track { background: transparent; }
 *::-webkit-scrollbar-thumb { background: var(--color-border); border-radius: 5px; }

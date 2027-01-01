@@ -146,6 +146,32 @@ pub fn bridge_runtime_dir() -> Result<PathBuf, ConfigError> {
     Ok(d)
 }
 
+/// 军团自动派生的外部 Git Worktree 根目录(`~/.vibeterm/worktrees`),彻底脱离业务仓库目录树:
+///   - 零业务仓库文件污染(不碰 `.gitignore` / `.git/info/exclude`),且避免主项目 IDE / Vite / ripgrep 递归扫描子 worktree;
+///   - macOS 下路径不含空格(`/Users/<name>/.vibeterm/worktrees/...`),便于任意 CLI 工具安全引用;
+///   - debug 构建若显式指定 `VIBETERM_CONFIG_DIR` 则跟随隔离测试目录,确保单测绝不触碰真实 `~/.vibeterm`。
+pub fn fleet_worktrees_root() -> Result<PathBuf, ConfigError> {
+    #[cfg(debug_assertions)]
+    if let Ok(override_path) = std::env::var("VIBETERM_CONFIG_DIR") {
+        if !override_path.trim().is_empty() {
+            let d = config_dir()?.join("worktrees");
+            if !d.exists() {
+                std::fs::create_dir_all(&d)?;
+            }
+            return Ok(d);
+        }
+    }
+    let d = if let Some(home) = dirs::home_dir() {
+        home.join(".vibeterm").join("worktrees")
+    } else {
+        config_dir()?.join("worktrees")
+    };
+    if !d.exists() {
+        std::fs::create_dir_all(&d)?;
+    }
+    Ok(d)
+}
+
 /// 粘贴图片临时目录(自动创建)。
 ///
 /// 优先级:env.toml `[clipboard_images].dir` > `<config_dir>/clipboard-images/`。
@@ -693,13 +719,16 @@ pub struct Config {
     /// 不上传、零遥测、不自动下载安装。可在设置·更新页关闭(关闭后开箱完全不主动联网)。
     #[serde(default = "Config::default_auto_check_updates")]
     pub auto_check_updates: bool,
-    /// 零侵入跨任务 AI 沟通桥接(默认开):仅在终端子进程内存环境变量中暴露内置 `vibeterm` CLI 与当前任务名,
-    /// 允许各任务的 AI 按任务标题发现彼此并发送/读取跨任务联调消息(绝不修改 `~/.claude`/`~/.codex` 或 dotfiles)。
+    /// 跨任务 AI 沟通桥接与托管全局 `vibeterm/SKILL.md`(默认开):
+    /// 暴露内置 `vibeterm` CLI 并同步轻量全局 Skill(关闭开关即自动卸载干净,绝不污染业务 Git 仓库或 shell dotfiles)。
     #[serde(default = "Config::default_agent_bridge")]
     pub agent_bridge: bool,
     /// 新建任务插入到任务列表顶部(`top`)或尾部(`bottom`,默认)。
     #[serde(default)]
     pub new_task_position: NewTaskPosition,
+    /// `vibeterm spawn` 军团同时活跃运行的最大子 Worker 并发数(默认 6,范围 1..=64;超出时自动排队按序拉起)。
+    #[serde(default = "Config::default_max_concurrent_workers")]
+    pub max_concurrent_workers: u32,
 }
 
 impl Default for Config {
@@ -711,6 +740,7 @@ impl Default for Config {
             auto_check_updates: Self::default_auto_check_updates(),
             agent_bridge: Self::default_agent_bridge(),
             new_task_position: NewTaskPosition::default(),
+            max_concurrent_workers: Self::default_max_concurrent_workers(),
         }
     }
 }
@@ -730,6 +760,9 @@ impl Config {
     }
     fn default_agent_bridge() -> bool {
         true
+    }
+    fn default_max_concurrent_workers() -> u32 {
+        6
     }
 
     pub fn load() -> Result<Self, ConfigError> {

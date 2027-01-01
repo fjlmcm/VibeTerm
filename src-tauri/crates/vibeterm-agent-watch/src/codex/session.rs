@@ -18,14 +18,18 @@ use tokio::sync::mpsc;
 
 use crate::{deserialize_null_default, CodexSnapshot, RateLimit};
 
-/// 单个 rollout 全量读取上限 (16MB); 超限时改用「头部 64KB + 尾部 2MB」策略而非整单丢弃。
-const ROLLOUT_MAX_BYTES: u64 = 16 * 1024 * 1024;
+/// 单个 rollout 全量读取阈值 (2MB, 对齐 claude `TAIL_THRESHOLD_BYTES`);
+/// 超出 2MB 时改用「头部 64KB + 尾部 2MB」策略, 避免 50+ 并发 Codex 会话每轮全扫 16MB 放大磁盘 I/O。
+const ROLLOUT_MAX_BYTES: u64 = 2 * 1024 * 1024;
 const ROLLOUT_HEAD_BYTES: u64 = 64 * 1024;
 const ROLLOUT_TAIL_BYTES: u64 = 2 * 1024 * 1024;
 /// 扫最近 N 个日历日目录(按解析的 YYYY/MM/DD 倒序, 不依赖目录 mtime)。
 pub(crate) const RECENT_DAY_LIMIT: usize = 14;
 
 pub fn sessions_root() -> Option<PathBuf> {
+    if let Some(custom) = crate::validated_env_dir("CODEX_HOME") {
+        return Some(custom.join("sessions"));
+    }
     Some(dirs::home_dir()?.join(".codex").join("sessions"))
 }
 
@@ -513,14 +517,30 @@ pub(crate) fn read_reply_for_cwd_in(
     cwd: &str,
     after_marker: Option<&str>,
 ) -> Option<crate::TranscriptReply> {
-    recent_rollouts(root)
-        .into_iter()
-        .filter(|(p, _)| {
-            rollout_cwd(p)
-                .as_deref()
-                .is_some_and(|c| cwds_match(c, cwd))
-        })
-        .find_map(|(p, _)| parse_codex_reply(&p, after_marker))
+    let matching = recent_rollouts(root).into_iter().filter(|(p, _)| {
+        rollout_cwd(p)
+            .as_deref()
+            .is_some_and(|c| cwds_match(c, cwd))
+    });
+    if after_marker.is_none() {
+        return matching
+            .take(8)
+            .find_map(|(p, _)| parse_codex_reply(&p, None));
+    }
+    // 传入 after_marker 时(如 `--no-worktree` 同目录多 Codex 并发会话):
+    // 优先命中实际包含该 marker 的会话,避免被同目录另一个更新的兄弟会话遮蔽;若暂未写入则回退最新匹配项。
+    let mut fallback: Option<crate::TranscriptReply> = None;
+    for (p, _) in matching.take(8) {
+        if let Some(r) = parse_codex_reply(&p, after_marker) {
+            if r.saw_marker {
+                return Some(r);
+            }
+            if fallback.is_none() {
+                fallback = Some(r);
+            }
+        }
+    }
+    fallback
 }
 
 fn extract_codex_item_text(payload: &serde_json::Value) -> Option<String> {
@@ -551,12 +571,60 @@ fn extract_codex_item_text(payload: &serde_json::Value) -> Option<String> {
 }
 
 fn parse_codex_reply(path: &Path, after_marker: Option<&str>) -> Option<crate::TranscriptReply> {
+    const MARKER_HEAD_SCAN_BYTES: u64 = 256 * 1024;
     let (mut file, len) = crate::open_regular_readonly(path, u64::MAX)?;
     let offset = if len <= ROLLOUT_MAX_BYTES {
         0
     } else {
         len.saturating_sub(ROLLOUT_TAIL_BYTES)
     };
+
+    // 若单轮工具输出超过 2MB 导致首轮 user prompt 落在 tail 窗口之前,先扫头部 256KB 确认是否命中 marker。
+    let mut pre_saw_marker = after_marker.is_none();
+    if offset > 0 {
+        if let Some(m) = after_marker.filter(|s| !s.is_empty()) {
+            let mut head_consumed: u64 = 0;
+            let head_cap = MARKER_HEAD_SCAN_BYTES.min(offset);
+            let mut head_reader = BufReader::new(&mut file);
+            let mut hbuf = Vec::with_capacity(8192);
+            while head_consumed < head_cap {
+                match crate::read_bounded_line(&mut head_reader, &mut hbuf, crate::MAX_LINE_BYTES) {
+                    Ok(Some((consumed, oversized))) => {
+                        head_consumed = head_consumed.saturating_add(consumed);
+                        if oversized {
+                            continue;
+                        }
+                        let line = String::from_utf8_lossy(&hbuf);
+                        let trimmed = line.trim();
+                        if !trimmed.starts_with('{') {
+                            continue;
+                        }
+                        let hit = trimmed.contains(m);
+                        if !hit
+                            && !trimmed.contains("\"user_message\"")
+                            && !trimmed.contains("\"user\"")
+                        {
+                            continue;
+                        }
+                        let Ok(parsed) = serde_json::from_str::<CodexLine>(trimmed) else {
+                            continue;
+                        };
+                        let is_user_turn = (parsed.line_type == "event_msg"
+                            && parsed.payload.get("type").and_then(|v| v.as_str())
+                                == Some("user_message"))
+                            || (parsed.line_type == "response_item"
+                                && parsed.payload.get("role").and_then(|v| v.as_str())
+                                    == Some("user"));
+                        if is_user_turn {
+                            pre_saw_marker = hit;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        }
+    }
+
     file.seek(SeekFrom::Start(offset)).ok()?;
     let mut reader = BufReader::new(file);
     let mut buf = Vec::with_capacity(8192);
@@ -569,7 +637,7 @@ fn parse_codex_reply(path: &Path, after_marker: Option<&str>) -> Option<crate::T
         return None;
     }
 
-    let mut saw_marker = after_marker.is_none();
+    let mut saw_marker = pre_saw_marker;
     let mut latest_text = String::new();
     let mut seq: u64 = 0;
     let mut last_complete: Option<(u64, Option<String>)> = None;

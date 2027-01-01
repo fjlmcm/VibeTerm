@@ -34,6 +34,9 @@ const TAIL_WINDOW_BYTES: u64 = 2 * 1024 * 1024;
 const TAIL_BYTES: u64 = 8 * 1024 * 1024;
 
 pub fn projects_root() -> Option<PathBuf> {
+    if let Some(custom) = crate::validated_env_dir("CLAUDE_CONFIG_DIR") {
+        return Some(custom.join(PROJECTS_SUBDIR));
+    }
     Some(dirs::home_dir()?.join(".claude").join(PROJECTS_SUBDIR))
 }
 
@@ -90,10 +93,12 @@ pub(crate) fn latest_jsonl_in(dir: &Path) -> Option<(PathBuf, i64)> {
     best
 }
 
-/// 取目录下 mtime 最新、且大小 ≤ `max_bytes` 的常规 jsonl(跳过 symlink, 完成检测专用)。
-pub(crate) fn newest_jsonl_under(dir: &Path, max_bytes: u64) -> Option<PathBuf> {
-    let entries = std::fs::read_dir(dir).ok()?;
-    let mut best: Option<(PathBuf, i64)> = None;
+/// 取目录下 mtime 最新、且大小 ≤ `max_bytes` 的前 `limit` 个常规 jsonl(按 mtime 降序,跳过 symlink)。
+pub(crate) fn recent_jsonls_under(dir: &Path, max_bytes: u64, limit: usize) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut items: Vec<(PathBuf, i64)> = Vec::new();
     for ent in entries.flatten() {
         if !ent.file_type().map(|t| t.is_file()).unwrap_or(false) {
             continue;
@@ -104,7 +109,7 @@ pub(crate) fn newest_jsonl_under(dir: &Path, max_bytes: u64) -> Option<PathBuf> 
         }
         let Ok(m) = ent.metadata() else { continue };
         if m.len() > max_bytes {
-            continue; // 超限:无法可靠归属到本任务,跳过 → 落到次新可解析会话
+            continue;
         }
         let mtime = m
             .modified()
@@ -112,12 +117,15 @@ pub(crate) fn newest_jsonl_under(dir: &Path, max_bytes: u64) -> Option<PathBuf> 
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        match &best {
-            Some((_, bm)) if *bm >= mtime => {}
-            _ => best = Some((p, mtime)),
-        }
+        items.push((p, mtime));
     }
-    best.map(|(p, _)| p)
+    items.sort_by_key(|(_, m)| std::cmp::Reverse(*m));
+    items.into_iter().take(limit).map(|(p, _)| p).collect()
+}
+
+/// 取目录下 mtime 最新、且大小 ≤ `max_bytes` 的常规 jsonl(跳过 symlink, 完成检测专用)。
+pub(crate) fn newest_jsonl_under(dir: &Path, max_bytes: u64) -> Option<PathBuf> {
+    recent_jsonls_under(dir, max_bytes, 1).into_iter().next()
 }
 
 /// 全局扫所有 project dir(跳过 symlink), 找 mtime 最新的 jsonl. 返回 (path, project_dir_name, mtime).
@@ -734,19 +742,57 @@ pub(crate) fn read_reply_for_cwd_in(
     after_marker: Option<&str>,
 ) -> Option<crate::TranscriptReply> {
     let (canon_dir, _) = project_dir_for_cwd_in(root, cwd)?;
-    let path = match session_pin.filter(|s| !s.is_empty()) {
-        Some(sid) => {
-            let p = session_jsonl_path(&canon_dir, sid)?;
-            let meta = std::fs::symlink_metadata(&p).ok()?;
-            if meta.file_type().is_file() && meta.len() <= JSONL_MAX_BYTES {
-                p
-            } else {
-                newest_jsonl_under(&canon_dir, JSONL_MAX_BYTES)?
+    let pinned_path = session_pin
+        .filter(|s| !s.is_empty())
+        .and_then(|sid| session_jsonl_path(&canon_dir, sid))
+        .filter(|p| {
+            std::fs::symlink_metadata(p)
+                .is_ok_and(|m| m.file_type().is_file() && m.len() <= JSONL_MAX_BYTES)
+        });
+
+    if let Some(ref p) = pinned_path {
+        let pinned_reply = parse_reply_from_file(p, after_marker);
+        if after_marker.is_none() {
+            return pinned_reply;
+        }
+        if pinned_reply.as_ref().is_some_and(|r| r.saw_marker) {
+            return pinned_reply;
+        }
+        // 目标可能通过 `/clear` 或同目录并发多会话切到了别的会话:遍历近期至多 6 个会话寻找 marker
+        let mut fallback = pinned_reply;
+        for cand in recent_jsonls_under(&canon_dir, JSONL_MAX_BYTES, 6) {
+            if cand == *p {
+                continue;
+            }
+            if let Some(r) = parse_reply_from_file(&cand, after_marker) {
+                if r.saw_marker {
+                    return Some(r);
+                }
+                if fallback.is_none() {
+                    fallback = Some(r);
+                }
             }
         }
-        None => newest_jsonl_under(&canon_dir, JSONL_MAX_BYTES)?,
-    };
-    parse_reply_from_file(&path, after_marker)
+        return fallback;
+    }
+
+    let candidates = recent_jsonls_under(&canon_dir, JSONL_MAX_BYTES, 6);
+    if after_marker.is_none() {
+        let newest = candidates.into_iter().next()?;
+        return parse_reply_from_file(&newest, None);
+    }
+    let mut fallback = None;
+    for cand in candidates {
+        if let Some(r) = parse_reply_from_file(&cand, after_marker) {
+            if r.saw_marker {
+                return Some(r);
+            }
+            if fallback.is_none() {
+                fallback = Some(r);
+            }
+        }
+    }
+    fallback
 }
 
 fn parse_reply_from_file(
@@ -1388,5 +1434,27 @@ mod tests {
             hit.text,
             "422 is caused by missing `amount_cents` integer field."
         );
+
+        // 旧 pin 会话不含新 marker(例如目标执行了 `/clear` 或 `/new`), 自动回退到同目录最新会话并命中
+        let old_path = proj.join("s1.jsonl");
+        let old_mtime = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
+        let _ = std::fs::File::options()
+            .write(true)
+            .open(&old_path)
+            .and_then(|f| f.set_modified(old_mtime));
+        let fresh_jsonl = concat!(
+            r#"{"type":"user","message":{"role":"user","content":"[VibeTerm cross-task request [vt#m9]]: after clear"}}"#,
+            "\n",
+            r#"{"type":"assistant","uuid":"u-fresh","message":{"stop_reason":"end_turn","content":[{"type":"text","text":"Fresh session reply after /clear."}]}}"#,
+            "\n",
+        );
+        std::fs::write(proj.join("s2.jsonl"), fresh_jsonl).unwrap();
+
+        let switched =
+            read_reply_for_cwd_in(root.path(), "/Users/demo/api", Some("s1"), Some("vt#m9"))
+                .expect("stale pin should fall back to newest session containing marker");
+        assert!(switched.saw_marker);
+        assert!(switched.turn_done);
+        assert_eq!(switched.text, "Fresh session reply after /clear.");
     }
 }

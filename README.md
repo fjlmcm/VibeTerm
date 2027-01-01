@@ -23,8 +23,8 @@ A modern terminal manager built for vibe coding. Local-first, CJK-native. Let th
 
 ## It doesn't run your agents for you. It just keeps an eye on them.
 
-- **Never touches your config** — It works out state by sniffing: reading output and read-only file watching. It never writes to ~/.claude or ~/.codex, installs no hooks, runs no background services. Not a byte of your agent config gets touched.
-- **Keeps a bunch of agents in check** — Agents get messy once you've got a few. It floats the stuck ones and the ones waiting on you to the top, so you're not clicking through each one to see who needs you.
+- **Never touches your config** — State detection works purely by sniffing terminal output and read-only session watching — no hooks, no dotfile edits, and zero business Git repo pollution. Optional cross-task and Foreman fleet skills use one lightweight global vibeterm/SKILL.md that uninstalls cleanly when turned off.
+- **Keeps a bunch of agents in check** — Surfaces tasks waiting on you, stalled, or touching overlapping files — and lets tasks talk across windows or spawn isolated external-worktree worker fleets (Claude / Codex / Antigravity / Grok) with automated --verify gates.
 - **A terminal stays a terminal** — It does the terminal basics well. No feature bloat, no ambition to become an agent workbench.
 - **CJK that just works** — Wide characters, IME input, copying text with emoji in it — the things English terminals keep getting wrong. Handled here.
 - **Everything stays on your machine** — No login, no data collection, offline by default. It only goes online when you check for updates — and even then, it only reads.
@@ -66,10 +66,10 @@ _All the usual terminal features, plus state-awareness and orchestration built f
 Three layers of sniffing, plus read-only file watching. No hooks, no login, nothing written.
 
 1. **OSC 133 / 633 sequences** — Command boundary markers from shell integration. The most reliable layer: it knows exactly when a command starts, ends, or sits waiting for input.
-2. **Reading agent output** — Matches the approval prompts of 12 common agents to tell when one's waiting on you.
+2. **Reading agent output** — Matches approval prompts across 14 common agents (with deep session and status-bar support for Claude Code, Codex, Antigravity, and Grok) to spot when one is waiting on you.
 3. **That spinner in the title bar** — If the braille spinner in the window title is moving, the agent's working.
 
-> **The one rule: hands off your stuff** — Never writes ~/.claude or ~/.codex, installs no hooks, runs no background services. Every state is watched, never injected.
+> **The one rule: hands off your stuff** — Zero hooks, zero dotfile edits, zero business Git repo pollution (external worktrees live under ~/.vibeterm/worktrees/). The optional global SKILL.md unlinks cleanly the moment you toggle it off.
 
 ## Not one of the major English AI terminals takes CJK seriously.
 

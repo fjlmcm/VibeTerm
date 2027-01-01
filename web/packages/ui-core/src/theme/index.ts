@@ -35,6 +35,7 @@ export function applyShellTheme(theme: Theme) {
   }
   const next = theme.appearance === "dark" ? "dark" : "light";
   root.style.colorScheme = next;
+  root.dataset.appearance = next;
   // 同步窗口 NSAppearance(macOS)→ traffic lights 切到对应深 / 浅风格;
   // Windows / Linux 不接此 API,catch 吞掉
   try {

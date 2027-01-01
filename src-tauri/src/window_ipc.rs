@@ -474,8 +474,33 @@ fn resolve_truncated_fs_path(stem_raw: &str) -> Option<std::path::PathBuf> {
     canon_parent.parent().is_some().then_some(canon_parent)
 }
 
-/// 校验并解析 `open_external` 的本地路径参数(支持本机 `file://` URI、绝对/`~` 路径、`:line:col` 后缀
-/// 以及末尾 `...`/`…` 截断路径的唯一前缀/父目录回退):
+/// 将编辑器深链 URI(`vscode://file/<abs>`、`cursor://file/<abs>`、`windsurf://file/<abs>`、`zed://file/<abs>`)
+/// 归一化为本机 `file:///<abs>`,复用 `parse_local_file_uri` 的本地主机/UNC/NUL 校验闭环。
+/// 拒绝双斜杠 `://file//server/share` 等远端/UNC 变体与非 `/file/` 子路径(如 `vscode://vscode.git/...`)。
+fn normalize_editor_file_uri(trimmed: &str) -> Option<String> {
+    const PREFIXES: &[&str] = &[
+        "vscode://file",
+        "vscode-insiders://file",
+        "cursor://file",
+        "windsurf://file",
+        "zed://file",
+    ];
+    for prefix in PREFIXES {
+        if trimmed.len() > prefix.len()
+            && trimmed.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+        {
+            let rest = &trimmed[prefix.len()..];
+            if rest.starts_with('/') && !rest.starts_with("//") {
+                return Some(format!("file://{rest}"));
+            }
+            return None;
+        }
+    }
+    None
+}
+
+/// 校验并解析 `open_external` 的本地路径参数(支持本机 `file://` URI、受控编辑器 `://file/` URI、
+/// 绝对/`~` 路径、`:line:col` 后缀以及末尾 `...`/`…` 截断路径的唯一前缀/父目录回退):
 /// 先拒绝 NUL、远端 `file://` host 与 UNC/设备命名空间(防止 Windows 在 canonicalize 阶段触发 SMB 外连认证),
 /// 再经 `vibeterm_config::expand_user_path` 统一展开 `~`/`~/`/`~\`,要求为绝对路径且真实存在。
 pub(crate) fn resolve_external_fs_path(target: &str) -> Option<std::path::PathBuf> {
@@ -483,11 +508,13 @@ pub(crate) fn resolve_external_fs_path(target: &str) -> Option<std::path::PathBu
     if trimmed.is_empty() || trimmed.contains('\0') {
         return None;
     }
+    let editor_file_uri = normalize_editor_file_uri(trimmed);
+    let effective = editor_file_uri.as_deref().unwrap_or(trimmed);
     let normalized =
-        if trimmed.len() >= 7 && trimmed.as_bytes()[..7].eq_ignore_ascii_case(b"file://") {
-            vibeterm_status::parse_local_file_uri(trimmed)?
+        if effective.len() >= 7 && effective.as_bytes()[..7].eq_ignore_ascii_case(b"file://") {
+            vibeterm_status::parse_local_file_uri(effective)?
         } else {
-            trimmed.to_string()
+            effective.to_string()
         };
     let raw = normalized.trim();
     if raw.is_empty() || raw.contains('\0') || vibeterm_config::is_unc_or_device_path(raw) {
@@ -518,7 +545,9 @@ pub(crate) fn resolve_external_fs_path(target: &str) -> Option<std::path::PathBu
 
 /// 从原始 target(含 `file://...#L42`、`#42:10`、`?line=42&column=10` 或末尾 `:42:10`)提取 1-based `(line, col)`。
 pub(crate) fn extract_target_location(target: &str) -> (Option<u32>, Option<u32>) {
-    let trimmed = target.trim();
+    let raw_trimmed = target.trim();
+    let editor_uri = normalize_editor_file_uri(raw_trimmed);
+    let trimmed = editor_uri.as_deref().unwrap_or(raw_trimmed);
     if trimmed.len() >= 7 && trimmed.as_bytes()[..7].eq_ignore_ascii_case(b"file://") {
         if let Some((_, frag)) = trimmed.split_once('#') {
             let first_part = frag.split('-').next().unwrap_or(frag);
@@ -1020,7 +1049,7 @@ mod tests {
             Some(canon_file.clone())
         );
 
-        // 2. OSC 8 本机 `file://` URI(含 %20 空格编码 + #L42 fragment)
+        // 2. OSC 8 本机 `file://` URI(含 %20 空格编码 + #L42 fragment)与受控编辑器 `://file/` 深链
         let raw_file_slash = sub_file.to_string_lossy().replace('\\', "/");
         let encoded_path = raw_file_slash.replace(' ', "%20");
         let file_uri = if encoded_path.starts_with('/') {
@@ -1028,7 +1057,26 @@ mod tests {
         } else {
             format!("file://localhost/{encoded_path}#L42")
         };
-        assert_eq!(resolve_external_fs_path(&file_uri), Some(canon_file));
+        assert_eq!(
+            resolve_external_fs_path(&file_uri),
+            Some(canon_file.clone())
+        );
+
+        let vscode_uri = if encoded_path.starts_with('/') {
+            format!("vscode://file{encoded_path}:28:6")
+        } else {
+            format!("vscode://file/{encoded_path}:28:6")
+        };
+        assert_eq!(resolve_external_fs_path(&vscode_uri), Some(canon_file));
+        assert_eq!(extract_target_location(&vscode_uri), (Some(28), Some(6)));
+        assert_eq!(
+            resolve_external_fs_path("vscode://file//evil-smb/share/secret.txt"),
+            None
+        );
+        assert_eq!(
+            resolve_external_fs_path("vscode://vscode.git/clone?url=https://evil.example"),
+            None
+        );
 
         // 3. `...` 与 `…` 截断路径:唯一前缀匹配直达 TeraHive
         let trunc_ascii = format!("{}/TeraHi...", base.display());

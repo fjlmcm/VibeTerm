@@ -23,8 +23,8 @@ Pengelola terminal modern untuk vibe coding. Lokal dulu, CJK native. Biarkan age
 
 ## Tidak menjalankan agent-mu untukmu. Hanya mengawasinya.
 
-- **Tak pernah menyentuh konfigmu** — Status diketahui dengan mengamati: membaca output, memantau berkas secara hanya-baca (tanpa menulis). Tak pernah menulis ke ~/.claude atau ~/.codex, tak memasang hook, tak menjalankan layanan latar. Konfigurasi agent-mu sama sekali tak tersentuh.
-- **Menjaga belasan agent tetap terkendali** — Begitu agent-nya banyak, langsung berantakan. Yang macet dan yang menunggumu dinaikkan ke atas, jadi kamu tak perlu membuka satu per satu untuk lihat siapa yang butuh kamu.
+- **Tak pernah menyentuh konfigmu** — Deteksi status murni lewat pengamatan output dan pemantauan sesi hanya-baca — tanpa hook, tanpa mengubah dotfiles, dan nol polusi pada repo Git proyekmu. Koordinasi lintas tugas dan armada Foreman memakai satu vibeterm/SKILL.md global ringan yang otomatis bersih saat dimatikan.
+- **Menjaga belasan agent tetap terkendali** — Menonjolkan tugas yang menunggu izin, macet, atau bentrok berkas, serta mendukung komunikasi AI lintas jendela dan armada worker di worktree eksternal (Claude / Codex / Antigravity / Grok) dengan gerbang --verify.
 - **Terminal tetap terminal** — Mengerjakan dasar-dasar terminal dengan baik. Tanpa fitur berlebihan, tanpa ambisi jadi bengkel agent.
 - **CJK yang benar-benar jalan** — Karakter lebar, input IME, menyalin teks ber-emoji — hal yang terus salah di terminal berbahasa Inggris, di sini beres.
 - **Semua tetap di mesinmu** — Tanpa login, tanpa pengumpulan data, offline secara bawaan. Hanya online saat kamu sendiri mengecek pembaruan, itu pun cuma membaca, tanpa mengirim apa pun.
@@ -66,10 +66,10 @@ _Semua fitur terminal biasa, plus kesadaran status dan orkestrasi untuk layar pe
 Tiga cara mengamati, plus pemantauan berkas hanya-baca. Tanpa hook, tanpa login, tanpa menulis apa pun.
 
 1. **Urutan OSC 133 / 633** — Penanda batas perintah dari integrasi shell. Lapisan paling andal: tahu persis kapan perintah mulai, selesai, atau menunggu input.
-2. **Membaca output agent** — Mencocokkan prompt izin dari 12 agent umum untuk tahu kapan salah satunya menunggumu.
+2. **Membaca output agent** — Mencocokkan prompt izin dari 14 agent umum (dengan dukungan sesi mendalam untuk Claude Code, Codex, Antigravity, dan Grok) untuk tahu kapan salah satunya menunggumu.
 3. **Spinner di judul itu** — Kalau spinner braille di judul jendela berputar, agent sedang bekerja.
 
-> **Garis merahnya: tidak menyentuh apa pun milikmu.** — Tak pernah menulis ke ~/.claude atau ~/.codex, tak memasang hook, tak menjalankan layanan latar. Setiap status diamati, tak pernah disuntikkan.
+> **Garis merahnya: tidak menyentuh apa pun milikmu.** — Nol hook, nol edit dotfiles, nol polusi repo Git proyek (worktree eksternal tersimpan di ~/.vibeterm/worktrees/). SKILL.md global opsional akan terhapus bersih begitu dimatikan.
 
 ## Tak satu pun terminal AI besar berbahasa Inggris yang sungguh-sungguh menggarap CJK.
 

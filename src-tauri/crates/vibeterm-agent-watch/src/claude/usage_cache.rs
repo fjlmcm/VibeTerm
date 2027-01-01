@@ -26,6 +26,9 @@ pub struct UsageCacheUpdate {
 
 /// 返回 usage_cache.json 路径; 不保证存在.
 pub fn cache_path() -> Option<PathBuf> {
+    if let Some(custom) = crate::validated_env_dir("CLAUDE_CONFIG_DIR") {
+        return Some(custom.join("usage_cache.json"));
+    }
     let home = dirs::home_dir()?;
     Some(home.join(".claude").join("usage_cache.json"))
 }

@@ -79,26 +79,68 @@ impl Default for PromptsFile {
             agent("plan", "Plan the implementation step by step BEFORE coding. List: files to touch, risks, validation strategy. Don't write code yet.\n{{cursor}}"),
             agent("security", "Review for security issues: injection, secrets, unsafe input handling, auth/authz, OWASP Top 10. Be specific about each finding.\n{{cursor}}"),
             agent("docs", "Add concise doc comments explaining the WHY (not the WHAT). Skip obvious lines:\n{{cursor}}"),
+        ];
+        prompts.extend(fleet_agent_presets());
+        prompts.extend([
             // ===== Terminal: AI CLI 一键 =====
-            term("claude-yolo", "claude --dangerously-skip-permissions{{cursor}}"),
-            term("codex-auto", "codex --sandbox workspace-write --ask-for-approval never{{cursor}}"),
-            term("codex-yolo", "codex --dangerously-bypass-approvals-and-sandbox{{cursor}}"),
+            term(
+                "claude-yolo",
+                "claude --dangerously-skip-permissions{{cursor}}",
+            ),
+            term(
+                "codex-auto",
+                "codex --sandbox workspace-write --ask-for-approval never{{cursor}}",
+            ),
+            term(
+                "codex-yolo",
+                "codex --dangerously-bypass-approvals-and-sandbox{{cursor}}",
+            ),
             term("aider-arch", "aider --architect{{cursor}}"),
             term("gemini", "gemini{{cursor}}"),
             // ===== Terminal: git =====
             term("git-status", "git status -sb{{cursor}}"),
             term("git-diff", "git diff{{cursor}}"),
             term("git-log", "git log --oneline -20{{cursor}}"),
-        ];
+        ]);
         #[cfg(target_os = "windows")]
         prompts.extend(default_windows_terminal_presets());
         #[cfg(not(target_os = "windows"))]
         prompts.extend(default_unix_terminal_presets());
         Self {
-            schema_version: 1,
+            schema_version: CURRENT_PROMPTS_SCHEMA_VERSION,
             prompts,
         }
     }
+}
+
+const CURRENT_PROMPTS_SCHEMA_VERSION: u32 = 2;
+
+fn agent_preset(id: &str, content: &str) -> PromptEntry {
+    PromptEntry {
+        id: id.into(),
+        name: id.into(),
+        content: content.into(),
+        kind: PromptKind::Agent,
+        shortcut: None,
+    }
+}
+
+/// v1.2.6 新增的三条多 Agent 军团编排内置预设(单段无内嵌换行,防止写入 TUI 输入框时误触发自动回车提交)。
+fn fleet_agent_presets() -> Vec<PromptEntry> {
+    vec![
+        agent_preset(
+            "fleet-slice",
+            "Use vibeterm fleet (Swarm Slice): decompose this goal into non-overlapping file slices, spawn parallel isolated worktree workers with fast scoped quiet --verify gates (workers decide reversible details autonomously without interactive questions and report PASS/ISSUES/BLOCKED with evidence), then review diffs, merge, run full verification once, and cleanup --done. Goal: {{cursor}}",
+        ),
+        agent_preset(
+            "fleet-arena",
+            "Use vibeterm fleet (Multi-Model Arena): spawn 2-3 isolated worktree workers across different installed --agent vendors on this exact same brief with a fast --verify gate. Score each candidate's diff and verification result against concrete engineering criteria, pick the cleanest base, graft any superior edge-case handling from the others, run final verification, and cleanup. Brief: {{cursor}}",
+        ),
+        agent_preset(
+            "fleet-interrogate",
+            "Use vibeterm fleet (Adversarial Interrogate): spawn 1-2 isolated worktree reviewers using a different --agent vendor from yourself to try breaking the current changes. Only keep findings proven by a real failing test, repro command, or concrete error output (drop hypothetical or style nits), verify survivors yourself, report the proven defects, and cleanup. Target scope: {{cursor}}",
+        ),
+    ]
 }
 
 fn term_preset(id: &str, content: &str) -> PromptEntry {
@@ -170,6 +212,30 @@ fn default_version() -> u32 {
 }
 
 impl PromptsFile {
+    /// 将旧版 `schema_version < 2` 的用户 `prompts.toml` 无损升级到 v2:
+    /// 完整保留用户已有修改与自定义项,仅补齐缺失的三条 `fleet-*` 军团模板(插在最后一个 Agent 模板之后),
+    /// 并将 `schema_version` 升至 2(若用户此后主动删除某条 `fleet-*` 并保存,因已是 v2 不会再次强塞)。
+    fn migrate_in_place(&mut self) -> bool {
+        if self.schema_version >= CURRENT_PROMPTS_SCHEMA_VERSION {
+            return false;
+        }
+        let missing: Vec<PromptEntry> = fleet_agent_presets()
+            .into_iter()
+            .filter(|preset| !self.prompts.iter().any(|p| p.id == preset.id))
+            .collect();
+        if !missing.is_empty() {
+            let insert_at = self
+                .prompts
+                .iter()
+                .rposition(|p| p.kind == PromptKind::Agent)
+                .map(|idx| idx + 1)
+                .unwrap_or(0);
+            self.prompts.splice(insert_at..insert_at, missing);
+        }
+        self.schema_version = CURRENT_PROMPTS_SCHEMA_VERSION;
+        true
+    }
+
     pub fn load() -> Self {
         let p = match super::prompts_toml_path() {
             Ok(p) => p,
@@ -179,10 +245,18 @@ impl PromptsFile {
             return Self::default();
         }
         match std::fs::read_to_string(&p) {
-            Ok(s) => toml::from_str(&s).unwrap_or_else(|e| {
-                tracing::warn!(err = %e, "prompts parse failed, fallback empty");
-                Self::default()
-            }),
+            Ok(s) => match toml::from_str::<Self>(&s) {
+                Ok(mut parsed) => {
+                    if parsed.migrate_in_place() {
+                        let _ = parsed.save();
+                    }
+                    parsed
+                }
+                Err(e) => {
+                    tracing::warn!(err = %e, "prompts parse failed, fallback default");
+                    Self::default()
+                }
+            },
             Err(_) => Self::default(),
         }
     }
@@ -219,5 +293,43 @@ mod tests {
                 entry.id
             );
         }
+    }
+
+    #[test]
+    fn v1_prompts_migrate_to_v2_once_and_fleet_presets_have_no_newlines() {
+        for preset in fleet_agent_presets() {
+            assert!(
+                !preset.content.contains('\n') && !preset.content.contains('\r'),
+                "fleet preset {} must stay single-paragraph to avoid premature TUI submit",
+                preset.id
+            );
+            assert!(preset.content.ends_with("{{cursor}}"));
+        }
+
+        let mut v1 = PromptsFile {
+            schema_version: 1,
+            prompts: vec![
+                PromptEntry {
+                    id: "my-custom".into(),
+                    name: "My Custom".into(),
+                    content: "Custom prompt".into(),
+                    kind: PromptKind::Agent,
+                    shortcut: None,
+                },
+                term_preset("git-status", "git status -sb"),
+            ],
+        };
+        assert!(v1.migrate_in_place());
+        assert_eq!(v1.schema_version, CURRENT_PROMPTS_SCHEMA_VERSION);
+        assert_eq!(v1.prompts[0].id, "my-custom");
+        assert!(v1.prompts.iter().any(|p| p.id == "fleet-slice"));
+        assert!(v1.prompts.iter().any(|p| p.id == "fleet-arena"));
+        assert!(v1.prompts.iter().any(|p| p.id == "fleet-interrogate"));
+        assert_eq!(v1.prompts.last().unwrap().id, "git-status");
+
+        // 用户在 v2 下主动删掉 fleet-arena 后再次加载迁移,不得重新塞回
+        v1.prompts.retain(|p| p.id != "fleet-arena");
+        assert!(!v1.migrate_in_place());
+        assert!(!v1.prompts.iter().any(|p| p.id == "fleet-arena"));
     }
 }

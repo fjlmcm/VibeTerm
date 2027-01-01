@@ -71,6 +71,15 @@ pub struct WorktreeStatus {
     /// 未跟踪文件数
     #[serde(default)]
     pub untracked: u32,
+    /// 当前工作树已修改/已暂存的相对文件路径列表(最多 64 条,仅宿主内部用于跨 Worktree 冲突雷达,不走前端 IPC 序列化)
+    #[serde(skip)]
+    pub changed_files: Vec<String>,
+    /// 当前工作树未跟踪的相对文件路径列表(最多 64 条,供宿主判定是否仅含自动水合的 `.env*` 文件)
+    #[serde(skip)]
+    pub untracked_files: Vec<String>,
+    /// 未跟踪文件数是否超过 64 条上限
+    #[serde(skip)]
+    pub untracked_overflow: bool,
 }
 
 /// 新建 worktree 时的分支策略(直接作为 IPC wire 类型:`{ mode, branch[, start_point] }`)
@@ -266,6 +275,41 @@ pub async fn remove_worktree(
     Ok(())
 }
 
+/// 清理已失效的 `.git/worktrees/*` 元数据记录(`git worktree prune`)。
+pub async fn prune_worktrees(repo_path: &Path) -> Result<(), GitError> {
+    run_git(repo_path, &["worktree", "prune"]).await?;
+    Ok(())
+}
+
+/// 是否为受保护的常见主干分支名(拒绝由自动清理逻辑删除)。
+pub fn is_protected_branch_name(branch: &str) -> bool {
+    matches!(
+        branch.trim(),
+        "main" | "master" | "develop" | "dev" | "trunk" | "production" | "release"
+    )
+}
+
+/// 删除本地分支(`git branch -d/-D -- <branch>`);硬性拒绝 `-` 前缀选项注入与主干保护分支。
+pub async fn delete_local_branch(
+    repo_path: &Path,
+    branch: &str,
+    force: bool,
+) -> Result<(), GitError> {
+    let b = branch.trim();
+    if b.is_empty() {
+        return Err(GitError::InvalidArg("branch must not be empty".into()));
+    }
+    reject_dash_prefix("branch", b)?;
+    if is_protected_branch_name(b) {
+        return Err(GitError::InvalidArg(format!(
+            "refusing to delete protected branch: {b:?}"
+        )));
+    }
+    let flag = if force { "-D" } else { "-d" };
+    run_git(repo_path, &["branch", flag, "--", b]).await?;
+    Ok(())
+}
+
 /// 当前工作树状态(branch / head / dirty / ahead / behind)
 pub async fn worktree_status(worktree_path: &Path) -> Result<WorktreeStatus, GitError> {
     // porcelain=v2 + --branch:第一行是 `# branch.head ...`,后续是 `# branch.ab +N -M`,然后是变更项
@@ -300,7 +344,16 @@ fn parse_status_porcelain_v2(text: &str) -> Result<WorktreeStatus, GitError> {
             //   "! ..."    — ignored (默认不显)
             let bytes = line.as_bytes();
             match bytes.first() {
-                Some(b'?') => st.untracked = st.untracked.saturating_add(1),
+                Some(b'?') => {
+                    st.untracked = st.untracked.saturating_add(1);
+                    if let Some(p) = line.strip_prefix("? ") {
+                        if st.untracked_files.len() < 64 {
+                            push_unique_path(&mut st.untracked_files, p);
+                        } else {
+                            st.untracked_overflow = true;
+                        }
+                    }
+                }
                 Some(b'1') | Some(b'2') | Some(b'u') => {
                     // bytes[2..4] = "XY" — X 是 index, Y 是 worktree. 任一非 '.' / 空 即对应区有改动
                     if let (Some(&x), Some(&y)) = (bytes.get(2), bytes.get(3)) {
@@ -311,12 +364,43 @@ fn parse_status_porcelain_v2(text: &str) -> Result<WorktreeStatus, GitError> {
                             st.unstaged = st.unstaged.saturating_add(1);
                         }
                     }
+                    match bytes.first() {
+                        Some(b'1') => {
+                            if let Some(p) = line.splitn(9, ' ').nth(8) {
+                                push_unique_path(&mut st.changed_files, p);
+                            }
+                        }
+                        Some(b'2') => {
+                            if let Some(rest) = line.splitn(10, ' ').nth(9) {
+                                for seg in rest.split('\t') {
+                                    push_unique_path(&mut st.changed_files, seg);
+                                }
+                            }
+                        }
+                        Some(b'u') => {
+                            if let Some(p) = line.splitn(11, ' ').nth(10) {
+                                push_unique_path(&mut st.changed_files, p);
+                            }
+                        }
+                        _ => {}
+                    }
                 }
                 _ => {}
             }
         }
     }
     Ok(st)
+}
+
+fn push_unique_path(out: &mut Vec<String>, raw: &str) {
+    const CAP: usize = 64;
+    if out.len() >= CAP {
+        return;
+    }
+    let clean = raw.trim().trim_matches('"');
+    if !clean.is_empty() && !out.iter().any(|existing| existing == clean) {
+        out.push(clean.to_string());
+    }
 }
 
 /// stash 数量 (`git stash list | wc -l`). 没 stash 返回 0; 命令失败返回 Err.
@@ -663,6 +747,9 @@ bare
         assert_eq!(st.ahead, 2);
         assert_eq!(st.behind, 1);
         assert!(st.is_dirty);
+        assert_eq!(st.changed_files, vec!["src/foo.rs".to_string()]);
+        assert_eq!(st.untracked_files, vec!["unknown.txt".to_string()]);
+        assert!(!st.untracked_overflow);
     }
 
     #[test]
@@ -675,5 +762,22 @@ bare
         assert_eq!(st.branch, None);
         assert_eq!(st.head, "abc123def");
         assert!(!st.is_dirty);
+    }
+
+    #[test]
+    fn protected_branch_guard_blocks_primary_branches() {
+        for b in [
+            "main",
+            "master",
+            "develop",
+            "dev",
+            "trunk",
+            "production",
+            "release",
+        ] {
+            assert!(is_protected_branch_name(b), "{b} must be protected");
+        }
+        assert!(!is_protected_branch_name("vt/worker-1"));
+        assert!(!is_protected_branch_name("feat/auth-fix"));
     }
 }

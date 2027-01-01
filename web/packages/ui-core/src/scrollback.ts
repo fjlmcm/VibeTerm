@@ -13,6 +13,9 @@ import * as ipc from "./ipc";
 
 let saved: Record<string, string> | null = null;
 const snapshotFns = new Map<string, () => string>();
+const cachedSnapshots = new Map<string, string>();
+const dirtyKeys = new Set<string>();
+let structureDirty = false;
 let hasPersistedData = false;
 
 const SCROLLBACK_MAX_BYTES = 256 * 1024;
@@ -76,11 +79,57 @@ export function commitScrollback(key: string): void {
   if (saved) delete saved[key];
 }
 
+/** 标记某终端产生过新输出,需要在下次自动保存周期重新序列化。 */
+export function markScrollbackDirty(key: string): void {
+  dirtyKeys.add(key);
+}
+
+/** 任务列表变更时清理已关闭任务的缓存快照(含冷启动尚未消费的 saved 项),防止已删任务残留在 scrollback.json。 */
+export function pruneScrollbackForTasks(aliveTaskIds: Set<number>): void {
+  let removed = false;
+  for (const key of [...cachedSnapshots.keys()]) {
+    const colon = key.indexOf(":");
+    const tid = colon > 0 ? Number(key.slice(0, colon)) : NaN;
+    if (!Number.isFinite(tid) || !aliveTaskIds.has(tid)) {
+      cachedSnapshots.delete(key);
+      dirtyKeys.delete(key);
+      removed = true;
+    }
+  }
+  if (saved) {
+    for (const key of Object.keys(saved)) {
+      const colon = key.indexOf(":");
+      const tid = colon > 0 ? Number(key.slice(0, colon)) : NaN;
+      if (!Number.isFinite(tid) || !aliveTaskIds.has(tid)) {
+        delete saved[key];
+        removed = true;
+      }
+    }
+  }
+  if (removed) structureDirty = true;
+}
+
 /** 注册一个终端的序列化函数(返回注销函数)。 */
 export function registerScrollbackSnapshot(key: string, fn: () => string): () => void {
   snapshotFns.set(key, fn);
+  dirtyKeys.add(key);
+  structureDirty = true;
   return () => {
-    if (snapshotFns.get(key) === fn) snapshotFns.delete(key);
+    if (snapshotFns.get(key) === fn) {
+      // 组件卸载(如百任务 LRU 虚拟化淘汰)前若存在未落盘脏数据,先冻结一份最新快照到内存缓存
+      if (dirtyKeys.has(key)) {
+        try {
+          const data = truncateScrollbackTail(stripThemeOsc(fn()));
+          if (data.trim().length > 0) cachedSnapshots.set(key, data);
+          else cachedSnapshots.delete(key);
+        } catch {
+          /* ignore */
+        }
+        dirtyKeys.delete(key);
+        structureDirty = true;
+      }
+      snapshotFns.delete(key);
+    }
   };
 }
 
@@ -134,13 +183,32 @@ function truncateScrollbackTail(data: string, maxBytes = SCROLLBACK_MAX_BYTES): 
 }
 
 function collectEntries(): { key: string; data: string }[] {
-  const out: { key: string; data: string }[] = [];
-  for (const [key, fn] of snapshotFns) {
+  for (const key of [...dirtyKeys]) {
+    const fn = snapshotFns.get(key);
+    dirtyKeys.delete(key);
+    if (!fn) continue;
     try {
       const data = truncateScrollbackTail(stripThemeOsc(fn()));
-      if (data.trim().length > 0) out.push({ key, data });
+      if (data.trim().length > 0) {
+        cachedSnapshots.set(key, data);
+      } else {
+        cachedSnapshots.delete(key);
+      }
     } catch {
       /* 单个终端序列化失败不影响其余 */
+    }
+  }
+  const out: { key: string; data: string }[] = [];
+  for (const [key, data] of cachedSnapshots) {
+    out.push({ key, data });
+  }
+  // 保留冷启动读入但因 >12 任务 LRU 虚拟化或延迟挂载尚未实例化消费的 saved 快照,
+  // 防止首次全量原子写 save_scrollback 时将第 13..N 个任务的持久化历史清空。
+  if (saved) {
+    for (const [key, raw] of Object.entries(saved)) {
+      if (!cachedSnapshots.has(key) && raw && raw.trim().length > 0) {
+        out.push({ key, data: raw });
+      }
     }
   }
   return out;
@@ -148,8 +216,12 @@ function collectEntries(): { key: string; data: string }[] {
 
 let timer: ReturnType<typeof setInterval> | null = null;
 
-/** 立即将当前所有活终端的 scrollback 落盘(窗口关闭前 best-effort 调用)。 */
+/** 立即将当前所有活终端的 scrollback 落盘(无脏数据时 0 序列化、0 IPC 写盘)。 */
 export async function flushScrollbackNow(): Promise<void> {
+  if (dirtyKeys.size === 0 && !structureDirty) {
+    return;
+  }
+  structureDirty = false;
   const e = collectEntries();
   if (e.length > 0) {
     hasPersistedData = true;

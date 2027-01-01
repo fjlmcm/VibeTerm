@@ -23,8 +23,8 @@ Ein moderner Terminal-Manager für Vibe Coding. Local-first, CJK-nativ. Lass die
 
 ## Es führt deine Agents nicht für dich aus. Es behält sie nur im Blick.
 
-- **Rührt deine Config nie an** — Den Zustand erkennt es durchs Beobachten: Es liest die Ausgabe und überwacht Dateien nur lesend. Es schreibt nie nach ~/.claude oder ~/.codex, installiert keine Hooks, startet keine Hintergrunddienste. Kein Byte deiner Agent-Config wird angefasst.
-- **Behält viele Agents im Griff** — Mit ein paar Agents wird es schnell unübersichtlich. Die hängenden und die, die auf dich warten, kommen nach oben — du musst nicht jeden einzeln öffnen, um zu sehen, wer dich braucht.
+- **Rührt deine Config nie an** — Status-Erkennung läuft rein über Output-Sniffing und schreibgeschütztes Session-Watching — keine Hooks, keine geänderten Dotfiles und null Verschmutzung deiner Projekt-Git-Repos. Für Task-übergreifende Kommunikation und Foreman-Fleets wird nur eine schlanke globale vibeterm/SKILL.md verwaltet, die beim Abschalten sauber entfernt wird.
+- **Behält viele Agents im Griff** — Hebt wartende, hängende oder kollidierende Tasks sofort hervor und ermöglicht Fenster-übergreifende AI-Absprachen sowie isolierte Worker-Fleets in externen Worktrees (Claude / Codex / Antigravity / Grok) samt --verify-Gates.
 - **Ein Terminal bleibt ein Terminal** — Es macht die Terminal-Grundlagen richtig. Kein Feature-Ballast, kein Anspruch, eine Agent-Werkbank zu werden.
 - **CJK, das einfach funktioniert** — Breite Zeichen, IME-Eingabe, Kopieren mit Emoji darin — all das, was englische Terminals ständig falsch machen, hier sauber gelöst.
 - **Alles bleibt auf deinem Rechner** — Kein Login, keine Datensammlung, standardmäßig offline. Online geht es nur, wenn du selbst nach Updates suchst — und dann liest es nur.
@@ -66,10 +66,10 @@ _Alle üblichen Terminal-Funktionen, dazu Zustandserkennung und Orchestrierung f
 Drei Arten zu beobachten, plus nur-lesende Dateiüberwachung. Keine Hooks, kein Login, nichts geschrieben.
 
 1. **OSC 133 / 633-Sequenzen** — Befehlsgrenzen-Marker aus der Shell-Integration. Die zuverlässigste Schicht: Sie weiß genau, wann ein Befehl startet, endet oder auf Eingabe wartet.
-2. **Agent-Ausgabe lesen** — Erkennt an den Bestätigungs-Prompts von 12 gängigen Agents, wann einer auf deine Entscheidung wartet.
+2. **Agent-Ausgabe lesen** — Erkennt die Bestätigungs-Prompts von 14 gängigen Agents (inkl. tiefer Session-Integration für Claude Code, Codex, Antigravity und Grok), sobald einer auf dich wartet.
 3. **Dieser Spinner im Titel** — Wenn sich der Braille-Spinner im Fenstertitel dreht, arbeitet der Agent.
 
-> **Die eine Regel: Finger weg von deinem Zeug** — Schreibt nie nach ~/.claude oder ~/.codex, installiert keinen Hook, startet keinen Hintergrunddienst. Jeder Zustand wird beobachtet, nie eingeschleust.
+> **Die eine Regel: Finger weg von deinem Zeug** — Null Hooks, null Dotfile-Eingriffe, null Projekt-Repo-Verschmutzung (externe Worktrees liegen unter ~/.vibeterm/worktrees/). Die optionale globale SKILL.md wird beim Deaktivieren rückstandslos gelöscht.
 
 ## Keines der großen englischen KI-Terminals nimmt CJK ernst.
 

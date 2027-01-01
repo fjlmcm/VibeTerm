@@ -23,8 +23,8 @@ Un gestore di terminali moderno per il vibe coding. Local-first, CJK nativo. Las
 
 ## Non esegue gli agenti al posto tuo. Li tiene solo d'occhio.
 
-- **Non tocca mai la tua config** — Capisce lo stato osservando: legge l'output e sorveglia i file in sola lettura. Non scrive mai in ~/.claude o ~/.codex, non installa hook, non avvia servizi in background. Nemmeno un byte della config dei tuoi agenti viene toccato.
-- **Tiene sotto controllo un mucchio di agenti** — Con qualche agente diventa subito un caos. Porta in cima quelli bloccati e quelli che ti aspettano, così non devi aprirli uno a uno per vedere chi ha bisogno di te.
+- **Non tocca mai la tua config** — Rileva lo stato solo osservando l'output e leggendo le sessioni in sola lettura: nessun hook, nessuna modifica ai dotfiles e zero inquinamento dei tuoi repo Git. Il coordinamento tra attività e flotte Foreman usa un solo vibeterm/SKILL.md globale e leggero, rimosso in modo pulito quando disattivato.
+- **Tiene sotto controllo un mucchio di agenti** — Mette in evidenza attività in attesa, bloccate o con file in conflitto, e consente dialogo AI tra finestre o flotte di worker in worktree esterni (Claude / Codex / Antigravity / Grok) con verifica --verify.
 - **Un terminale resta un terminale** — Fa bene le cose base di un terminale. Niente funzioni di troppo, nessuna ambizione di diventare un banco di lavoro per agenti.
 - **CJK che funziona e basta** — Caratteri larghi, input IME, copia con emoji dentro — ciò che i terminali in inglese sbagliano di continuo: qui è tutto risolto.
 - **Tutto resta sul tuo computer** — Niente login, niente raccolta dati, offline di default. Va online solo quando cerchi tu gli aggiornamenti, e anche allora legge soltanto.
@@ -66,10 +66,10 @@ _Tutte le solite funzioni di un terminale, più consapevolezza dello stato e orc
 Tre modi di osservare, più la sorveglianza dei file in sola lettura. Niente hook, niente login, niente di scritto.
 
 1. **Sequenze OSC 133 / 633** — Marcatori di confine dei comandi dall'integrazione della shell. Lo strato più affidabile: sa esattamente quando un comando inizia, finisce o resta in attesa di input.
-2. **Leggere l'output dell'agente** — Riconosce i prompt di autorizzazione di 12 agenti comuni per capire quando uno ti aspetta.
+2. **Leggere l'output dell'agente** — Riconosce i prompt di autorizzazione di 14 agenti comuni (con integrazione profonda per Claude Code, Codex, Antigravity e Grok) per capire quando uno ti aspetta.
 3. **Quello spinner nel titolo** — Se lo spinner braille nel titolo della finestra gira, l'agente sta lavorando.
 
-> **La regola: giù le mani dalla tua roba** — Non scrive mai in ~/.claude o ~/.codex, non installa hook, non avvia servizi in background. Ogni stato è osservato, mai iniettato.
+> **La regola: giù le mani dalla tua roba** — Zero hook, zero modifiche ai dotfiles, zero file estranei nei repo Git (i worktree esterni vivono in ~/.vibeterm/worktrees/). Lo SKILL.md globale opzionale si rimuove senza tracce quando lo spegni.
 
 ## Nessuno dei grandi terminali IA in inglese prende sul serio il CJK.
 

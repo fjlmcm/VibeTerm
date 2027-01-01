@@ -391,6 +391,36 @@ impl ProcessTable {
         detect_agent_pid_in_entries(&self.descendant_entries(shell_pid))
     }
 
+    /// 给 shell pid,返回识别到的 `(agent, agent_pid, launch_chain_cmdline)`。
+    /// `launch_chain_cmdline` 仅拼接从 `agent_pid` 沿 `ppid` 向上回溯至 `shell_pid`(不含 `shell_pid` 自身、
+    /// 且不含 `agent_pid` 再往下派生的工具子进程)的启动链命令行 —— 既能无损保留 `node codex.js --full-auto`
+    /// 等包装脚本传入的权限标志,又绝不会被 Agent 正在执行的 `bash -c "echo --yolo"` 子命令污染提权。
+    pub fn detect_agent_cmdline_for_shell(
+        &self,
+        shell_pid: u32,
+    ) -> Option<(AgentKind, u32, String)> {
+        let entries = self.descendant_entries(shell_pid);
+        let (kind, agent_pid) = detect_agent_pid_in_entries(&entries)?;
+        let cmd_by_pid: std::collections::HashMap<u32, String> = entries.into_iter().collect();
+        let ppid_by_pid: std::collections::HashMap<u32, u32> =
+            self.procs.iter().map(|&(p, pp, _)| (p, pp)).collect();
+
+        let mut chain = Vec::new();
+        let mut cur = agent_pid;
+        let mut seen = std::collections::HashSet::new();
+        while cur != 0 && cur != shell_pid && seen.insert(cur) {
+            if let Some(c) = cmd_by_pid.get(&cur) {
+                chain.push(c.as_str());
+            }
+            match ppid_by_pid.get(&cur) {
+                Some(&pp) => cur = pp,
+                None => break,
+            }
+        }
+        chain.reverse();
+        Some((kind, agent_pid, chain.join(" ")))
+    }
+
     /// 给 shell pid,返回识别到的 agent;无前台命令或不在 agent 表中返回 None
     pub fn detect_agent_for_shell(&self, shell_pid: u32) -> Option<AgentKind> {
         self.detect_agent_pid_for_shell(shell_pid).map(|(k, _)| k)

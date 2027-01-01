@@ -15,7 +15,9 @@ use crate::{
 
 #[tauri::command]
 pub(crate) async fn list_tasks(state: tauri::State<'_, AppState>) -> IpcResult<Vec<TaskDto>> {
-    state.tasks.list().map_err(map_task_err)
+    let mut list = state.tasks.list().map_err(map_task_err)?;
+    crate::enrich_task_dtos(&state, &mut list, true);
+    Ok(list)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, specta::Type)]
@@ -126,16 +128,12 @@ pub(crate) async fn close_task(
     app: AppHandle,
 ) -> IpcResult<()> {
     require_main_window(&window)?;
-    let floating_label =
-        state
-            .tasks
-            .task_dto(id)
-            .ok()
-            .flatten()
-            .and_then(|dto| match dto.location {
-                vibeterm_ipc::TaskLocation::Floating(label) => Some(label),
-                _ => None,
-            });
+    let prev_dto = state.tasks.task_dto(id).ok().flatten();
+    let floating_label = prev_dto.as_ref().and_then(|dto| match &dto.location {
+        vibeterm_ipc::TaskLocation::Floating(label) => Some(label.clone()),
+        _ => None,
+    });
+    let closed_worktree = prev_dto.and_then(|dto| dto.worktree);
     let tasks = state.tasks.clone();
     let term_ids = tokio::task::spawn_blocking(move || tasks.close(id))
         .await
@@ -143,6 +141,9 @@ pub(crate) async fn close_task(
             trace_id: format!("close_task:join:{e}"),
         })?
         .map_err(map_task_err)?;
+    if let Some(ref br) = state.bridge {
+        br.fleet.remove_task_runtime(id);
+    }
     if let Some(label) = floating_label {
         if let Some(w) = app.get_webview_window(&label) {
             // WindowEvent::Destroyed 会发 floating_closed 并重建菜单,避免双发。
@@ -173,12 +174,36 @@ pub(crate) async fn close_task(
         })
         .await;
     }
+    // 若该任务绑定的是外部受管 `~/.vibeterm/worktrees/...` 目录且无任何未提交业务改动,自动回收外部目录与已合并 `vt/*` 分支,防磁盘泄漏。
+    if let Some(wt) = closed_worktree {
+        crate::fleet::auto_cleanup_clean_external_worktree(&state, &wt).await;
+    }
     emit_tasks_changed(&app, &state.tasks);
     // 关掉的任务可能是 Done(未看)→ 刷新 Dock 角标
     let app_badge = app.clone();
     let tasks_badge = state.tasks.clone();
     let _ = tokio::task::spawn_blocking(move || refresh_dock_badge(&app_badge, &tasks_badge)).await;
     Ok(())
+}
+
+/// 一键批量清理已完成(且无未提交改动)的子 Worker 任务及其外部 Worktree。
+#[tauri::command]
+pub(crate) async fn cleanup_done_workers(
+    parent_id: Option<vibeterm_ipc::TaskId>,
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+    app: AppHandle,
+) -> IpcResult<u32> {
+    require_main_window(&window)?;
+    let count = crate::fleet::cleanup_finished_workers_from_ui(&app, &state, parent_id).await;
+    if count > 0 {
+        emit_tasks_changed(&app, &state.tasks);
+        let app_badge = app.clone();
+        let tasks_badge = state.tasks.clone();
+        let _ =
+            tokio::task::spawn_blocking(move || refresh_dock_badge(&app_badge, &tasks_badge)).await;
+    }
+    Ok(count)
 }
 
 #[tauri::command]

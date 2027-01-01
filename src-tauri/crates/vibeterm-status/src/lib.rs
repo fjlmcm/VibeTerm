@@ -83,10 +83,11 @@ pub struct StatusDetector {
     /// 从 claude 工作动画 "thinking with <effort> effort" 嗅探到的 reasoning effort
     /// 等级(high/xhigh/max…). 零侵入、不依赖 hook(原 effort 靠 hook 写 transcript, 已删).
     last_effort: Option<String>,
-    /// 终端应用是否已通过 `\x1b[?2004h` 开启 Bracketed Paste Mode(`\x1b[?2004l` 或 `\x1bc` 关闭)。
-    /// 跨 chunk 追踪末尾最多 7 字节残片,供跨任务消息投递安全决定是否包裹 `\x1b[200~...\x1b[201~`。
+    /// 终端应用是否已通过 `\x1b[?2004h` 或复合 DECSET (`\x1b[?1004;2004h`) 开启 Bracketed Paste Mode
+    /// (`\x1b[?2004l` / 复合 DECRST / `\x1bc` 关闭)。仅跨 chunk 缓存未终结的 ESC/CSI 私有模式残片(上限 64B),
+    /// 供跨任务消息投递安全决定是否包裹 `\x1b[200~...\x1b[201~`。
     bracketed_paste: bool,
-    mode_tail: [u8; 7],
+    mode_tail: [u8; 64],
     mode_tail_len: u8,
 }
 
@@ -138,7 +139,7 @@ impl StatusDetector {
             title_spinner: false,
             last_effort: None,
             bracketed_paste: false,
-            mode_tail: [0; 7],
+            mode_tail: [0; 64],
             mode_tail_len: 0,
         }
     }
@@ -273,9 +274,10 @@ impl StatusDetector {
     }
 
     fn scan_terminal_modes(&mut self, chunk: &[u8]) {
-        // 仅需拼接上次末尾最多 7 字节 + 本次 chunk 即可无损捕获跨 chunk 的 `\x1b[?2004h`/`l` 与 `\x1bc`
-        let tail_len = usize::from(self.mode_tail_len);
-        let mut combined_small = [0u8; 32];
+        // 仅拼接上次末尾未终结的 ESC/CSI 私有模式残片(最多 64B),既支持复合 DECSET/DECRST
+        // (`\x1b[?1004;2004h` / `\x1b[?1000;2004;1006l`)与任意分块切分,又避免重放已消费序列。
+        let tail_len = usize::from(self.mode_tail_len).min(self.mode_tail.len());
+        let mut combined_small = [0u8; 128];
         let scan_buf: Vec<u8>;
         let bytes: &[u8] = if tail_len == 0 {
             chunk
@@ -292,31 +294,76 @@ impl StatusDetector {
         };
 
         let mut i = 0;
+        let mut carry_from: Option<usize> = None;
         while let Some(rel) = bytes[i..].iter().position(|&b| b == 0x1b) {
             let pos = i + rel;
             let rem = &bytes[pos..];
-            if rem.starts_with(b"\x1b[?2004h") {
-                self.bracketed_paste = true;
-                i = pos + 8;
-                continue;
+            if rem.len() == 1 {
+                carry_from = Some(pos);
+                break;
             }
-            if rem.starts_with(b"\x1b[?2004l") {
-                self.bracketed_paste = false;
-                i = pos + 8;
-                continue;
+            match rem[1] {
+                b'c' => {
+                    // RIS full terminal reset
+                    self.bracketed_paste = false;
+                    i = pos + 2;
+                }
+                b'[' => {
+                    if rem.len() == 2 {
+                        carry_from = Some(pos);
+                        break;
+                    }
+                    if rem[2] != b'?' {
+                        i = if rem[2] == 0x1b { pos + 2 } else { pos + 3 };
+                        continue;
+                    }
+                    let mut j = 3;
+                    while j < rem.len() && (rem[j].is_ascii_digit() || rem[j] == b';') {
+                        j += 1;
+                    }
+                    if j == rem.len() {
+                        if rem.len() <= self.mode_tail.len() {
+                            carry_from = Some(pos);
+                            break;
+                        }
+                        i = pos + j;
+                        continue;
+                    }
+                    let final_byte = rem[j];
+                    if final_byte == b'h' || final_byte == b'l' {
+                        let has_2004 = rem[3..j].split(|&b| b == b';').any(|tok| {
+                            let trimmed = match tok.iter().position(|&b| b != b'0') {
+                                Some(nz) => &tok[nz..],
+                                None => b"",
+                            };
+                            trimmed == b"2004"
+                        });
+                        if has_2004 {
+                            self.bracketed_paste = final_byte == b'h';
+                        }
+                        i = pos + j + 1;
+                    } else {
+                        i = if final_byte == 0x1b {
+                            pos + j
+                        } else {
+                            pos + j + 1
+                        };
+                    }
+                }
+                _ => {
+                    i = pos + 1;
+                }
             }
-            if rem.starts_with(b"\x1bc") {
-                // RIS full terminal reset
-                self.bracketed_paste = false;
-                i = pos + 2;
-                continue;
-            }
-            i = pos + 1;
         }
 
-        let keep = bytes.len().min(self.mode_tail.len());
-        self.mode_tail[..keep].copy_from_slice(&bytes[bytes.len() - keep..]);
-        self.mode_tail_len = keep as u8;
+        if let Some(start) = carry_from {
+            let carry = &bytes[start..];
+            let keep = carry.len().min(self.mode_tail.len());
+            self.mode_tail[..keep].copy_from_slice(&carry[..keep]);
+            self.mode_tail_len = keep as u8;
+        } else {
+            self.mode_tail_len = 0;
+        }
     }
 
     /// 喂入一个 chunk,返回新状态(若变化)。
@@ -2455,6 +2502,24 @@ mod logic_fix_tests {
         assert!(d.bracketed_paste_enabled());
         let _ = d.feed(b"out\x1b");
         let _ = d.feed(b"c");
+        assert!(!d.bracketed_paste_enabled());
+
+        // 复合 DECSET/DECRST (`\x1b[?1004;2004h`, `\x1b[?1000;2004;1006l`) 及跨 chunk 拆分
+        let _ = d.feed(b"\x1b[?1004;2004h");
+        assert!(d.bracketed_paste_enabled());
+        let _ = d.feed(b"\x1b[?1000;20");
+        assert!(d.bracketed_paste_enabled());
+        let _ = d.feed(b"04;1006l");
+        assert!(!d.bracketed_paste_enabled());
+
+        // 前导零 (`02004`) 合法, 但 `20040`/`12004` 与 DECRQM 查询 (`\x1b[?2004$p`) 不得误触发
+        let _ = d.feed(b"\x1b[?20040h\x1b[?12004h\x1b[?2004$p");
+        assert!(!d.bracketed_paste_enabled());
+        let _ = d.feed(b"\x1b[?1000;02004h");
+        assert!(d.bracketed_paste_enabled());
+
+        // 畸形残片后紧跟新 ESC 序列仍应准确识别
+        let _ = d.feed(b"\x1b[?1004\x1b[?1000;2004l");
         assert!(!d.bracketed_paste_enabled());
     }
 }
