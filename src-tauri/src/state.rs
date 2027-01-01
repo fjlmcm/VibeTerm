@@ -6,7 +6,6 @@ use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager};
 use vibeterm_core::{TaskRegistry, TerminalRegistry};
 use vibeterm_ipc::{IpcError, TerminalId};
-use vibeterm_status::StatusDetector;
 
 use crate::menu::MenuLang;
 
@@ -18,9 +17,9 @@ pub(crate) struct AppState {
     pub(crate) menu_lang: std::sync::Mutex<MenuLang>,
     /// 每个 terminal 的 StatusDetector handle. agent 嗅探层用它在识别到
     /// agent_kind 后开启 stall 检测; close_terminal 时清理.
-    pub(crate) status_detectors: std::sync::Mutex<
-        std::collections::HashMap<TerminalId, Arc<std::sync::Mutex<StatusDetector>>>,
-    >,
+    pub(crate) status_detectors: crate::bridge::DetectorMap,
+    /// 零侵入跨任务 AI 沟通桥接句柄(127.0.0.1 随机端口 + 随机 Bearer Token + CLI 包装器路径)。
+    pub(crate) bridge: Option<Arc<crate::bridge::BridgeHandle>>,
     /// 通知点击聚焦:tauri-plugin-notification 2.x 桌面无 click callback,
     /// 用"最近通知 + 时间戳"近似 — notify 后写入此字段,window focused 事件触发时
     /// 若在 NOTIFY_FOCUS_GRACE 窗口内 → 视为点击,emit 给前端切 task; 否则忽略.

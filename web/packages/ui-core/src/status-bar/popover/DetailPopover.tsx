@@ -10,7 +10,7 @@ import { t } from "../../i18n";
 import type { RenderContext } from "../widgets";
 import { computeAnchor } from "./anchor";
 import { TerminalPanel } from "./TerminalPanel";
-import { ClaudePanel, CodexPanel } from "./AgentPanel";
+import { ClaudePanel, CodexPanel, AgyPanel, GrokPanel } from "./AgentPanel";
 
 export interface DetailPopoverProps {
   ctx: RenderContext;
@@ -113,6 +113,12 @@ export const DetailPopover: Component<DetailPopoverProps> = (props) => {
         </Show>
         <Show when={kind() === "codex"}>
           <CodexPanel ctx={props.ctx} />
+        </Show>
+        <Show when={kind() === "agy"}>
+          <AgyPanel ctx={props.ctx} />
+        </Show>
+        <Show when={kind() === "grok"}>
+          <GrokPanel ctx={props.ctx} />
         </Show>
       </div>
     </div>

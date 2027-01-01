@@ -80,6 +80,31 @@ pub(crate) async fn set_shell_integration(
     .await
 }
 
+/// 零侵入跨任务 AI 沟通桥接开关(`config.toml` `agent_bridge`,默认 true)。
+#[tauri::command]
+pub(crate) async fn set_agent_bridge(enabled: bool, window: tauri::WebviewWindow) -> IpcResult<()> {
+    require_main_window(&window)?;
+    let res = mutate_config("set_agent_bridge", move |cfg| {
+        cfg.agent_bridge = enabled;
+    })
+    .await;
+    crate::invalidate_agent_bridge_cache();
+    res
+}
+
+/// 新建任务在任务列表中的默认插入位置(`top` / `bottom`)。
+#[tauri::command]
+pub(crate) async fn set_new_task_position(
+    position: vibeterm_config::NewTaskPosition,
+    window: tauri::WebviewWindow,
+) -> IpcResult<()> {
+    require_main_window(&window)?;
+    mutate_config("set_new_task_position", move |cfg| {
+        cfg.new_task_position = position;
+    })
+    .await
+}
+
 /// 启动时自动检查更新开关。关闭后开箱完全不主动联网。
 #[tauri::command]
 pub(crate) async fn set_auto_check_updates(
@@ -426,12 +451,17 @@ pub(crate) async fn execute_action(
         ActionMode::NewTask => {
             let tasks = state.tasks.clone();
             let title = action.title.clone();
-            let id = tokio::task::spawn_blocking(move || tasks.create(title, None, None))
-                .await
-                .map_err(|e| IpcError::Unknown {
-                    trace_id: format!("execute_action:create:{e}"),
-                })?
-                .map_err(map_task_err)?;
+            let id = tokio::task::spawn_blocking(move || {
+                let prepend = Config::load()
+                    .map(|c| c.new_task_position == vibeterm_config::NewTaskPosition::Top)
+                    .unwrap_or(false);
+                tasks.create_at(title, None, None, prepend)
+            })
+            .await
+            .map_err(|e| IpcError::Unknown {
+                trace_id: format!("execute_action:create:{e}"),
+            })?
+            .map_err(map_task_err)?;
             emit_tasks_changed(&app, &state.tasks);
             Ok(ExecuteActionResult::NewTask {
                 task_id: id,

@@ -9,6 +9,8 @@ import type {
   TaskId,
   TaskDto,
   CreateTaskOpts,
+  DroppedFolderInfo,
+  NewTaskPosition,
   Theme,
   Config,
   CliStatus,
@@ -24,6 +26,8 @@ import type {
   ClaudeSession,
   ActiveBlock,
   CodexSnapshot,
+  AgySession,
+  GrokSession,
   WorktreeStatus,
   GitDiffResult,
   LayoutTemplate,
@@ -109,6 +113,12 @@ export async function createTask(opts: CreateTaskOpts): Promise<TaskDto> {
   return invoke<TaskDto>("create_task", { opts });
 }
 
+export async function resolveDroppedFolder(
+  paths: string[],
+): Promise<DroppedFolderInfo | null> {
+  return invoke<DroppedFolderInfo | null>("resolve_dropped_folder", { paths });
+}
+
 export async function closeTask(id: TaskId): Promise<void> {
   return invoke("close_task", { id });
 }
@@ -176,6 +186,16 @@ export async function setAutoCheckUpdates(enabled: boolean): Promise<void> {
 
 export async function setShellIntegration(enabled: boolean): Promise<void> {
   return invoke<void>("set_shell_integration", { enabled });
+}
+
+export async function setAgentBridge(enabled: boolean): Promise<void> {
+  return invoke<void>("set_agent_bridge", { enabled });
+}
+
+export async function setNewTaskPosition(
+  position: NewTaskPosition,
+): Promise<void> {
+  return invoke<void>("set_new_task_position", { position });
 }
 
 export async function setActiveTheme(id: string): Promise<Theme> {
@@ -331,6 +351,34 @@ export function onCodexSessionChanged(
   handler: (snap: CodexSnapshot | null) => void,
 ): Promise<UnlistenFn> {
   return tauriListen<CodexSnapshot | null>("codex_session_changed", (e) => handler(e.payload));
+}
+
+export async function getAgySession(): Promise<AgySession | null> {
+  return invoke<AgySession | null>("get_agy_session");
+}
+
+export async function getAgySessionByCwd(cwd: string): Promise<AgySession | null> {
+  return invoke<AgySession | null>("get_agy_session_by_cwd", { cwd });
+}
+
+export function onAgySessionChanged(
+  handler: (sess: AgySession | null) => void,
+): Promise<UnlistenFn> {
+  return tauriListen<AgySession | null>("agy_session_changed", (e) => handler(e.payload));
+}
+
+export async function getGrokSession(): Promise<GrokSession | null> {
+  return invoke<GrokSession | null>("get_grok_session");
+}
+
+export async function getGrokSessionByCwd(cwd: string): Promise<GrokSession | null> {
+  return invoke<GrokSession | null>("get_grok_session_by_cwd", { cwd });
+}
+
+export function onGrokSessionChanged(
+  handler: (sess: GrokSession | null) => void,
+): Promise<UnlistenFn> {
+  return tauriListen<GrokSession | null>("grok_session_changed", (e) => handler(e.payload));
 }
 
 export async function getTerminalCwd(terminalId: TerminalId): Promise<string | null> {

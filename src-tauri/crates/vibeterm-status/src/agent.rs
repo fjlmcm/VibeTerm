@@ -21,13 +21,15 @@
 
 use serde::{Deserialize, Serialize};
 
-/// 12 种 agent — 与 Prowl 对齐
+/// 14 种 agent — 与 Prowl 对齐并扩展深度适配的 Antigravity (`agy`) 与 xAI Grok (`grok`)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentKind {
     Pi,
     Claude,
     Codex,
+    Agy,
+    Grok,
     Gemini,
     Cursor,
     Cline,
@@ -48,6 +50,8 @@ impl AgentKind {
             AgentKind::Pi => "pi",
             AgentKind::Claude => "claude",
             AgentKind::Codex => "codex",
+            AgentKind::Agy => "agy",
+            AgentKind::Grok => "grok",
             AgentKind::Gemini => "gemini",
             AgentKind::Cursor => "cursor",
             AgentKind::Cline => "cline",
@@ -103,8 +107,8 @@ macro_rules! agent_def {
     };
 }
 
-/// 12 个 agent 的唯一数据源。新增 agent 只改这里(TS 镜像测试会提醒同步 ipc-types)。
-pub static AGENT_DEFS: [AgentDef; 12] = [
+/// 14 个 agent 的唯一数据源。新增 agent 只改这里(TS 镜像测试会提醒同步 ipc-types)。
+pub static AGENT_DEFS: [AgentDef; 14] = [
     // claude 真实授权 UI(2.x, 实测): 带框编号菜单
     //   "Do you want to proceed?  ❯ 1. Yes / 2. Yes, and don't ask again / 3. No, and tell Claude…"
     // 信任框(实测): "❯ 1. Yes, I trust this folder / 2. No, exit"。
@@ -128,6 +132,39 @@ pub static AGENT_DEFS: [AgentDef; 12] = [
         &["codex"],
         &["codex"],
         &[r"(?i)\(y/n\)", r"(?i)\[y/n\]"]
+    ),
+    // Google Antigravity CLI (`agy`) — 授权菜单独有选项(二进制实测校准, 避开正文泛词)
+    agent_def!(
+        AgentKind::Agy,
+        &["agy", "antigravity", "antigravity-cli"],
+        &["antigravity-cli", "antigravity", "agy"],
+        &[
+            r"(?i)\byes, and always (allow|grant permission)\b",
+            r"(?i)\bno, and always deny\b",
+            r"(?i)\byes, allow (for this (conversation|task)|tool call|once)\b",
+            r"(?i)\bno, (deny (tool call|permission|access|creation)|reject this change)\b",
+            r"(?i)\byes, i trust this folder\b",
+        ]
+    ),
+    // xAI Grok CLI (`grok` / Grok Build, 实际可执行目标常链接到 ~/.grok/[downloads/]agent-host*)
+    agent_def!(
+        AgentKind::Grok,
+        &["grok", "grok-cli"],
+        &[
+            "grok",
+            ".grok/agent-host",
+            ".grok\\agent-host",
+            ".grok/downloads/agent-host",
+            ".grok\\downloads\\agent-host",
+        ],
+        &[
+            r"(?i)\bno, and tell grok\b",
+            r"(?i)\byes, and don't ask again\b",
+            r"(?i)\bno, reject \(type to add feedback\)",
+            r"(?i)\bdo you trust the contents of this directory\b",
+            r"(?i)\balways allow (this command|on all sessions)\b",
+            r"(?i)\byes, allow (edits in|once)\b",
+        ]
     ),
     agent_def!(
         AgentKind::Aider,
@@ -927,9 +964,58 @@ mod tests {
         assert_eq!(classify("claude"), Some(AgentKind::Claude));
         assert_eq!(classify("CLAUDE-CODE"), Some(AgentKind::Claude));
         assert_eq!(classify("codex"), Some(AgentKind::Codex));
+        assert_eq!(classify("agy"), Some(AgentKind::Agy));
+        assert_eq!(classify("antigravity"), Some(AgentKind::Agy));
+        assert_eq!(classify("antigravity-cli"), Some(AgentKind::Agy));
+        assert_eq!(classify("grok"), Some(AgentKind::Grok));
+        assert_eq!(classify("grok-cli"), Some(AgentKind::Grok));
         assert_eq!(classify("cursor-agent"), Some(AgentKind::Cursor));
         assert_eq!(classify("aider"), Some(AgentKind::Aider));
         assert_eq!(classify("vim"), None);
+    }
+
+    #[test]
+    fn detect_agy_and_grok_variants_without_false_positives() {
+        // agy 直接启动与 wrapper / Windows 形态
+        assert_eq!(
+            detect_agent_in_cmdlines(&["/Users/demo/.local/bin/agy --effort xhigh".into()]),
+            Some(AgentKind::Agy)
+        );
+        assert_eq!(
+            detect_agent_in_cmdlines(&[r"C:\Users\demo\.local\bin\agy.exe --continue".into()]),
+            Some(AgentKind::Agy)
+        );
+        assert_eq!(
+            detect_agent_in_cmdlines(&["npx @google/antigravity-cli".into()]),
+            Some(AgentKind::Agy)
+        );
+        // grok 直接启动 + 解析后的 ~/.grok/downloads/agent-host-* 形态(Unix 与 Windows)
+        assert_eq!(
+            detect_agent_in_cmdlines(&["/Users/demo/.grok/bin/grok -c".into()]),
+            Some(AgentKind::Grok)
+        );
+        assert_eq!(
+            detect_agent_in_cmdlines(&[
+                "/Users/demo/.grok/downloads/agent-host-2.0.31-macos-aarch64".into()
+            ]),
+            Some(AgentKind::Grok)
+        );
+        assert_eq!(
+            detect_agent_in_cmdlines(&[
+                r"C:\Users\demo\.grok\downloads\agent-host-2.0.31-windows-x86_64.exe".into()
+            ]),
+            Some(AgentKind::Grok)
+        );
+        // 普通命令含 agy / grok / .grok 字样不得误判
+        assert_eq!(detect_agent_in_cmdlines(&["vim agy-notes.md".into()]), None);
+        assert_eq!(
+            detect_agent_in_cmdlines(&["cat /Users/demo/.grok/config.toml".into()]),
+            None
+        );
+        assert_eq!(
+            detect_agent_in_cmdlines(&["python3 /Users/demo/.grok/custom_tool.py".into()]),
+            None
+        );
     }
 
     #[test]

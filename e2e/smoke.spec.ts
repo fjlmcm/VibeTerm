@@ -140,7 +140,12 @@ async function installTauriMock(page: Page) {
         active_theme: "vibe",
         shell_integration: true,
         auto_check_updates: false,
+        agent_bridge: true,
+        new_task_position: "bottom",
       },
+      set_agent_bridge: null,
+      set_new_task_position: null,
+      resolve_dropped_folder: null,
       get_theme: fakeTheme,
       list_themes: [fakeTheme],
       list_tasks: [],
@@ -148,7 +153,8 @@ async function installTauriMock(page: Page) {
       detect_ai_clis: [
         { name: "claude", installed: false, path: null },
         { name: "codex", installed: false, path: null },
-        { name: "aider", installed: false, path: null },
+        { name: "agy", installed: false, path: null },
+        { name: "grok", installed: false, path: null },
       ],
       get_keybindings: defaultKeybindings,
       get_default_keybindings: defaultKeybindings,
@@ -179,12 +185,20 @@ async function installTauriMock(page: Page) {
         persistent_remind_secs: 30,
       },
       get_statusline_config: {
-        schema_version: 2,
+        schema_version: 3,
         use_theme_colors: true,
         profiles: {
           default: {
             display_name: "Terminal",
             items: ["current-dir", "git-branch"],
+          },
+          agy: {
+            display_name: "Antigravity",
+            items: ["current-dir", "agy-model", "agy-effort", "agy-ctx", "agy-burn-rate"],
+          },
+          grok: {
+            display_name: "Grok",
+            items: ["current-dir", "grok-model", "grok-effort", "grok-ctx"],
           },
         },
       },
@@ -197,6 +211,10 @@ async function installTauriMock(page: Page) {
       get_claude_usage_cache: null,
       get_claude_session: null,
       get_codex_session: null,
+      get_agy_session: null,
+      get_grok_session: null,
+      get_agy_session_by_cwd: null,
+      get_grok_session_by_cwd: null,
       get_claude_plan: null,
       get_claude_tokens_today: 0,
       git_diff: { source: "unstaged", base: null, raw: "", truncated: false },
@@ -1749,17 +1767,238 @@ test.describe("Windows UA 兼容与回归", () => {
     await zoomBtn.click();
     await expect(page.locator('[data-zoomed="true"]')).toHaveCount(0);
 
-    // 3. 顶部 `?` 按钮一键打开「使用小技巧」页,并可跳往「查看全部快捷键」看到内置快捷键分组与搜索过滤
+    // 3. 顶部 `?` 按钮一键打开「使用小技巧」页(含跨任务 AI 联调卡片),并可跳往终端设置切换跨任务桥接开关及查看全部快捷键
+    await page.addInitScript(() => {});
+    const bridgeCalls: boolean[] = [];
+    await page.evaluate(() => {
+      const w = window as MockWindow;
+      const calls: boolean[] = [];
+      (w as unknown as { __bridgeCalls__: boolean[] }).__bridgeCalls__ = calls;
+      const prev = w.__TAURI_INTERNALS__!.invoke;
+      w.__TAURI_INTERNALS__!.invoke = (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === "set_agent_bridge") {
+          calls.push(Boolean(args?.enabled));
+          return Promise.resolve(null);
+        }
+        return prev(cmd, args);
+      };
+    });
+    void bridgeCalls;
+
     await page.locator('[data-testid="tips-btn"]').click();
     await expect(page.locator('[data-testid="settings-tips-view"]')).toBeVisible({
       timeout: 3000,
     });
     await expect(page.locator('[data-testid="tip-card-click_cursor"]')).toBeVisible();
+    await expect(page.locator('[data-testid="tip-card-agent_bridge"]')).toBeVisible();
+
+    await page.locator('[data-testid="settings-tab-terminal"]').click();
+    const bridgeCheckbox = page.locator('[data-testid="toggle-agent-bridge"]');
+    await expect(bridgeCheckbox).toBeVisible();
+    await expect(bridgeCheckbox).toBeChecked();
+    await bridgeCheckbox.uncheck();
+    await bridgeCheckbox.check();
+    const recordedBridgeCalls = await page.evaluate(
+      () => (window as unknown as { __bridgeCalls__: boolean[] }).__bridgeCalls__,
+    );
+    expect(recordedBridgeCalls).toEqual([false, true]);
+
     await page.locator('[data-testid="settings-tab-keys"]').click();
     await expect(page.locator('[data-testid="keys-builtin-section"]')).toBeVisible();
     await expect(page.locator('[data-testid="keys-builtin-click_cursor"]')).toBeVisible();
     await page.locator('[data-testid="keys-search-input"]').fill("QuickSelect");
     await expect(page.locator('[data-testid="keys-row-quick_select"]')).toBeVisible();
     await expect(page.locator('[data-testid="keys-row-new_task"]')).toHaveCount(0);
+  });
+
+  test("文件夹拖入任务列表自动弹出预填新建任务框,且设置支持切换新建任务插入顶部/尾部", async ({
+    page,
+  }) => {
+    await installTerminalWithPtyCapture(page, { taskName: "existing-task" });
+    await page.addInitScript(() => {
+      const w = window as MockWindow;
+      const posCalls: string[] = [];
+      (w as unknown as { __posCalls__: string[] }).__posCalls__ = posCalls;
+      const orig = w.__TAURI_INTERNALS__!.invoke;
+      w.__TAURI_INTERNALS__!.invoke = (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === "resolve_dropped_folder") {
+          const paths = (args?.paths as string[] | undefined) ?? [];
+          const first = paths[0] ?? "";
+          if (first.endsWith(".png")) return Promise.resolve(null);
+          const name = first.replace(/[/\\]+$/, "").split(/[/\\]/).pop() ?? "folder";
+          return Promise.resolve({ name, path: first });
+        }
+        if (cmd === "set_new_task_position") {
+          posCalls.push(String(args?.position ?? ""));
+          return Promise.resolve(null);
+        }
+        return orig(cmd, args);
+      };
+    });
+
+    await page.goto("/");
+    const sidebar = page.locator('[data-testid="task-sidebar"]');
+    await expect(sidebar).toBeVisible();
+    const box = await sidebar.boundingBox();
+    expect(box).not.toBeNull();
+    const dpr = await page.evaluate(() => window.devicePixelRatio || 1);
+    const dropPos = {
+      x: Math.round((box!.x + box!.width / 2) * dpr),
+      y: Math.round((box!.y + 80) * dpr),
+    };
+
+    // 1) 拖入普通文件(.png)到任务列表 → 忽略,不弹新建任务框
+    await page.evaluate((position) => {
+      const w = window as MockWindow;
+      w.__emitTauriEvent__?.("tauri://drag-drop", {
+        paths: ["C:\\Users\\demo\\screenshot.png"],
+        position,
+      });
+    }, dropPos);
+    await expect(page.locator('[data-testid="new-task-dialog"]')).toHaveCount(0);
+
+    // 2) 拖悬停高亮 + 放下真实文件夹 → 自动弹出新建任务框,自动填好文件夹名与路径
+    await page.evaluate((position) => {
+      const w = window as MockWindow;
+      w.__emitTauriEvent__?.("tauri://drag-over", { position });
+    }, dropPos);
+    await expect(sidebar).toHaveAttribute("data-drop-active", "true");
+
+    await page.evaluate((position) => {
+      const w = window as MockWindow;
+      w.__emitTauriEvent__?.("tauri://drag-drop", {
+        paths: ["C:\\Users\\demo\\dev\\mall-api"],
+        position,
+      });
+    }, dropPos);
+    await expect(page.locator('[data-testid="new-task-dialog"]')).toBeVisible({ timeout: 3000 });
+    await expect(page.locator('[data-testid="new-task-name"]')).toHaveValue("mall-api");
+    await expect(page.locator('[data-testid="new-task-cwd"]')).toHaveValue(
+      "C:\\Users\\demo\\dev\\mall-api",
+    );
+    await page.keyboard.press("Escape");
+    await expect(page.locator('[data-testid="new-task-dialog"]')).toHaveCount(0);
+
+    // 3) 设置 → 终端页支持切换「新建任务插入位置:顶部 / 尾部」
+    await page.locator('[data-testid="settings-btn"]').click();
+    await page.locator('[data-testid="settings-tab-terminal"]').click();
+    const posSelect = page.locator('[data-testid="select-new-task-position"]');
+    await expect(posSelect).toHaveValue("bottom");
+    await posSelect.selectOption("top");
+    await posSelect.selectOption("bottom");
+    const posCalls = await page.evaluate(
+      () => (window as unknown as { __posCalls__: string[] }).__posCalls__,
+    );
+    expect(posCalls).toEqual(["top", "bottom"]);
+  });
+
+  test("Antigravity (agy) 与 Grok 深度适配:CLI 检测列表、状态栏实时渲染及详情浮层", async ({
+    page,
+  }) => {
+    await installTerminalWithPtyCapture(page, { taskName: "agent-deep-task" });
+    await page.addInitScript(() => {
+      const w = window as MockWindow;
+      (w as unknown as { __mockAgentKind__: string }).__mockAgentKind__ = "agy";
+      const orig = w.__TAURI_INTERNALS__!.invoke;
+      w.__TAURI_INTERNALS__!.invoke = (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === "detect_ai_clis") {
+          return Promise.resolve([
+            { name: "claude", installed: true, path: "/usr/local/bin/claude" },
+            { name: "codex", installed: false, path: null },
+            { name: "agy", installed: true, path: "/Users/demo/.local/bin/agy" },
+            { name: "grok", installed: true, path: "/Users/demo/.grok/bin/grok" },
+          ]);
+        }
+        if (cmd === "get_terminal_cwd") {
+          return Promise.resolve("/Users/demo/dev/VibeTerm");
+        }
+        if (cmd === "detect_agent_for_terminal") {
+          return Promise.resolve(
+            (w as unknown as { __mockAgentKind__: string }).__mockAgentKind__,
+          );
+        }
+        if (cmd === "get_agy_session_by_cwd" || cmd === "get_agy_session") {
+          return Promise.resolve({
+            session_id: "agy-conv-001",
+            cwd: "/Users/demo/dev/VibeTerm",
+            model: "gemini-4-neon",
+            effort: "xhigh",
+            context_tokens: 188743,
+            context_window: 1048576,
+            context_used_pct: 18.0,
+            tokens_per_min_recent: 2400,
+            burn_rate_level: "moderate",
+            turn_done: false,
+            last_turn_id: null,
+          });
+        }
+        if (cmd === "get_grok_session_by_cwd" || cmd === "get_grok_session") {
+          return Promise.resolve({
+            session_id: "grok-sess-002",
+            cwd: "/Users/demo/dev/VibeTerm",
+            model: "grok-4.5",
+            effort: "high",
+            context_tokens: null,
+            context_window: 256000,
+            context_used_pct: 14.0,
+            turn_count: 5,
+            turn_done: false,
+            last_turn_id: null,
+          });
+        }
+        return orig(cmd, args);
+      };
+    });
+
+    await page.goto("/");
+
+    // 1) 状态栏识别到 agy 终端 → 自动切换 agy profile 显示 neon / xhigh / ctx 18% / burn 2.4k
+    const bar = page.locator('[data-testid="status-bar"]');
+    await expect(bar).toBeVisible({ timeout: 5000 });
+    await expect(bar).toContainText("neon");
+    await expect(bar).toContainText("xhigh");
+    await expect(bar).toContainText("18%");
+    await expect(bar).toContainText("2.4k");
+
+    // 展开 ⓘ 详情浮层校验 Antigravity 会话面板
+    await page.locator('[data-status-toggle="true"]').click();
+    const pop = page.locator('[data-status-popover="true"]');
+    await expect(pop).toBeVisible();
+    await expect(pop).toContainText("gemini-4-neon");
+    await expect(pop).toContainText("google-antigravity");
+    await expect(pop).toContainText("agy-conv-001");
+    await page.keyboard.press("Escape");
+
+    // 2) 切换到 grok 终端 → 自动切换 grok profile 显示 grok 4.5 / high / ctx 14%
+    await page.evaluate(() => {
+      const w = window as MockWindow;
+      (w as unknown as { __mockAgentKind__: string }).__mockAgentKind__ = "grok";
+    });
+    await expect(bar).toContainText("grok 4.5", { timeout: 6000 });
+    await expect(bar).toContainText("high");
+    await expect(bar).toContainText("14%");
+
+    await page.locator('[data-status-toggle="true"]').click();
+    await expect(pop).toBeVisible();
+    await expect(pop).toContainText("grok-4.5");
+    await expect(pop).toContainText("xai");
+    await expect(pop).toContainText("grok-sess-002");
+    await page.keyboard.press("Escape");
+
+    // 3) 设置 → AI CLI 页展示 claude / codex / agy / grok 四家检测状态,且 状态栏设置页含 Antigravity 与 Grok profile
+    await page.locator('[data-testid="settings-btn"]').click();
+    await page.locator('[data-testid="settings-tab-cli"]').click();
+    await expect(page.locator('[data-testid="cli-row-agy"]')).toHaveAttribute(
+      "data-installed",
+      "true",
+    );
+    await expect(page.locator('[data-testid="cli-row-grok"]')).toHaveAttribute(
+      "data-installed",
+      "true",
+    );
+
+    await page.locator('[data-testid="settings-tab-statusline"]').click();
+    await expect(page.locator('[data-testid="settings-panel"]')).toContainText("Antigravity");
+    await expect(page.locator('[data-testid="settings-panel"]')).toContainText("Grok");
   });
 });

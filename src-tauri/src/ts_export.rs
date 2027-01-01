@@ -27,6 +27,7 @@ mod tests {
         // vibeterm-config
         t.register::<vibeterm_config::Theme>();
         t.register::<vibeterm_config::Config>();
+        t.register::<vibeterm_config::NewTaskPosition>();
         t.register::<vibeterm_config::EnvFile>();
         t.register::<vibeterm_config::KeybindingsFile>();
         t.register::<vibeterm_config::PromptsFile>();
@@ -38,6 +39,8 @@ mod tests {
         t.register::<vibeterm_agent_watch::UsageCache>();
         t.register::<vibeterm_agent_watch::ClaudeSession>();
         t.register::<vibeterm_agent_watch::CodexSnapshot>();
+        t.register::<vibeterm_agent_watch::AgySession>();
+        t.register::<vibeterm_agent_watch::GrokSession>();
         t.register::<vibeterm_agent_watch::claude::blocks::ActiveBlock>();
         // vibeterm-status / git
         t.register::<vibeterm_status::AgentKind>();
@@ -52,6 +55,7 @@ mod tests {
         t.register::<crate::ExecuteActionResult>();
         t.register::<crate::PasteResult>();
         t.register::<crate::ScrollbackEntry>();
+        t.register::<crate::DroppedFolderInfo>();
         t
     }
 

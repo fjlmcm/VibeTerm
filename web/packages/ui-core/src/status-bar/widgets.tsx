@@ -17,6 +17,8 @@ import type {
   UsageCache,
   RateLimit,
   CodexSnapshot,
+  AgySession,
+  GrokSession,
   WorktreeStatus,
   StatusLineItemDetail,
   TaskDto,
@@ -92,6 +94,26 @@ export function shortenCodexModel(model: string | null): string {
   return model.replace(/^gpt-/i, "gpt ");
 }
 
+export function shortenAgyModel(model: string | null): string {
+  if (!model) return "";
+  const trimmed = model.trim();
+  if (/^claude-/i.test(trimmed)) return shortenModel(trimmed);
+  const codeName = trimmed.match(
+    /^(?:gemini(?:[\s-]\d+(?:\.\d+)?)?[\s-]+)?(neon|helium|carbon|hydrogen|argon|orchestrator)$/i,
+  );
+  if (codeName) return codeName[1].toLowerCase();
+  return trimmed.replace(/^gemini-/i, "gemini ").replace(/-/g, " ");
+}
+
+export function shortenGrokModel(model: string | null): string {
+  if (!model) return "";
+  return model
+    .trim()
+    .replace(/^grok-/i, "grok ")
+    .replace(/-high-fast$/i, " fast")
+    .replace(/-/g, " ");
+}
+
 const WIN_HOME_PREFIX_RE = /^[A-Za-z]:[\\/]Users[\\/]/i;
 
 function resolveMaxWidth(maxWidth: number | null | undefined, fallback: number): number {
@@ -150,6 +172,8 @@ export interface RenderContext {
   codexSnap: Accessor<CodexSnapshot | null>;
   /** Codex 5h 滑动块 (ccusage 算法本地移植到 codex rollout); optional 给老代码兜底 */
   codexBlock?: Accessor<ActiveBlock | null>;
+  agySession?: Accessor<AgySession | null>;
+  grokSession?: Accessor<GrokSession | null>;
   /** 当前活跃 task — task-status / task-name / worktree-name widget 用 */
   task: Accessor<TaskDto | null>;
 }
@@ -885,6 +909,182 @@ const codexPlanWidget: WidgetRenderer = (item, ctx) => {
   );
 };
 
+// ---- Antigravity (`agy`) & Grok (`grok`) widgets ----
+
+const EFFORT_COLOR_LADDER: Record<string, string> = {
+  ultracode: "#a855f7",
+  max: "#e5484d",
+  xhigh: "#d97757",
+  high: "#f5a623",
+  medium: "var(--color-text-2)",
+  normal: "var(--color-text-2)",
+  low: "var(--color-text-2)",
+  none: "var(--color-text-2)",
+};
+
+const agyModelWidget: WidgetRenderer = (item, ctx) => {
+  if (ctx.agentKind() !== "agy") return null;
+  const s = ctx.agySession?.();
+  if (!s?.model) return null;
+  return (
+    <span
+      title={`model: ${s.model}`}
+      style={{
+        color: item.color ?? "var(--color-text)",
+        "font-weight": (item.bold ?? true) ? 500 : undefined,
+      }}
+    >
+      {shortenAgyModel(s.model)}
+    </span>
+  );
+};
+
+const agyEffortWidget: WidgetRenderer = (item, ctx) => {
+  if (ctx.agentKind() !== "agy") return null;
+  const eff = ctx.agySession?.()?.effort;
+  if (!eff) return null;
+  return (
+    <span
+      title={`reasoning effort: ${eff}`}
+      style={{
+        display: "inline-flex",
+        "align-items": "center",
+        gap: "3px",
+        color: item.color ?? EFFORT_COLOR_LADDER[eff] ?? "var(--color-text-2)",
+        "font-weight": (item.bold ?? true) ? 500 : undefined,
+      }}
+    >
+      <span style={{ opacity: 0.7, "font-size": "10px" }}>effort</span>
+      {eff}
+    </span>
+  );
+};
+
+const agyCtxWidget: WidgetRenderer = (item, ctx) => {
+  if (ctx.agentKind() !== "agy") return null;
+  const s = ctx.agySession?.();
+  if (!s) return null;
+  const pct =
+    s.context_used_pct != null
+      ? s.context_used_pct
+      : s.context_tokens != null && s.context_window != null && s.context_window > 0
+        ? (s.context_tokens / s.context_window) * 100
+        : null;
+  if (pct == null) return null;
+  const mode = styleMode(item);
+  const title =
+    s.context_tokens != null && s.context_window != null
+      ? `context: ${s.context_tokens} / ${s.context_window} (${Math.round(pct)}%)`
+      : `context: ${Math.round(pct)}%`;
+  if (mode === "bar") return <span title={title}><MiniBar pct={pct} color={item.color ?? undefined} label="ctx" /></span>;
+  if (mode === "gauge") return <span title={title}><Gauge pct={pct} color={item.color ?? undefined} label="ctx" /></span>;
+  return (
+    <span
+      title={title}
+      style={{
+        "font-variant-numeric": "tabular-nums",
+        color: item.color ?? pctColor(pct),
+        "font-weight": item.bold ? 500 : undefined,
+      }}
+    >
+      <span style={{ opacity: 0.7 }}>ctx</span> {Math.round(pct)}%
+    </span>
+  );
+};
+
+const agyBurnRateWidget: WidgetRenderer = (item, ctx) => {
+  if (ctx.agentKind() !== "agy") return null;
+  const s = ctx.agySession?.();
+  if (!s || s.tokens_per_min_recent <= 0) return null;
+  const formatted = formatBurnRate(s.tokens_per_min_recent);
+  return (
+    <span
+      title={`burn rate: ${Math.round(s.tokens_per_min_recent)} tok/min · ${s.burn_rate_level}`}
+      style={{
+        display: "inline-flex",
+        "align-items": "center",
+        gap: "3px",
+        "font-variant-numeric": "tabular-nums",
+        color: item.color ?? burnRateColor(s.burn_rate_level),
+      }}
+    >
+      <span style={{ opacity: 0.7 }}>burn</span>
+      <span style={{ "font-weight": 500 }}>{formatted}</span>
+      <span style={{ opacity: 0.5, "font-size": "10px" }}>t/m</span>
+    </span>
+  );
+};
+
+const grokModelWidget: WidgetRenderer = (item, ctx) => {
+  if (ctx.agentKind() !== "grok") return null;
+  const s = ctx.grokSession?.();
+  if (!s?.model) return null;
+  return (
+    <span
+      title={`model: ${s.model}`}
+      style={{
+        color: item.color ?? "var(--color-text)",
+        "font-weight": (item.bold ?? true) ? 500 : undefined,
+      }}
+    >
+      {shortenGrokModel(s.model)}
+    </span>
+  );
+};
+
+const grokEffortWidget: WidgetRenderer = (item, ctx) => {
+  if (ctx.agentKind() !== "grok") return null;
+  const eff = ctx.grokSession?.()?.effort;
+  if (!eff) return null;
+  return (
+    <span
+      title={`reasoning effort: ${eff}`}
+      style={{
+        display: "inline-flex",
+        "align-items": "center",
+        gap: "3px",
+        color: item.color ?? EFFORT_COLOR_LADDER[eff] ?? "var(--color-text-2)",
+        "font-weight": (item.bold ?? true) ? 500 : undefined,
+      }}
+    >
+      <span style={{ opacity: 0.7, "font-size": "10px" }}>effort</span>
+      {eff}
+    </span>
+  );
+};
+
+const grokCtxWidget: WidgetRenderer = (item, ctx) => {
+  if (ctx.agentKind() !== "grok") return null;
+  const s = ctx.grokSession?.();
+  if (!s) return null;
+  const pct =
+    s.context_used_pct != null
+      ? s.context_used_pct
+      : s.context_tokens != null && s.context_window != null && s.context_window > 0
+        ? (s.context_tokens / s.context_window) * 100
+        : null;
+  if (pct == null) return null;
+  const mode = styleMode(item);
+  const title =
+    s.context_tokens != null && s.context_window != null
+      ? `context: ${s.context_tokens} / ${s.context_window} (${Math.round(pct)}%)`
+      : `context: ${Math.round(pct)}%`;
+  if (mode === "bar") return <span title={title}><MiniBar pct={pct} color={item.color ?? undefined} label="ctx" /></span>;
+  if (mode === "gauge") return <span title={title}><Gauge pct={pct} color={item.color ?? undefined} label="ctx" /></span>;
+  return (
+    <span
+      title={title}
+      style={{
+        "font-variant-numeric": "tabular-nums",
+        color: item.color ?? pctColor(pct),
+        "font-weight": item.bold ? 500 : undefined,
+      }}
+    >
+      <span style={{ opacity: 0.7 }}>ctx</span> {Math.round(pct)}%
+    </span>
+  );
+};
+
 // ---- Task widgets ----
 
 function taskStatusColor(status?: string): string {
@@ -995,7 +1195,7 @@ const flexSeparatorWidget: WidgetRenderer = (_item, _ctx) => (
   <span style={{ flex: 1, "min-width": "12px" }} />
 );
 
-/** gauge-ctx — 当前活跃 agent 的 context % 用半圆 gauge 显示, 自动适配 Claude/Codex. */
+/** gauge-ctx — 当前活跃 agent 的 context % 用半圆 gauge 显示, 自动适配 Claude/Codex/Agy/Grok. */
 const gaugeCtxWidget: WidgetRenderer = (item, ctx) => {
   const kind = ctx.agentKind();
   let pct: number | null = null;
@@ -1015,6 +1215,38 @@ const gaugeCtxWidget: WidgetRenderer = (item, ctx) => {
           ? c.context_used_pct
           : (c.context_tokens / c.context_window) * 100;
       title = `Codex context: ${c.context_tokens} / ${c.context_window} (${Math.round(pct)}%)`;
+    }
+  } else if (kind === "agy") {
+    const a = ctx.agySession?.();
+    if (a) {
+      pct =
+        a.context_used_pct != null
+          ? a.context_used_pct
+          : a.context_tokens != null && a.context_window != null && a.context_window > 0
+            ? (a.context_tokens / a.context_window) * 100
+            : null;
+      if (pct != null) {
+        title =
+          a.context_tokens != null && a.context_window != null
+            ? `Antigravity context: ${a.context_tokens} / ${a.context_window} (${Math.round(pct)}%)`
+            : `Antigravity context: ${Math.round(pct)}%`;
+      }
+    }
+  } else if (kind === "grok") {
+    const g = ctx.grokSession?.();
+    if (g) {
+      pct =
+        g.context_used_pct != null
+          ? g.context_used_pct
+          : g.context_tokens != null && g.context_window != null && g.context_window > 0
+            ? (g.context_tokens / g.context_window) * 100
+            : null;
+      if (pct != null) {
+        title =
+          g.context_tokens != null && g.context_window != null
+            ? `Grok context: ${g.context_tokens} / ${g.context_window} (${Math.round(pct)}%)`
+            : `Grok context: ${Math.round(pct)}%`;
+      }
     }
   }
   if (pct == null) return null;
@@ -1067,6 +1299,13 @@ export const WIDGETS: Record<string, WidgetRenderer> = {
   "claude-tokens-today": claudeTokensTodayWidget,
   "claude-plan": claudePlanWidget,
   "codex-plan": codexPlanWidget,
+  "agy-model": agyModelWidget,
+  "agy-effort": agyEffortWidget,
+  "agy-ctx": agyCtxWidget,
+  "agy-burn-rate": agyBurnRateWidget,
+  "grok-model": grokModelWidget,
+  "grok-effort": grokEffortWidget,
+  "grok-ctx": grokCtxWidget,
   "task-status": taskStatusWidget,
   "task-name": taskNameWidget,
   "worktree-name": worktreeNameWidget,
@@ -1078,7 +1317,7 @@ export const WIDGETS: Record<string, WidgetRenderer> = {
 
 export interface WidgetMeta {
   id: string;
-  category: "core" | "git" | "claude" | "codex" | "layout";
+  category: "core" | "git" | "claude" | "codex" | "agy" | "grok" | "layout";
 }
 
 /** 所有可用 widget 元数据 — 给配置 UI / docs 用 */
@@ -1111,6 +1350,13 @@ export const WIDGET_LIST: WidgetMeta[] = [
   { id: "claude-tokens-today", category: "claude" },
   { id: "claude-plan", category: "claude" },
   { id: "codex-plan", category: "codex" },
+  { id: "agy-model", category: "agy" },
+  { id: "agy-effort", category: "agy" },
+  { id: "agy-ctx", category: "agy" },
+  { id: "agy-burn-rate", category: "agy" },
+  { id: "grok-model", category: "grok" },
+  { id: "grok-effort", category: "grok" },
+  { id: "grok-ctx", category: "grok" },
   { id: "task-status", category: "core" },
   { id: "task-name", category: "core" },
   { id: "worktree-name", category: "git" },

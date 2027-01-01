@@ -88,11 +88,17 @@ const DEFAULT_COLS: u16 = 80;
 /// 上限远低于 i16::MAX, 防止超大终端尺寸在 ConPTY / ioctl 层溢出。
 const MAX_PTY_DIM: u16 = 1000;
 
-/// scrollback ring buffer。
+/// scrollback ring buffer + 单调递增总输出字节计数(供跨任务读取新增输出切片)。
 /// 上限按字节(256KB 默认 ≈ 1000 行 80 列)。read 线程 fanout 后 push,
 /// `add_sink` 时回放给新订阅,修复浮窗 reparent scrollback 丢失。
 const SCROLLBACK_CAP: usize = 256 * 1024;
-type Scrollback = Arc<Mutex<std::collections::VecDeque<u8>>>;
+
+struct ScrollbackState {
+    buf: std::collections::VecDeque<u8>,
+    total_bytes: u64,
+}
+
+type Scrollback = Arc<Mutex<ScrollbackState>>;
 
 fn invoke_sink_push(sink: &Arc<dyn ChunkSink>, chunk: Vec<u8>) {
     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sink.push(chunk))).is_err() {
@@ -467,9 +473,10 @@ impl Terminal {
         }));
         let sinks_for_read = sinks.clone();
         // scrollback
-        let scrollback: Scrollback = Arc::new(Mutex::new(
-            std::collections::VecDeque::with_capacity(SCROLLBACK_CAP),
-        ));
+        let scrollback: Scrollback = Arc::new(Mutex::new(ScrollbackState {
+            buf: std::collections::VecDeque::with_capacity(SCROLLBACK_CAP),
+            total_bytes: 0,
+        }));
         let scrollback_for_read = scrollback.clone();
 
         // 阻塞 read 线程 — fan-out chunk 到所有 sinks + 追加 scrollback
@@ -526,7 +533,9 @@ impl Terminal {
                                 };
                                 match scrollback_for_read.lock() {
                                     Ok(mut sb) => {
-                                        push_scrollback(&mut sb, &chunk, SCROLLBACK_CAP);
+                                        sb.total_bytes =
+                                            sb.total_bytes.saturating_add(chunk.len() as u64);
+                                        push_scrollback(&mut sb.buf, &chunk, SCROLLBACK_CAP);
                                     }
                                     Err(_) => {
                                         drop(state);
@@ -681,7 +690,7 @@ impl Terminal {
         let (history, finished) = {
             let mut state = self.sinks.lock().unwrap_or_else(|p| p.into_inner());
             let history: Vec<u8> = match self.scrollback.lock() {
-                Ok(sb) => sb.iter().copied().collect(),
+                Ok(sb) => sb.buf.iter().copied().collect(),
                 Err(_) => {
                     tracing::warn!("scrollback poisoned, 新 sink 跳过历史回放");
                     Vec::new()
@@ -715,12 +724,42 @@ impl Terminal {
     /// 返回的 `Vec<u8>` 已脱离锁,调用方可任意处理。
     pub fn scrollback_snapshot(&self) -> Vec<u8> {
         match self.scrollback.lock() {
-            Ok(sb) => sb.iter().copied().collect(),
+            Ok(sb) => sb.buf.iter().copied().collect(),
             Err(_) => {
                 tracing::warn!("scrollback poisoned, snapshot 返回空");
                 Vec::new()
             }
         }
+    }
+
+    /// 返回自 spawn 以来累计输出的字节总数(单调递增,不受 256KB ring 截断影响)。
+    pub fn total_bytes(&self) -> u64 {
+        self.scrollback.lock().map(|sb| sb.total_bytes).unwrap_or(0)
+    }
+
+    /// 读取自 `since_total_bytes` 之后的新增输出切片及最新 `total_bytes`(超过 256KB 时返回当前完整 ring,
+    /// 并跳过头部截断产生的孤立 UTF-8 续字节)。
+    pub fn scrollback_since(&self, since_total_bytes: u64) -> (Vec<u8>, u64) {
+        let Ok(sb) = self.scrollback.lock() else {
+            return (Vec::new(), since_total_bytes);
+        };
+        let total = sb.total_bytes;
+        let delta = usize::try_from(total.saturating_sub(since_total_bytes)).unwrap_or(usize::MAX);
+        if delta == 0 || sb.buf.is_empty() {
+            return (Vec::new(), total);
+        }
+        let take = delta.min(sb.buf.len());
+        let start = sb.buf.len() - take;
+        let mut out: Vec<u8> = sb.buf.iter().skip(start).copied().collect();
+        let trim_utf8 = out
+            .iter()
+            .take(4)
+            .take_while(|&&b| (b & 0xC0) == 0x80)
+            .count();
+        if trim_utf8 > 0 {
+            out.drain(..trim_utf8);
+        }
+        (out, total)
     }
 
     /// 写字节到 PTY stdin。并发安全(内部 Mutex)。
@@ -1580,6 +1619,72 @@ pub mod sinks {
             // U+0085 (NEL) / U+009B (C1 CSI) 属于 Unicode C1 控制字符, 不应混入末行文本
             sink.push("hello\u{0085}\u{009B}world".as_bytes().to_vec());
             assert_eq!(h.snapshot().as_deref(), Some("helloworld"));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn scrollback_since_tracks_monotonic_delta() {
+            use crate::sinks::MpscSink;
+            use std::sync::mpsc;
+
+            let (tx, rx) = mpsc::channel::<Vec<u8>>();
+            #[cfg(unix)]
+            let (command, args) = (
+                "/bin/sh".to_string(),
+                vec![
+                    "-c".to_string(),
+                    "printf 'alpha\\n'; sleep 0.15; printf '中文beta\\n'".to_string(),
+                ],
+            );
+            #[cfg(windows)]
+            let (command, args) = (
+                "cmd.exe".to_string(),
+                vec![
+                    "/C".to_string(),
+                    "echo alpha & ping -n 2 127.0.0.1 >nul & echo beta".to_string(),
+                ],
+            );
+            let cwd = std::env::current_dir()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| ".".into());
+            let term = Terminal::spawn(
+                SpawnOpts {
+                    rows: 24,
+                    cols: 80,
+                    cwd,
+                    command,
+                    args,
+                    env: vec![],
+                },
+                MpscSink::new(tx),
+            )
+            .expect("spawn");
+
+            // 等第一批输出到达
+            let _ = rx
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .expect("chunk 1");
+            let base = term.total_bytes();
+            assert!(base > 0);
+
+            // 等进程跑完第二批输出
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let (delta, cur) = term.scrollback_since(base);
+                let s = String::from_utf8_lossy(&delta);
+                if cur > base && s.contains("beta") {
+                    assert!(
+                        !s.contains("alpha"),
+                        "delta must only contain post-baseline bytes: {s:?}"
+                    );
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for second output"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
         }
     }
 }

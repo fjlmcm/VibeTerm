@@ -67,9 +67,23 @@ tokens_per_min_recent: number;
 burn_rate_level: string }
 
 /**
- * 12 种 agent — 与 Prowl 对齐
+ * 14 种 agent — 与 Prowl 对齐并扩展深度适配的 Antigravity (`agy`) 与 xAI Grok (`grok`)
  */
-export type AgentKind = "pi" | "claude" | "codex" | "gemini" | "cursor" | "cline" | "opencode" | "copilot" | "kimi" | "droid" | "amp" | "aider"
+export type AgentKind = "pi" | "claude" | "codex" | "agy" | "grok" | "gemini" | "cursor" | "cline" | "opencode" | "copilot" | "kimi" | "droid" | "amp" | "aider"
+
+export type AgySession = { session_id: string; cwd: string; model: string | null; effort: string | null; 
+/**
+ * 当前上下文占用 (`input_tokens + cache_read_tokens`)
+ */
+context_tokens: number | null; context_window: number | null; context_used_pct: number | null; tokens_per_min_recent: number; burn_rate_level: string; 
+/**
+ * 最新一轮是否已由无 tool_calls 的终态 `PLANNER_RESPONSE` 结束
+ */
+turn_done: boolean; 
+/**
+ * 完成轮去重标识 (`<session_id>:<step_index>`)
+ */
+last_turn_id: string | null }
 
 /**
  * 新建 worktree 时的分支策略(直接作为 IPC wire 类型:`{ mode, branch[, start_point] }`)
@@ -196,13 +210,24 @@ shell_integration: boolean;
  * 启动时自动检查软件更新(默认关,用户在设置中开启后才联网)。仅 GET GitHub latest release 比对版本号 —— 只读、
  * 不上传、零遥测、不自动下载安装。可在设置·更新页关闭(关闭后开箱完全不主动联网)。
  */
-auto_check_updates: boolean }
+auto_check_updates: boolean; 
+/**
+ * 零侵入跨任务 AI 沟通桥接(默认开):仅在终端子进程内存环境变量中暴露内置 `vibeterm` CLI 与当前任务名,
+ * 允许各任务的 AI 按任务标题发现彼此并发送/读取跨任务联调消息(绝不修改 `~/.claude`/`~/.codex` 或 dotfiles)。
+ */
+agent_bridge: boolean; 
+/**
+ * 新建任务插入到任务列表顶部(`top`)或尾部(`bottom`,默认)。
+ */
+new_task_position: NewTaskPosition }
 
 export type CreateTaskOpts = { name: string; cwd: string | null; 
 /**
  * 同时挂一个 worktree(可选)。携带时 task.cwd 会被覆盖为 worktree_path。
  */
 worktree?: WorktreeRef | null }
+
+export type DroppedFolderInfo = { name: string; path: string }
 
 export type EnvFile = { schema_version: number; env: Partial<{ [key in string]: string }>; proxy?: ProxySection | null; 
 /**
@@ -256,6 +281,20 @@ raw: string;
  */
 truncated: boolean }
 
+export type GrokSession = { session_id: string; cwd: string; model: string | null; effort: string | null; context_tokens: number | null; context_window: number | null; 
+/**
+ * 上下文占用百分比(优先读 Grok 自身 `signals.json` 的 `contextWindowUsage`)
+ */
+context_used_pct: number | null; turn_count: number | null; 
+/**
+ * 最新一轮是否已结束 (`updates.jsonl` `turn_completed` 或 `events.jsonl` `turn_ended`)
+ */
+turn_done: boolean; 
+/**
+ * 完成轮去重标识 (`prompt_id` / `eventId` / `ts`)
+ */
+last_turn_id: string | null }
+
 export type IpcError = { kind: "NotFound"; detail: { resource: string; id: string } } | { kind: "PermissionDenied"; detail: { reason: string } } | { kind: "PtySpawnFailed"; detail: { reason: string } } | 
 /**
  * panic 在 IPC handler 内被捕获 / 未分类错误。trace_id 关联日志。
@@ -295,6 +334,11 @@ keywords: string[];
  * 任务工作目录(留空 = 默认 ~)。
  */
 cwd?: string | null; panes: LayoutPane[] }
+
+/**
+ * 新建任务在左侧任务列表中的插入位置(`config.toml` `new_task_position`)。
+ */
+export type NewTaskPosition = "top" | "bottom"
 
 export type NotifyFile = { schema_version: number; 
 /**

@@ -249,6 +249,12 @@ pub(crate) fn build_windows_search_path() -> String {
                 .into_owned(),
         );
         segments.push(
+            home.join(".grok")
+                .join("bin")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        segments.push(
             home.join("scoop")
                 .join("shims")
                 .to_string_lossy()
@@ -260,6 +266,17 @@ pub(crate) fn build_windows_search_path() -> String {
                 .to_string_lossy()
                 .into_owned(),
         );
+    }
+    if let Ok(grok_home) = std::env::var("GROK_HOME") {
+        let trimmed = grok_home.trim();
+        if !trimmed.is_empty() {
+            segments.push(
+                std::path::PathBuf::from(trimmed)
+                    .join("bin")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
     }
     if let Ok(appdata) = std::env::var("APPDATA") {
         let trimmed = appdata.trim();
@@ -293,9 +310,26 @@ fn find_windows_ps1(name: &str, search_path: &str) -> Option<std::path::PathBuf>
     None
 }
 
+#[cfg(not(target_os = "windows"))]
+fn find_unix_user_cli(name: &str, cwd: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(grok_home) = std::env::var("GROK_HOME") {
+        let trimmed = grok_home.trim();
+        if !trimmed.is_empty() {
+            dirs.push(std::path::PathBuf::from(trimmed).join("bin"));
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        dirs.push(home.join(".local").join("bin"));
+        dirs.push(home.join(".grok").join("bin"));
+    }
+    let joined = std::env::join_paths(&dirs).ok()?;
+    which::which_in(name, Some(&joined), cwd).ok()
+}
+
 fn detect_ai_clis_blocking() -> Vec<CliStatus> {
-    // 暂时只检测 claude / codex(其它 agent 的状态嗅探不依赖此检测, 需要时再加回)
-    let targets = ["claude", "codex"];
+    // 深度适配的四家 AI CLI (claude / codex / agy / grok)
+    let targets = ["claude", "codex", "agy", "grok"];
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
 
     #[cfg(target_os = "windows")]
@@ -320,7 +354,7 @@ fn detect_ai_clis_blocking() -> Vec<CliStatus> {
 
     #[cfg(not(target_os = "windows"))]
     {
-        // login shell 的完整 PATH(GUI 启动时进程 PATH 不全);失败回退进程 PATH.
+        // login shell 的完整 PATH(GUI 启动时进程 PATH 不全);未命中时再兜底常见用户级 CLI 目录 (~/.local/bin, ~/.grok/bin).
         let path = login_shell_path();
         targets
             .iter()
@@ -328,7 +362,8 @@ fn detect_ai_clis_blocking() -> Vec<CliStatus> {
                 let found = match &path {
                     Some(p) => which::which_in(name, Some(p), &cwd).ok(),
                     None => which::which(name).ok(),
-                };
+                }
+                .or_else(|| find_unix_user_cli(name, &cwd));
                 let path = found.map(|p| p.to_string_lossy().into_owned());
                 CliStatus {
                     name: (*name).to_string(),
@@ -433,6 +468,60 @@ pub(crate) async fn get_codex_session_by_cwd(
     .await)
 }
 
+#[tauri::command]
+pub(crate) async fn get_agy_session(
+    window: tauri::WebviewWindow,
+) -> IpcResult<Option<vibeterm_agent_watch::AgySession>> {
+    require_main_window(&window)?;
+    Ok(join_blocking_or(
+        tokio::task::spawn_blocking(vibeterm_agent_watch::agy::read_once),
+        None,
+        "get_agy_session",
+    )
+    .await)
+}
+
+#[tauri::command]
+pub(crate) async fn get_agy_session_by_cwd(
+    cwd: String,
+    window: tauri::WebviewWindow,
+) -> IpcResult<Option<vibeterm_agent_watch::AgySession>> {
+    require_main_window(&window)?;
+    Ok(join_blocking_or(
+        tokio::task::spawn_blocking(move || vibeterm_agent_watch::agy::read_for_cwd(&cwd)),
+        None,
+        "get_agy_session_by_cwd",
+    )
+    .await)
+}
+
+#[tauri::command]
+pub(crate) async fn get_grok_session(
+    window: tauri::WebviewWindow,
+) -> IpcResult<Option<vibeterm_agent_watch::GrokSession>> {
+    require_main_window(&window)?;
+    Ok(join_blocking_or(
+        tokio::task::spawn_blocking(vibeterm_agent_watch::grok::read_once),
+        None,
+        "get_grok_session",
+    )
+    .await)
+}
+
+#[tauri::command]
+pub(crate) async fn get_grok_session_by_cwd(
+    cwd: String,
+    window: tauri::WebviewWindow,
+) -> IpcResult<Option<vibeterm_agent_watch::GrokSession>> {
+    require_main_window(&window)?;
+    Ok(join_blocking_or(
+        tokio::task::spawn_blocking(move || vibeterm_agent_watch::grok::read_for_cwd(&cwd)),
+        None,
+        "get_grok_session_by_cwd",
+    )
+    .await)
+}
+
 /// agent 会话恢复命令(Y1–Y3 的零侵入版)。
 /// 🟢 只读嗅探 session_id(复用 read_for_cwd,不写任何 agent 配置、无 hook),据此构造 agent 原生
 /// resume 命令字符串返回给前端。**不自动执行** —— 由用户在命令面板手动点"恢复 agent",
@@ -484,6 +573,28 @@ pub(crate) async fn agent_resume_command(
                 Some(ResumeInfo {
                     command: format!("codex resume {sid}"),
                     agent: "codex".into(),
+                    session_id: sid,
+                })
+            }
+            "agy" => {
+                let sid = vibeterm_agent_watch::agy::read_for_cwd(&cwd)?.session_id;
+                if !valid_session_id(&sid) {
+                    return None;
+                }
+                Some(ResumeInfo {
+                    command: format!("agy --conversation {sid}"),
+                    agent: "agy".into(),
+                    session_id: sid,
+                })
+            }
+            "grok" => {
+                let sid = vibeterm_agent_watch::grok::read_for_cwd(&cwd)?.session_id;
+                if !valid_session_id(&sid) {
+                    return None;
+                }
+                Some(ResumeInfo {
+                    command: format!("grok --resume {sid}"),
+                    agent: "grok".into(),
                     session_id: sid,
                 })
             }

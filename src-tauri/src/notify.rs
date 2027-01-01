@@ -265,6 +265,74 @@ pub(crate) fn poll_agent_turn_for_terminal(
             let done = snap.task_completed;
             (done, if done { snap.last_turn_id } else { None })
         }
+        "agy" => {
+            use vibeterm_agent_watch::agy as agyw;
+            let pin = state
+                .tasks
+                .agent_session_pin(task_id, term_id)
+                .ok()
+                .flatten();
+            let sess = match pin {
+                Some(sid)
+                    if agyw::session_age_ms(cwd, &sid)
+                        .map(|age| age <= AGENT_COMPLETION_OUTPUT_WINDOW_MS)
+                        .unwrap_or(false) =>
+                {
+                    agyw::read_for_session(cwd, &sid)
+                }
+                _ => {
+                    if !allow_unpinned_poll {
+                        return;
+                    }
+                    let newest = agyw::read_for_cwd(cwd);
+                    if let Some(nsid) = newest.as_ref().map(|s| s.session_id.clone()) {
+                        if !nsid.is_empty() {
+                            let _ = state.tasks.set_agent_session_pin(task_id, term_id, &nsid);
+                        }
+                    }
+                    newest
+                }
+            };
+            let Some(sess) = sess else {
+                return;
+            };
+            let done = sess.turn_done;
+            (done, if done { sess.last_turn_id } else { None })
+        }
+        "grok" => {
+            use vibeterm_agent_watch::grok as grokw;
+            let pin = state
+                .tasks
+                .agent_session_pin(task_id, term_id)
+                .ok()
+                .flatten();
+            let sess = match pin {
+                Some(sid)
+                    if grokw::session_age_ms(cwd, &sid)
+                        .map(|age| age <= AGENT_COMPLETION_OUTPUT_WINDOW_MS)
+                        .unwrap_or(false) =>
+                {
+                    grokw::read_for_session(cwd, &sid)
+                }
+                _ => {
+                    if !allow_unpinned_poll {
+                        return;
+                    }
+                    let newest = grokw::read_for_cwd(cwd);
+                    if let Some(nsid) = newest.as_ref().map(|s| s.session_id.clone()) {
+                        if !nsid.is_empty() {
+                            let _ = state.tasks.set_agent_session_pin(task_id, term_id, &nsid);
+                        }
+                    }
+                    newest
+                }
+            };
+            let Some(sess) = sess else {
+                return;
+            };
+            let done = sess.turn_done;
+            (done, if done { sess.last_turn_id } else { None })
+        }
         _ => return,
     };
     let tasks: &TaskRegistry = &state.tasks;

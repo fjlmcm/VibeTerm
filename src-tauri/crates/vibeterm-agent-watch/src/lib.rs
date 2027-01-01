@@ -1,13 +1,17 @@
 //! Agent 状态嗅探 — 纯被动文件监听, 不联网, 不写用户配置.
 //!
-//! 数据源:
+//! 数据源(全部严格只读, 绝不读取凭据文件):
 //!   - Claude:
 //!     - `~/.claude/usage_cache.json`  →  5h/7d quota (服务端给, 准确)
 //!     - `~/.claude/projects/<sanitize(cwd)>/<sid>.jsonl`  →  context / model
 //!   - Codex:
 //!     - `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`  →  全字段 (rate_limits 内联)
+//!   - Antigravity (`agy`):
+//!     - `~/.gemini/antigravity-cli/{cache/last_conversations.json, history.jsonl, brain/<cid>/.system_generated/logs/transcript.jsonl}`
+//!   - xAI Grok (`grok`):
+//!     - `~/.grok/sessions/<url-encoded-cwd>/<sid>/{summary.json, signals.json, updates.jsonl, events.jsonl, chat_history.jsonl}`
 //!
-//! 各 watcher 各自 emit(`ClaudeSession` / `CodexSnapshot` / `UsageCache`), 由 IPC 层转发前端.
+//! 各 watcher 各自 emit(`ClaudeSession` / `CodexSnapshot` / `AgySession` / `GrokSession` / `UsageCache`), 由 IPC 层转发前端.
 //!
 //! 设计:
 //!   - watcher 独立线程, 用 notify crate 监听 FS
@@ -16,8 +20,10 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod agy;
 pub mod claude;
 pub mod codex;
+pub mod grok;
 
 /// 单行字节硬上限 (4MB): 跳过超长畸形行(防 OOM), 但继续扫后续行不中断。
 pub(crate) const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
@@ -47,6 +53,92 @@ pub(crate) fn is_unc_or_device_path(raw: &str) -> bool {
     }
     let b = s.as_bytes();
     b.len() >= 2 && matches!(b[0], b'\\' | b'/') && matches!(b[1], b'\\' | b'/')
+}
+
+/// 严格校验会话 ID:仅允许 `1..=128` 字节的 `[A-Za-z0-9_][A-Za-z0-9_-]*`(拒绝 `-` 开头、路径分隔符与 `.`),
+/// 同时堵死路径穿越(`..`)与 CLI 选项注入(`--flag`)。
+pub(crate) fn is_safe_session_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && !s.starts_with('-')
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// 规范化工作目录字符串(剥离 Windows `\\?\` / `\\?\UNC\` 扩展前缀与尾部斜杠,Windows 下统一小写反斜杠)。
+pub(crate) fn normalize_cwd_str(p: &str) -> String {
+    let trimmed = p.trim();
+    let owned: String;
+    let mut s = if trimmed.len() >= 8 && trimmed.as_bytes()[..8].eq_ignore_ascii_case(br"\\?\UNC\")
+    {
+        owned = format!(r"\\{}", &trimmed[8..]);
+        owned.as_str()
+    } else if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+        rest
+    } else {
+        trimmed
+    };
+    while s.len() > 1 && (s.ends_with('/') || s.ends_with('\\')) {
+        if s.len() == 3 && s.as_bytes()[1] == b':' {
+            break;
+        }
+        s = &s[..s.len() - 1];
+    }
+    #[cfg(windows)]
+    {
+        s.replace('/', "\\").to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        s.to_string()
+    }
+}
+
+/// 比较两个本地 CWD 是否指向同一目录(先做字符串归一匹配,未命中时在拒绝 UNC/设备路径后回退 `canonicalize`)。
+pub(crate) fn cwds_match(a: &str, b: &str) -> bool {
+    let na = normalize_cwd_str(a);
+    let nb = normalize_cwd_str(b);
+    if na.is_empty() || nb.is_empty() {
+        return false;
+    }
+    if na == nb {
+        return true;
+    }
+    if is_unc_or_device_path(a) || is_unc_or_device_path(b) {
+        return false;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+/// 计算最近 N=10 条 `(timestamp_ms, turn_tokens)` 事件的近期速率 `(tokens_per_min, level)`。
+pub(crate) fn compute_recent_burn_rate(events: &[(i64, u64)]) -> (f64, String) {
+    let n = events.len().min(10);
+    let slice = &events[events.len() - n..];
+    if n < 2 {
+        return (0.0, "normal".to_string());
+    }
+    let first_ts = slice.first().map(|(t, _)| *t).unwrap_or(0);
+    let last_ts = slice.last().map(|(t, _)| *t).unwrap_or(0);
+    let span_min = ((last_ts - first_ts).max(1_000) as f64) / 60_000.0;
+    let sum: u64 = slice
+        .iter()
+        .fold(0u64, |acc, (_, t)| acc.saturating_add(*t));
+    let rate = if span_min > 0.0 {
+        sum as f64 / span_min
+    } else {
+        0.0
+    };
+    let level = if rate < 2000.0 {
+        "normal"
+    } else if rate < 5000.0 {
+        "moderate"
+    } else {
+        "high"
+    };
+    (rate, level.to_string())
 }
 
 /// 安全只读打开常规文件并校验大小上限(防 symlink TOCTOU 与 FIFO 阻塞)。
@@ -328,6 +420,21 @@ pub(crate) fn spawn_dir_watcher<T, FRel, FRead>(
     });
 }
 
+// ---- Cross-task clean transcript reply ----
+
+/// 从只读 agent transcript (`claude` / `codex` / `agy` / `grok`) 提取的最新一轮纯净回复快照。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptReply {
+    /// 最新一轮 assistant 纯净 Markdown 文本(不含 TUI 边框与 ANSI 控制码)。
+    pub text: String,
+    /// 当前轮是否已明确结束(Claude `end_turn`, Codex `task_complete`, Agy 终态 `PLANNER_RESPONSE`, Grok `turn_completed`/`turn_ended`)。
+    pub turn_done: bool,
+    /// 完成轮的去重标识。
+    pub turn_id: Option<String>,
+    /// 若查询时传入了 `after_marker`,表示是否已在 transcript 中观测到携带该标记的用户消息。
+    pub saw_marker: bool,
+}
+
 // ---- Claude ----
 
 /// `~/.claude/usage_cache.json` 完整反序列化结构
@@ -438,6 +545,45 @@ pub struct RateLimit {
     /// unix seconds — 上游可能为 null → Option
     #[serde(default)]
     pub resets_at: Option<i64>,
+}
+
+// ---- Google Antigravity (`agy`) ----
+
+#[derive(Debug, Clone, Serialize, Default, specta::Type)]
+pub struct AgySession {
+    pub session_id: String,
+    pub cwd: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    /// 当前上下文占用 (`input_tokens + cache_read_tokens`)
+    pub context_tokens: Option<u64>,
+    pub context_window: Option<u64>,
+    pub context_used_pct: Option<f64>,
+    pub tokens_per_min_recent: f64,
+    pub burn_rate_level: String,
+    /// 最新一轮是否已由无 tool_calls 的终态 `PLANNER_RESPONSE` 结束
+    pub turn_done: bool,
+    /// 完成轮去重标识 (`<session_id>:<step_index>`)
+    pub last_turn_id: Option<String>,
+}
+
+// ---- xAI Grok CLI (`grok`) ----
+
+#[derive(Debug, Clone, Serialize, Default, specta::Type)]
+pub struct GrokSession {
+    pub session_id: String,
+    pub cwd: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub context_tokens: Option<u64>,
+    pub context_window: Option<u64>,
+    /// 上下文占用百分比(优先读 Grok 自身 `signals.json` 的 `contextWindowUsage`)
+    pub context_used_pct: Option<f64>,
+    pub turn_count: Option<u64>,
+    /// 最新一轮是否已结束 (`updates.jsonl` `turn_completed` 或 `events.jsonl` `turn_ended`)
+    pub turn_done: bool,
+    /// 完成轮去重标识 (`prompt_id` / `eventId` / `ts`)
+    pub last_turn_id: Option<String>,
 }
 
 #[cfg(test)]

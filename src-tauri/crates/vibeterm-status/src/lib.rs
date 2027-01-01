@@ -83,6 +83,11 @@ pub struct StatusDetector {
     /// 从 claude 工作动画 "thinking with <effort> effort" 嗅探到的 reasoning effort
     /// 等级(high/xhigh/max…). 零侵入、不依赖 hook(原 effort 靠 hook 写 transcript, 已删).
     last_effort: Option<String>,
+    /// 终端应用是否已通过 `\x1b[?2004h` 开启 Bracketed Paste Mode(`\x1b[?2004l` 或 `\x1bc` 关闭)。
+    /// 跨 chunk 追踪末尾最多 7 字节残片,供跨任务消息投递安全决定是否包裹 `\x1b[200~...\x1b[201~`。
+    bracketed_paste: bool,
+    mode_tail: [u8; 7],
+    mode_tail_len: u8,
 }
 
 /// carry 容纳一整条 OSC(含 cwd 长 path 等)的上限。
@@ -132,6 +137,9 @@ impl StatusDetector {
             last_user_input_at: None,
             title_spinner: false,
             last_effort: None,
+            bracketed_paste: false,
+            mode_tail: [0; 7],
+            mode_tail_len: 0,
         }
     }
 
@@ -252,12 +260,72 @@ impl StatusDetector {
         self.last_spinner_at.map(|t| t.elapsed().as_millis())
     }
 
+    /// 当前终端内的前台程序是否已开启 Bracketed Paste Mode (`CSI ? 2004 h`)。
+    pub fn bracketed_paste_enabled(&self) -> bool {
+        self.bracketed_paste
+    }
+
+    /// 跨任务桥接向本终端提交新一轮输入(`\r`)时调用:清除上一条命令残留的 `idle_finalized_by_osc`,
+    /// 确保后续完成检测只认本次提交之后新到达的 `OSC 133;D` / 输出完成信号。
+    pub fn notify_input_submitted(&mut self) {
+        self.idle_finalized_by_osc = false;
+        self.last_user_input_at = Some(Instant::now());
+    }
+
+    fn scan_terminal_modes(&mut self, chunk: &[u8]) {
+        // 仅需拼接上次末尾最多 7 字节 + 本次 chunk 即可无损捕获跨 chunk 的 `\x1b[?2004h`/`l` 与 `\x1bc`
+        let tail_len = usize::from(self.mode_tail_len);
+        let mut combined_small = [0u8; 32];
+        let scan_buf: Vec<u8>;
+        let bytes: &[u8] = if tail_len == 0 {
+            chunk
+        } else if tail_len + chunk.len() <= combined_small.len() {
+            combined_small[..tail_len].copy_from_slice(&self.mode_tail[..tail_len]);
+            combined_small[tail_len..tail_len + chunk.len()].copy_from_slice(chunk);
+            &combined_small[..tail_len + chunk.len()]
+        } else {
+            let mut v = Vec::with_capacity(tail_len + chunk.len());
+            v.extend_from_slice(&self.mode_tail[..tail_len]);
+            v.extend_from_slice(chunk);
+            scan_buf = v;
+            &scan_buf
+        };
+
+        let mut i = 0;
+        while let Some(rel) = bytes[i..].iter().position(|&b| b == 0x1b) {
+            let pos = i + rel;
+            let rem = &bytes[pos..];
+            if rem.starts_with(b"\x1b[?2004h") {
+                self.bracketed_paste = true;
+                i = pos + 8;
+                continue;
+            }
+            if rem.starts_with(b"\x1b[?2004l") {
+                self.bracketed_paste = false;
+                i = pos + 8;
+                continue;
+            }
+            if rem.starts_with(b"\x1bc") {
+                // RIS full terminal reset
+                self.bracketed_paste = false;
+                i = pos + 2;
+                continue;
+            }
+            i = pos + 1;
+        }
+
+        let keep = bytes.len().min(self.mode_tail.len());
+        self.mode_tail[..keep].copy_from_slice(&bytes[bytes.len() - keep..]);
+        self.mode_tail_len = keep as u8;
+    }
+
     /// 喂入一个 chunk,返回新状态(若变化)。
     pub fn feed(&mut self, chunk: &[u8]) -> Option<TaskStatus> {
         if chunk.is_empty() {
             return self.tick();
         }
         self.last_chunk_at = Instant::now();
+        self.scan_terminal_modes(chunk);
         let prev = self.current;
 
         // OSC 133/633 / 0/1/2 / 7 优先
@@ -1284,9 +1352,13 @@ impl AnsiStripper {
     }
 }
 
-/// 单块 ANSI 序列剥离(供 extract_effort 与单测使用)
-fn strip_ansi(input: &[u8]) -> Vec<u8> {
+/// 单块 ANSI 序列剥离(供 extract_effort、跨任务终端输出读取与单测使用)
+pub fn strip_ansi_bytes(input: &[u8]) -> Vec<u8> {
     AnsiStripper::default().strip(input)
+}
+
+fn strip_ansi(input: &[u8]) -> Vec<u8> {
+    strip_ansi_bytes(input)
 }
 
 #[cfg(test)]
@@ -2221,6 +2293,19 @@ mod logic_fix_tests {
         let _ = codex.feed(b"Proceed? (Y/n)");
         assert_eq!(codex.current(), TaskStatus::WaitingInput);
 
+        // agy / grok: 普通模型叙述不闪假黄灯, 真实授权菜单项精准进 WaitingInput
+        let mut agy = StatusDetector::new("agy");
+        let _ = agy.feed(b"Do you want to proceed with refactoring the module?");
+        assert_eq!(agy.current(), TaskStatus::Running);
+        let _ = agy.feed(b"2. Yes, and always allow for commands that start with 'cargo test'");
+        assert_eq!(agy.current(), TaskStatus::WaitingInput);
+
+        let mut grok = StatusDetector::new("grok");
+        let _ = grok.feed(b"Always allow sufficient buffer capacity before reading.");
+        assert_eq!(grok.current(), TaskStatus::Running);
+        let _ = grok.feed(b"3. No, and tell Grok what to do differently");
+        assert_eq!(grok.current(), TaskStatus::WaitingInput);
+
         // 6) 未终结的畸形 OSC 超过上限后自动回 Ground, 不会永久吞掉后续授权框
         let mut d4 = StatusDetector::new("claude");
         let mut malformed = b"\x1b]0;".to_vec();
@@ -2347,5 +2432,29 @@ mod logic_fix_tests {
         assert_eq!(d.current_cwd(), Some("/Users/中文"));
         let _ = d.feed(b"\x1b]633;P;Cwd=bad\\xFF\\xFE\x07");
         assert_eq!(d.current_cwd(), Some("/Users/中文"));
+    }
+
+    #[test]
+    fn bracketed_paste_mode_tracks_enable_disable_split_and_ris() {
+        let mut d = StatusDetector::new("zsh");
+        assert!(!d.bracketed_paste_enabled());
+
+        // 跨 chunk 拆分 `\x1b[?2004h`
+        let _ = d.feed(b"prompt \x1b[?20");
+        assert!(!d.bracketed_paste_enabled());
+        let _ = d.feed(b"04h> ");
+        assert!(d.bracketed_paste_enabled());
+
+        // 跨 chunk 拆分 `\x1b[?2004l`
+        let _ = d.feed(b"\x1b[?");
+        let _ = d.feed(b"2004l");
+        assert!(!d.bracketed_paste_enabled());
+
+        // RIS (`\x1bc`) 重置终端状态应关闭 bracketed paste
+        let _ = d.feed(b"\x1b[?2004h");
+        assert!(d.bracketed_paste_enabled());
+        let _ = d.feed(b"out\x1b");
+        let _ = d.feed(b"c");
+        assert!(!d.bracketed_paste_enabled());
     }
 }

@@ -67,30 +67,63 @@ pub struct StatusLineFile {
 }
 
 fn default_version() -> u32 {
-    2
+    3
 }
 fn default_true() -> bool {
     true
 }
 
+fn bare_item(s: &str) -> StatusLineItem {
+    StatusLineItem::Bare(s.into())
+}
+
+fn default_agy_profile() -> ProfileConfig {
+    ProfileConfig {
+        display_name: Some("Antigravity".into()),
+        items: vec![
+            bare_item("current-dir"),
+            bare_item("git-branch"),
+            bare_item("separator"),
+            bare_item("agy-model"),
+            bare_item("agy-effort"),
+            bare_item("agy-ctx"),
+            bare_item("agy-burn-rate"),
+        ],
+    }
+}
+
+fn default_grok_profile() -> ProfileConfig {
+    ProfileConfig {
+        display_name: Some("Grok".into()),
+        items: vec![
+            bare_item("current-dir"),
+            bare_item("git-branch"),
+            bare_item("separator"),
+            bare_item("grok-model"),
+            bare_item("grok-effort"),
+            bare_item("grok-ctx"),
+        ],
+    }
+}
+
 impl Default for StatusLineFile {
     /// 默认布局 — 已根据真实使用打磨简化 (= 作者实际在用的配置):
     ///   - default profile: cwd + worktree + branch + stash (4 项, 极简; 不含 pr-status 避免默认轮询 gh 联网)
-    ///   - claude profile: plan/model/effort/ctx/短窗/长窗 (6 项核心 quota)
-    ///   - codex profile: plan/model/effort/ctx/短窗/长窗 (6 项, 多 effort 维度)
-    ///   - 不放 burn-rate / flex-separator: 视觉噪声大, 用户用不上
+    ///   - claude profile: plan/model/effort/ctx/短窗/长窗
+    ///   - codex profile: plan/model/effort/ctx/短窗/长窗
+    ///   - agy profile: model/effort/ctx/burn-rate
+    ///   - grok profile: model/effort/ctx
     fn default() -> Self {
-        let bare = |s: &str| StatusLineItem::Bare(s.into());
         let mut profiles = HashMap::new();
         profiles.insert(
             "default".into(),
             ProfileConfig {
                 display_name: Some("终端".into()),
                 items: vec![
-                    bare("current-dir"),
-                    bare("worktree-name"),
-                    bare("git-branch"),
-                    bare("git-stash-count"),
+                    bare_item("current-dir"),
+                    bare_item("worktree-name"),
+                    bare_item("git-branch"),
+                    bare_item("git-stash-count"),
                 ],
             },
         );
@@ -99,15 +132,15 @@ impl Default for StatusLineFile {
             ProfileConfig {
                 display_name: Some("Claude".into()),
                 items: vec![
-                    bare("current-dir"),
-                    bare("git-branch"),
-                    bare("separator"),
-                    bare("claude-plan"),
-                    bare("claude-model"),
-                    bare("claude-effort"),
-                    bare("claude-ctx"),
-                    bare("claude-5h"),
-                    bare("claude-7d"),
+                    bare_item("current-dir"),
+                    bare_item("git-branch"),
+                    bare_item("separator"),
+                    bare_item("claude-plan"),
+                    bare_item("claude-model"),
+                    bare_item("claude-effort"),
+                    bare_item("claude-ctx"),
+                    bare_item("claude-5h"),
+                    bare_item("claude-7d"),
                 ],
             },
         );
@@ -116,20 +149,22 @@ impl Default for StatusLineFile {
             ProfileConfig {
                 display_name: Some("Codex".into()),
                 items: vec![
-                    bare("current-dir"),
-                    bare("git-branch"),
-                    bare("separator"),
-                    bare("codex-plan"),
-                    bare("codex-model"),
-                    bare("codex-effort"),
-                    bare("codex-ctx"),
-                    bare("codex-5h"),
-                    bare("codex-7d"),
+                    bare_item("current-dir"),
+                    bare_item("git-branch"),
+                    bare_item("separator"),
+                    bare_item("codex-plan"),
+                    bare_item("codex-model"),
+                    bare_item("codex-effort"),
+                    bare_item("codex-ctx"),
+                    bare_item("codex-5h"),
+                    bare_item("codex-7d"),
                 ],
             },
         );
+        profiles.insert("agy".into(), default_agy_profile());
+        profiles.insert("grok".into(), default_grok_profile());
         Self {
-            schema_version: 2,
+            schema_version: 3,
             use_theme_colors: true,
             profiles,
         }
@@ -144,7 +179,7 @@ struct RawStatusLineFile {
     use_theme_colors: bool,
     #[serde(default)]
     profiles: HashMap<String, ProfileConfig>,
-    /// v1 顶层 items 字段(v1→v2 迁移至 `profiles["default"]`)
+    /// v1 顶层 items 字段(v1→v3 迁移至 `profiles["default"]`)
     #[serde(default)]
     items: Option<Vec<StatusLineItem>>,
 }
@@ -153,7 +188,7 @@ fn parse_statusline_toml(s: &str) -> Result<StatusLineFile, toml::de::Error> {
     let raw: RawStatusLineFile = toml::from_str(s)?;
     if raw.schema_version < 2 || (raw.profiles.is_empty() && raw.items.is_some()) {
         let mut migrated = StatusLineFile {
-            schema_version: 2,
+            schema_version: 3,
             use_theme_colors: raw.use_theme_colors,
             ..Default::default()
         };
@@ -170,10 +205,26 @@ fn parse_statusline_toml(s: &str) -> Result<StatusLineFile, toml::de::Error> {
         }
         return Ok(migrated);
     }
+    let mut profiles = raw.profiles;
+    if raw.schema_version < 3 {
+        // v2 → v3 无损增量补齐新增深度适配的 agy / grok 默认 profile,不触碰用户既有自定义 profile;
+        // 升至 v3 后若用户主动删除 agy/grok 并保存,后续加载不再强行复活。
+        profiles
+            .entry("agy".into())
+            .or_insert_with(default_agy_profile);
+        profiles
+            .entry("grok".into())
+            .or_insert_with(default_grok_profile);
+        return Ok(StatusLineFile {
+            schema_version: 3,
+            use_theme_colors: raw.use_theme_colors,
+            profiles,
+        });
+    }
     Ok(StatusLineFile {
         schema_version: raw.schema_version,
         use_theme_colors: raw.use_theme_colors,
-        profiles: raw.profiles,
+        profiles,
     })
 }
 
@@ -224,11 +275,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_has_three_profiles() {
+    fn default_has_five_profiles() {
         let d = StatusLineFile::default();
         assert!(d.profiles.contains_key("default"));
         assert!(d.profiles.contains_key("claude"));
         assert!(d.profiles.contains_key("codex"));
+        assert!(d.profiles.contains_key("agy"));
+        assert!(d.profiles.contains_key("grok"));
     }
 
     #[test]
@@ -291,13 +344,15 @@ use_theme_colors = false
 items = ["current-dir", "git-branch"]
 "#;
         let parsed = parse_statusline_toml(raw).unwrap();
-        assert_eq!(parsed.schema_version, 2);
+        assert_eq!(parsed.schema_version, 3);
         assert!(!parsed.use_theme_colors);
         let p = parsed.profile_for(None);
         let kinds: Vec<&str> = p.items.iter().map(|i| i.kind()).collect();
         assert_eq!(kinds, vec!["current-dir", "git-branch"]);
         assert!(parsed.profiles.contains_key("claude"));
         assert!(parsed.profiles.contains_key("codex"));
+        assert!(parsed.profiles.contains_key("agy"));
+        assert!(parsed.profiles.contains_key("grok"));
     }
 
     #[test]
@@ -307,8 +362,36 @@ schema_version = 1
 items = []
 "#;
         let parsed = parse_statusline_toml(raw).unwrap();
-        assert_eq!(parsed.schema_version, 2);
+        assert_eq!(parsed.schema_version, 3);
         let p = parsed.profile_for(None);
         assert!(p.items.iter().any(|i| i.kind() == "current-dir"));
+    }
+
+    #[test]
+    fn v2_migration_backfills_agy_and_grok_and_v3_respects_user_deletions() {
+        let v2_raw = r#"
+schema_version = 2
+
+[profiles.default]
+display_name = "终端"
+items = ["current-dir"]
+"#;
+        let migrated = parse_statusline_toml(v2_raw).unwrap();
+        assert_eq!(migrated.schema_version, 3);
+        assert_eq!(migrated.profile_for(None).items.len(), 1);
+        assert!(migrated.profiles.contains_key("agy"));
+        assert!(migrated.profiles.contains_key("grok"));
+
+        let v3_deleted = r#"
+schema_version = 3
+
+[profiles.default]
+display_name = "终端"
+items = ["current-dir"]
+"#;
+        let parsed_v3 = parse_statusline_toml(v3_deleted).unwrap();
+        assert_eq!(parsed_v3.schema_version, 3);
+        assert!(!parsed_v3.profiles.contains_key("agy"));
+        assert!(!parsed_v3.profiles.contains_key("grok"));
     }
 }

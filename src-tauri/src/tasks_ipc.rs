@@ -18,6 +18,74 @@ pub(crate) async fn list_tasks(state: tauri::State<'_, AppState>) -> IpcResult<V
     state.tasks.list().map_err(map_task_err)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, specta::Type)]
+pub(crate) struct DroppedFolderInfo {
+    pub name: String,
+    pub path: String,
+}
+
+/// 从规范化目录路径提取默认任务名(取最末级文件夹名;根目录 `/` 或 `C:\` 回退路径本身)。
+pub(crate) fn folder_display_name(clean_path: &str) -> String {
+    let trimmed = clean_path.trim();
+    let stripped = trimmed.trim_end_matches(['/', '\\']);
+    if stripped.is_empty() {
+        return "/".into();
+    }
+    if stripped.len() == 2 && stripped.as_bytes()[1] == b':' {
+        return format!("{stripped}\\");
+    }
+    stripped
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(stripped)
+        .to_string()
+}
+
+pub(crate) fn pick_first_dropped_folder(paths: &[String]) -> Option<DroppedFolderInfo> {
+    for raw in paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.contains('\0')
+            || vibeterm_config::is_unc_or_device_path(trimmed)
+        {
+            continue;
+        }
+        let p = std::path::Path::new(trimmed);
+        #[cfg(target_os = "macos")]
+        if p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+        {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(p) else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let clean = vibeterm_config::strip_verbatim_drive(trimmed);
+        let name = folder_display_name(&clean);
+        return Some(DroppedFolderInfo { name, path: clean });
+    }
+    None
+}
+
+/// 侧栏拖放路径解析:从拖入的路径列表中挑出首个真实本地文件夹,返回其文件夹名与干净路径(忽略普通文件/UNC/.app)。
+#[tauri::command]
+pub(crate) async fn resolve_dropped_folder(
+    paths: Vec<String>,
+    window: tauri::WebviewWindow,
+) -> IpcResult<Option<DroppedFolderInfo>> {
+    require_main_window(&window)?;
+    tokio::task::spawn_blocking(move || pick_first_dropped_folder(&paths))
+        .await
+        .map_err(|e| IpcError::Unknown {
+            trace_id: format!("resolve_dropped_folder:join:{e}"),
+        })
+}
+
 #[tauri::command]
 pub(crate) async fn create_task(
     opts: CreateTaskOpts,
@@ -28,8 +96,11 @@ pub(crate) async fn create_task(
     require_main_window(&window)?;
     let tasks = state.tasks.clone();
     let dto = tokio::task::spawn_blocking(move || {
+        let prepend = vibeterm_config::Config::load()
+            .map(|c| c.new_task_position == vibeterm_config::NewTaskPosition::Top)
+            .unwrap_or(false);
         let id = tasks
-            .create(opts.name, opts.cwd, opts.worktree)
+            .create_at(opts.name, opts.cwd, opts.worktree, prepend)
             .map_err(map_task_err)?;
         tasks
             .task_dto(id)
@@ -320,4 +391,41 @@ pub(crate) async fn set_task_split_tree(
         .map_err(map_task_err)?;
     emit_tasks_changed(&app, &state.tasks);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folder_display_name_handles_unix_windows_cjk_and_roots() {
+        assert_eq!(folder_display_name("/Users/mt/dev/mall-api"), "mall-api");
+        assert_eq!(folder_display_name("/Users/mt/dev/中文项目/"), "中文项目");
+        assert_eq!(folder_display_name(r"C:\work\order-svc\"), "order-svc");
+        assert_eq!(folder_display_name("/"), "/");
+        assert_eq!(folder_display_name(r"C:\"), r"C:\");
+    }
+
+    #[test]
+    fn pick_first_dropped_folder_skips_files_unc_and_picks_real_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file_p = tmp.path().join("readme.md");
+        std::fs::write(&file_p, b"hi").unwrap();
+        let dir_p = tmp.path().join("my-service");
+        std::fs::create_dir_all(&dir_p).unwrap();
+
+        let only_files = vec![
+            r"\\evil\share\dir".to_string(),
+            file_p.to_string_lossy().into_owned(),
+        ];
+        assert_eq!(pick_first_dropped_folder(&only_files), None);
+
+        let mixed = vec![
+            file_p.to_string_lossy().into_owned(),
+            dir_p.to_string_lossy().into_owned(),
+        ];
+        let picked = pick_first_dropped_folder(&mixed).expect("should pick my-service folder");
+        assert_eq!(picked.name, "my-service");
+        assert!(picked.path.ends_with("my-service"));
+    }
 }

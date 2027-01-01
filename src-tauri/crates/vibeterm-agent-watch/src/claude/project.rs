@@ -716,6 +716,231 @@ pub fn session_age_ms(cwd: &str, session_id: &str) -> Option<u128> {
     Some(mtime.elapsed().ok()?.as_millis())
 }
 
+/// 读取指定 `cwd`(可选绑定 `session_pin`)的最新一轮 Claude assistant 纯净回复。
+/// 若传入 `after_marker`,仅统计包含该标记的用户消息出现之后的回复与完成状态(供排队上屏的 `ask --wait` 精确归属)。
+pub fn read_reply_for_cwd(
+    cwd: &str,
+    session_pin: Option<&str>,
+    after_marker: Option<&str>,
+) -> Option<crate::TranscriptReply> {
+    let root = projects_root()?;
+    read_reply_for_cwd_in(&root, cwd, session_pin, after_marker)
+}
+
+pub(crate) fn read_reply_for_cwd_in(
+    root: &Path,
+    cwd: &str,
+    session_pin: Option<&str>,
+    after_marker: Option<&str>,
+) -> Option<crate::TranscriptReply> {
+    let (canon_dir, _) = project_dir_for_cwd_in(root, cwd)?;
+    let path = match session_pin.filter(|s| !s.is_empty()) {
+        Some(sid) => {
+            let p = session_jsonl_path(&canon_dir, sid)?;
+            let meta = std::fs::symlink_metadata(&p).ok()?;
+            if meta.file_type().is_file() && meta.len() <= JSONL_MAX_BYTES {
+                p
+            } else {
+                newest_jsonl_under(&canon_dir, JSONL_MAX_BYTES)?
+            }
+        }
+        None => newest_jsonl_under(&canon_dir, JSONL_MAX_BYTES)?,
+    };
+    parse_reply_from_file(&path, after_marker)
+}
+
+fn parse_reply_from_file(
+    path: &Path,
+    after_marker: Option<&str>,
+) -> Option<crate::TranscriptReply> {
+    let (mut file, len) = crate::open_regular_readonly(path, JSONL_MAX_BYTES)?;
+    let start_offset = if len <= TAIL_THRESHOLD_BYTES {
+        0
+    } else {
+        len.saturating_sub(TAIL_WINDOW_BYTES)
+    };
+    if let Some(r) = scan_reply(&mut file, start_offset, after_marker) {
+        if after_marker.is_none() || r.saw_marker || start_offset == 0 {
+            return Some(r);
+        }
+    }
+    if start_offset > 0 {
+        let wider = len.saturating_sub(TAIL_BYTES);
+        if wider < start_offset {
+            return scan_reply(&mut file, wider, after_marker);
+        }
+    }
+    None
+}
+
+fn extract_claude_content_texts(content: &serde_json::Value) -> (Vec<String>, bool) {
+    if let Some(s) = content.as_str() {
+        let trimmed = s.trim();
+        let texts = if trimmed.is_empty() {
+            Vec::new()
+        } else {
+            vec![trimmed.to_string()]
+        };
+        return (texts, false);
+    }
+    let Some(arr) = content.as_array() else {
+        return (Vec::new(), false);
+    };
+    let mut texts = Vec::new();
+    let mut has_non_tool_result = false;
+    let mut has_tool_result = false;
+    for item in arr {
+        let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if kind == "tool_result" {
+            has_tool_result = true;
+        } else if kind == "text" {
+            has_non_tool_result = true;
+            if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+                let trimmed = t.trim();
+                if !trimmed.is_empty() {
+                    texts.push(trimmed.to_string());
+                }
+            }
+        } else {
+            has_non_tool_result = true;
+        }
+    }
+    let is_pure_tool_result = has_tool_result && !has_non_tool_result;
+    (texts, is_pure_tool_result)
+}
+
+fn scan_reply(
+    file: &mut std::fs::File,
+    offset: u64,
+    after_marker: Option<&str>,
+) -> Option<crate::TranscriptReply> {
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::with_capacity(8192);
+    if offset > 0
+        && crate::read_bounded_line(&mut reader, &mut buf, crate::MAX_LINE_BYTES)
+            .ok()??
+            .0
+            == 0
+    {
+        return None;
+    }
+
+    let mut saw_marker = after_marker.is_none();
+    let mut all_turn_texts: Vec<String> = Vec::new();
+    let mut post_tool_texts: Vec<String> = Vec::new();
+    let mut turn_done = false;
+    let mut turn_id: Option<String> = None;
+    let mut saw_any_record = false;
+
+    while let Ok(Some((_, oversized))) =
+        crate::read_bounded_line(&mut reader, &mut buf, crate::MAX_LINE_BYTES)
+    {
+        if oversized {
+            continue;
+        }
+        let line = String::from_utf8_lossy(&buf);
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !trimmed.starts_with('{') {
+            continue;
+        }
+        let marker_hit = after_marker.is_some_and(|m| !m.is_empty() && trimmed.contains(m));
+        if !marker_hit && !trimmed.contains("\"user\"") && !trimmed.contains("\"assistant\"") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        let line_type = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        match line_type {
+            "user" => {
+                let content = v
+                    .get("message")
+                    .and_then(|m| m.get("content"))
+                    .or_else(|| v.get("content"));
+                let (_, is_pure_tool_result) = content
+                    .map(extract_claude_content_texts)
+                    .unwrap_or((Vec::new(), false));
+                if marker_hit {
+                    saw_marker = true;
+                    all_turn_texts.clear();
+                    post_tool_texts.clear();
+                    turn_done = false;
+                    turn_id = None;
+                    saw_any_record = true;
+                } else if is_pure_tool_result {
+                    if saw_marker {
+                        // 工具结果返回:新一轮模型总结即将生成,清空 post_tool_texts 以优先返回最终结论
+                        post_tool_texts.clear();
+                        turn_done = false;
+                    }
+                } else if saw_marker {
+                    // 新的真实用户输入开始新一轮
+                    all_turn_texts.clear();
+                    post_tool_texts.clear();
+                    turn_done = false;
+                    turn_id = None;
+                    saw_any_record = true;
+                }
+            }
+            "assistant" if saw_marker => {
+                saw_any_record = true;
+                if let Some(content) = v
+                    .get("message")
+                    .and_then(|m| m.get("content"))
+                    .or_else(|| v.get("content"))
+                {
+                    let (texts, _) = extract_claude_content_texts(content);
+                    for t in texts {
+                        if all_turn_texts.last() != Some(&t) {
+                            all_turn_texts.push(t.clone());
+                        }
+                        if post_tool_texts.last() != Some(&t) {
+                            post_tool_texts.push(t);
+                        }
+                    }
+                }
+                let sr = v.get("stop_reason").and_then(|s| s.as_str()).or_else(|| {
+                    v.get("message")
+                        .and_then(|m| m.get("stop_reason"))
+                        .and_then(|s| s.as_str())
+                });
+                match sr {
+                    Some("end_turn") => {
+                        turn_done = true;
+                        turn_id = v.get("uuid").and_then(|u| u.as_str()).map(str::to_owned);
+                    }
+                    Some("tool_use") => {
+                        turn_done = false;
+                        post_tool_texts.clear();
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !saw_any_record && after_marker.is_none() {
+        return None;
+    }
+    let chosen = if !post_tool_texts.is_empty() {
+        post_tool_texts.join("\n\n")
+    } else {
+        all_turn_texts.join("\n\n")
+    };
+    Some(crate::TranscriptReply {
+        text: chosen,
+        turn_done,
+        turn_id,
+        saw_marker: if after_marker.is_some() {
+            saw_marker
+        } else {
+            true
+        },
+    })
+}
+
 /// 启动 watcher; 立即推一次初值, 之后变更触发重算.
 ///
 /// 选用无界 channel: 生产端速率受下方 200ms debounce 锁死在约 5 条/秒上界, 单条消息小,
@@ -1117,5 +1342,51 @@ mod tests {
             parse_last_assistant(&large).expect("tail scan should find last assistant");
         assert_eq!(parsed_big.session_id.as_deref(), Some("s-tail"));
         assert_eq!(parsed_big.context_tokens, 777);
+    }
+
+    #[test]
+    fn read_reply_for_cwd_extracts_post_tool_text_and_respects_after_marker() {
+        let root = tempfile::tempdir().unwrap();
+        let proj = root.path().join(cwd_to_project_dir("/Users/demo/api"));
+        std::fs::create_dir_all(&proj).unwrap();
+        let jsonl = concat!(
+            // Turn 1 (旧轮次已完成): 不应被带 vt#m2 的排队请求误读成自己的回复
+            r#"{"type":"user","message":{"role":"user","content":"old question"}}"#,
+            "\n",
+            r#"{"type":"assistant","uuid":"u-old","message":{"stop_reason":"end_turn","content":[{"type":"text","text":"old turn answer"}]}}"#,
+            "\n",
+            // Turn 2 (带跨任务标记 vt#m2): 先调一次工具, 再给出最终回复
+            r#"{"type":"user","message":{"role":"user","content":"[From VibeTerm task \"web\" (#1) [vt#m2]]: check 422"}}"#,
+            "\n",
+            r#"{"type":"assistant","uuid":"u-mid","message":{"stop_reason":"tool_use","content":[{"type":"text","text":"Let me inspect orders.rs"},{"type":"tool_use","id":"t1","name":"Read"}]}}"#,
+            "\n",
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"field amount required"}]}}"#,
+            "\n",
+            r#"{"type":"assistant","uuid":"u-final","message":{"stop_reason":"end_turn","content":[{"type":"text","text":"422 is caused by missing `amount_cents` integer field."}]}}"#,
+            "\n",
+        );
+        std::fs::write(proj.join("s1.jsonl"), jsonl).unwrap();
+
+        // 未出现的 marker -> saw_marker=false, 绝不返回 Turn 1/2 的旧答案
+        let pending = read_reply_for_cwd_in(
+            root.path(),
+            "/Users/demo/api",
+            Some("s1"),
+            Some("vt#notyet"),
+        )
+        .expect("should return status struct");
+        assert!(!pending.saw_marker);
+        assert!(!pending.turn_done);
+
+        // 命中 vt#m2 -> 跳过中间 tool 过渡语, 精确返回最终 end_turn 结论
+        let hit = read_reply_for_cwd_in(root.path(), "/Users/demo/api", Some("s1"), Some("vt#m2"))
+            .expect("should match vt#m2");
+        assert!(hit.saw_marker);
+        assert!(hit.turn_done);
+        assert_eq!(hit.turn_id.as_deref(), Some("u-final"));
+        assert_eq!(
+            hit.text,
+            "422 is caused by missing `amount_cents` integer field."
+        );
     }
 }

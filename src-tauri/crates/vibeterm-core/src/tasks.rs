@@ -246,6 +246,17 @@ impl TaskRegistry {
         cwd: Option<String>,
         worktree: Option<WorktreeRef>,
     ) -> Result<TaskId, TaskError> {
+        self.create_at(name, cwd, worktree, false)
+    }
+
+    /// 创建新任务;`prepend == true` 时插入列表顶部(索引 0),`false` 时追加至列表尾部。
+    pub fn create_at(
+        &self,
+        name: String,
+        cwd: Option<String>,
+        worktree: Option<WorktreeRef>,
+        prepend: bool,
+    ) -> Result<TaskId, TaskError> {
         let mut inner = self.lock()?;
         let mut id = inner.next_id;
         while inner.tasks.contains_key(&id) {
@@ -275,7 +286,11 @@ impl TaskRegistry {
                 agent_session_pins: HashMap::new(),
             },
         );
-        inner.order.push(id);
+        if prepend {
+            inner.order.insert(0, id);
+        } else {
+            inner.order.push(id);
+        }
         if inner.active_main.is_none() {
             inner.active_main = Some(id);
         }
@@ -465,6 +480,15 @@ impl TaskRegistry {
             .tasks
             .get(&task_id)
             .is_some_and(|t| t.terminal_ids.contains(&term_id)))
+    }
+
+    /// 反查拥有 `term_id` 的任务 ID(不存在或已解绑返回 `Ok(None)`)。
+    pub fn task_for_terminal(&self, term_id: TerminalId) -> Result<Option<TaskId>, TaskError> {
+        let inner = self.lock()?;
+        Ok(inner
+            .tasks
+            .iter()
+            .find_map(|(&id, t)| t.terminal_ids.contains(&term_id).then_some(id)))
     }
 
     pub fn active_main(&self) -> Option<TaskId> {

@@ -301,31 +301,8 @@ impl RolloutAccum {
             .unwrap_or(0);
 
         // burn rate: 最近 N=10 条 token_count 事件的 turn_tokens / 跨度分钟(下限 1000ms)
-        let n = self.token_events.len().min(10);
-        let slice = &self.token_events[self.token_events.len() - n..];
-        let (tokens_per_min_recent, burn_level) = if n >= 2 {
-            let first_ts = slice.first().map(|(t, _)| *t).unwrap_or(0);
-            let last_ts = slice.last().map(|(t, _)| *t).unwrap_or(0);
-            let span_min = ((last_ts - first_ts).max(1_000) as f64) / 60_000.0;
-            let sum: u64 = slice
-                .iter()
-                .fold(0u64, |acc, (_, t)| acc.saturating_add(*t));
-            let rate = if span_min > 0.0 {
-                sum as f64 / span_min
-            } else {
-                0.0
-            };
-            let level = if rate < 2000.0 {
-                "normal"
-            } else if rate < 5000.0 {
-                "moderate"
-            } else {
-                "high"
-            };
-            (rate, level.to_string())
-        } else {
-            (0.0, "normal".to_string())
-        };
+        let (tokens_per_min_recent, burn_level) =
+            crate::compute_recent_burn_rate(&self.token_events);
 
         let context_used_pct =
             compute_codex_context_used_pct(self.context_tokens, self.context_window);
@@ -496,51 +473,9 @@ fn rollout_cwd(path: &Path) -> Option<String> {
     None
 }
 
-fn normalize_cwd_str(p: &str) -> String {
-    let trimmed = p.trim();
-    let owned: String;
-    let mut s = if trimmed.len() >= 8 && trimmed.as_bytes()[..8].eq_ignore_ascii_case(br"\\?\UNC\")
-    {
-        owned = format!(r"\\{}", &trimmed[8..]);
-        owned.as_str()
-    } else if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
-        rest
-    } else {
-        trimmed
-    };
-    while s.len() > 1 && (s.ends_with('/') || s.ends_with('\\')) {
-        if s.len() == 3 && s.as_bytes()[1] == b':' {
-            break;
-        }
-        s = &s[..s.len() - 1];
-    }
-    #[cfg(windows)]
-    {
-        s.replace('/', "\\").to_ascii_lowercase()
-    }
-    #[cfg(not(windows))]
-    {
-        s.to_string()
-    }
-}
-
-fn cwds_match(a: &str, b: &str) -> bool {
-    let na = normalize_cwd_str(a);
-    let nb = normalize_cwd_str(b);
-    if na.is_empty() || nb.is_empty() {
-        return false;
-    }
-    if na == nb {
-        return true;
-    }
-    if crate::is_unc_or_device_path(a) || crate::is_unc_or_device_path(b) {
-        return false;
-    }
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(ca), Ok(cb)) => ca == cb,
-        _ => false,
-    }
-}
+use crate::cwds_match;
+#[cfg(test)]
+use crate::normalize_cwd_str;
 
 /// 按 cwd 查 Codex session — 扫近 3 天 rollout, 找首行 session_meta.cwd 匹配的 mtime 最新.
 pub fn read_for_cwd(cwd: &str) -> Option<CodexSnapshot> {
@@ -561,6 +496,205 @@ fn read_for_cwd_in(root: &Path, cwd: &str) -> Option<CodexSnapshot> {
                 .is_some_and(|c| cwds_match(c, cwd))
         })
         .find_map(|(p, _)| build_snapshot(&p))
+}
+
+/// 读取指定 `cwd` 匹配的 Codex 会话最新一轮纯净 assistant 回复。
+/// 若传入 `after_marker`,仅统计携带该标记的用户消息之后的回复与 `task_complete` 完成态。
+pub fn read_reply_for_cwd(cwd: &str, after_marker: Option<&str>) -> Option<crate::TranscriptReply> {
+    let root = sessions_root()?;
+    if !root.exists() {
+        return None;
+    }
+    read_reply_for_cwd_in(&root, cwd, after_marker)
+}
+
+pub(crate) fn read_reply_for_cwd_in(
+    root: &Path,
+    cwd: &str,
+    after_marker: Option<&str>,
+) -> Option<crate::TranscriptReply> {
+    recent_rollouts(root)
+        .into_iter()
+        .filter(|(p, _)| {
+            rollout_cwd(p)
+                .as_deref()
+                .is_some_and(|c| cwds_match(c, cwd))
+        })
+        .find_map(|(p, _)| parse_codex_reply(&p, after_marker))
+}
+
+fn extract_codex_item_text(payload: &serde_json::Value) -> Option<String> {
+    if let Some(arr) = payload.get("content").and_then(|c| c.as_array()) {
+        let mut parts = Vec::new();
+        for item in arr {
+            let kind = item.get("type").and_then(|t| t.as_str()).unwrap_or("");
+            if matches!(kind, "output_text" | "text" | "input_text") {
+                if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+                    let trimmed = t.trim();
+                    if !trimmed.is_empty() {
+                        parts.push(trimmed.to_string());
+                    }
+                }
+            }
+        }
+        if !parts.is_empty() {
+            return Some(parts.join("\n\n"));
+        }
+    }
+    payload
+        .get("message")
+        .or_else(|| payload.get("text"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn parse_codex_reply(path: &Path, after_marker: Option<&str>) -> Option<crate::TranscriptReply> {
+    let (mut file, len) = crate::open_regular_readonly(path, u64::MAX)?;
+    let offset = if len <= ROLLOUT_MAX_BYTES {
+        0
+    } else {
+        len.saturating_sub(ROLLOUT_TAIL_BYTES)
+    };
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::with_capacity(8192);
+    if offset > 0
+        && crate::read_bounded_line(&mut reader, &mut buf, crate::MAX_LINE_BYTES)
+            .ok()??
+            .0
+            == 0
+    {
+        return None;
+    }
+
+    let mut saw_marker = after_marker.is_none();
+    let mut latest_text = String::new();
+    let mut seq: u64 = 0;
+    let mut last_complete: Option<(u64, Option<String>)> = None;
+    let mut last_started_seq: Option<u64> = None;
+    let mut saw_any = false;
+
+    while let Ok(Some((_, oversized))) =
+        crate::read_bounded_line(&mut reader, &mut buf, crate::MAX_LINE_BYTES)
+    {
+        if oversized {
+            continue;
+        }
+        let line = String::from_utf8_lossy(&buf);
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !trimmed.starts_with('{') {
+            continue;
+        }
+        let marker_hit = after_marker.is_some_and(|m| !m.is_empty() && trimmed.contains(m));
+        let Ok(parsed) = serde_json::from_str::<CodexLine>(trimmed) else {
+            continue;
+        };
+        seq += 1;
+
+        // 检查是否为用户输入事件(重置当前轮文本;若携带 marker 则解锁 saw_marker)
+        let is_user_turn = (parsed.line_type == "event_msg"
+            && parsed.payload.get("type").and_then(|v| v.as_str()) == Some("user_message"))
+            || (parsed.line_type == "response_item"
+                && parsed.payload.get("role").and_then(|v| v.as_str()) == Some("user"));
+        if marker_hit && is_user_turn {
+            saw_marker = true;
+            latest_text.clear();
+            last_complete = None;
+            last_started_seq = Some(seq);
+            saw_any = true;
+            continue;
+        }
+        if is_user_turn && saw_marker {
+            latest_text.clear();
+            last_complete = None;
+            last_started_seq = Some(seq);
+            saw_any = true;
+            continue;
+        }
+        if !saw_marker {
+            continue;
+        }
+
+        match parsed.line_type.as_str() {
+            "task_started" => {
+                last_started_seq = Some(seq);
+                saw_any = true;
+            }
+            "task_complete" => {
+                if let Some(msg) = parsed
+                    .payload
+                    .get("last_agent_message")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    latest_text = msg.to_owned();
+                }
+                last_complete = Some((seq, parsed.timestamp));
+                saw_any = true;
+            }
+            "event_msg" => {
+                let sub = parsed.payload.get("type").and_then(|v| v.as_str());
+                match sub {
+                    Some("task_started") => {
+                        last_started_seq = Some(seq);
+                        saw_any = true;
+                    }
+                    Some("task_complete") => {
+                        if let Some(msg) = parsed
+                            .payload
+                            .get("last_agent_message")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            latest_text = msg.to_owned();
+                        }
+                        last_complete = Some((seq, parsed.timestamp));
+                        saw_any = true;
+                    }
+                    Some("agent_message") => {
+                        if let Some(msg) = extract_codex_item_text(&parsed.payload) {
+                            latest_text = msg;
+                        }
+                        saw_any = true;
+                    }
+                    _ => {}
+                }
+            }
+            "response_item"
+                if parsed.payload.get("role").and_then(|v| v.as_str()) == Some("assistant") =>
+            {
+                if let Some(msg) = extract_codex_item_text(&parsed.payload) {
+                    latest_text = msg;
+                }
+                saw_any = true;
+            }
+            _ => {}
+        }
+    }
+
+    if !saw_any && after_marker.is_none() {
+        return None;
+    }
+    let turn_done = match (&last_complete, last_started_seq) {
+        (Some((c_seq, _)), Some(s_seq)) => *c_seq > s_seq,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    let turn_id = last_complete.and_then(|(_, ts)| ts);
+    Some(crate::TranscriptReply {
+        text: latest_text,
+        turn_done,
+        turn_id,
+        saw_marker: if after_marker.is_some() {
+            saw_marker
+        } else {
+            true
+        },
+    })
 }
 
 /// 选用无界 channel: 生产端速率受下方 200ms debounce 锁死在约 5 条/秒上界, 单条消息小,
@@ -935,5 +1069,40 @@ not json
             assert!(unc_like.starts_with("//"));
             assert!(!cwds_match(&unc_like, real));
         }
+    }
+
+    #[test]
+    fn read_reply_for_cwd_extracts_codex_reply_and_respects_after_marker() {
+        let root = tempfile::tempdir().unwrap();
+        let day = root.path().join("2026").join("12").join("31");
+        std::fs::create_dir_all(&day).unwrap();
+        let jsonl = concat!(
+            r#"{"timestamp":"2026-12-31T10:00:00Z","type":"session_meta","payload":{"id":"cx-1","cwd":"/Users/demo/backend"}}"#,
+            "\n",
+            r#"{"timestamp":"2026-12-31T10:01:00Z","type":"event_msg","payload":{"type":"user_message","message":"initial task"}}"#,
+            "\n",
+            r#"{"timestamp":"2026-12-31T10:01:10Z","type":"event_msg","payload":{"type":"task_complete","last_agent_message":"initial done"}}"#,
+            "\n",
+            r#"{"timestamp":"2026-12-31T10:02:00Z","type":"event_msg","payload":{"type":"user_message","message":"[From VibeTerm task \"frontend\" [vt#99aa]]: why 422?"}}"#,
+            "\n",
+            r#"{"timestamp":"2026-12-31T10:02:01Z","type":"event_msg","payload":{"type":"task_started"}}"#,
+            "\n",
+            r#"{"timestamp":"2026-12-31T10:02:09Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Pass `currency: \"USD\"` in request body."}]}}"#,
+            "\n",
+            r#"{"timestamp":"2026-12-31T10:02:10Z","type":"event_msg","payload":{"type":"task_complete"}}"#,
+            "\n",
+        );
+        std::fs::write(day.join("rollout-1.jsonl"), jsonl).unwrap();
+
+        let miss = read_reply_for_cwd_in(root.path(), "/Users/demo/backend", Some("vt#missing"))
+            .expect("should return reply state");
+        assert!(!miss.saw_marker);
+        assert!(!miss.turn_done);
+
+        let hit = read_reply_for_cwd_in(root.path(), "/Users/demo/backend", Some("vt#99aa"))
+            .expect("should find vt#99aa");
+        assert!(hit.saw_marker);
+        assert!(hit.turn_done);
+        assert_eq!(hit.text, "Pass `currency: \"USD\"` in request body.");
     }
 }

@@ -71,6 +71,28 @@ pub(crate) fn start_background_tasks(app: &tauri::AppHandle) {
         }
     });
 
+    // Agent watch v4: Antigravity (`agy`) session 监听
+    let app_for_agy = app.clone();
+    let (agy_tx, mut agy_rx) =
+        tokio::sync::mpsc::unbounded_channel::<Option<vibeterm_agent_watch::AgySession>>();
+    vibeterm_agent_watch::agy::spawn_watcher(agy_tx);
+    tauri::async_runtime::spawn(async move {
+        while let Some(sess) = agy_rx.recv().await {
+            let _ = app_for_agy.emit("agy_session_changed", &sess);
+        }
+    });
+
+    // Agent watch v5: xAI Grok (`grok`) session 监听
+    let app_for_grok = app.clone();
+    let (grok_tx, mut grok_rx) =
+        tokio::sync::mpsc::unbounded_channel::<Option<vibeterm_agent_watch::GrokSession>>();
+    vibeterm_agent_watch::grok::spawn_watcher(grok_tx);
+    tauri::async_runtime::spawn(async move {
+        while let Some(sess) = grok_rx.recv().await {
+            let _ = app_for_grok.emit("grok_session_changed", &sess);
+        }
+    });
+
     // agent 进程识别轮询(每 3s)
     //   每轮拉一次全进程表(一次 ps),对每个 task 的 terminals 的 shell pid 做后代识别。
     //   有变化 emit tasks_changed。

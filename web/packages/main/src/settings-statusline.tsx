@@ -35,6 +35,8 @@ import type {
   ClaudeSession,
   UsageCache,
   CodexSnapshot,
+  AgySession,
+  GrokSession,
   WorktreeStatus,
   ProfileConfig,
   StatusLineFile,
@@ -67,6 +69,8 @@ const CATEGORY_LABEL: Record<WidgetMeta["category"], string> = {
   git: "Git",
   claude: "Claude",
   codex: "Codex",
+  agy: "Antigravity",
+  grok: "Grok",
   layout: "Layout",
 };
 
@@ -75,6 +79,8 @@ const CATEGORY_COLOR: Record<WidgetMeta["category"], string> = {
   git: "#f5a623",
   claude: "#d97757",
   codex: "#10a37f",
+  agy: "#4285f4",
+  grok: "#38bdf8",
   layout: "var(--color-text-2)",
 };
 
@@ -155,6 +161,31 @@ const mockCodex = (): CodexSnapshot => {
     effort: "xhigh",
   };
 };
+const mockAgy = (): AgySession => ({
+  session_id: "preview",
+  cwd: "/Users/example/dev",
+  model: "gemini-4-neon",
+  effort: "xhigh",
+  context_tokens: 184000,
+  context_window: 1_048_576,
+  context_used_pct: 17.5,
+  tokens_per_min_recent: 1650,
+  burn_rate_level: "normal",
+  turn_done: false,
+  last_turn_id: null,
+});
+const mockGrok = (): GrokSession => ({
+  session_id: "preview",
+  cwd: "/Users/example/dev",
+  model: "grok-4.5",
+  effort: "high",
+  context_tokens: 35840,
+  context_window: 256_000,
+  context_used_pct: 14,
+  turn_count: 4,
+  turn_done: false,
+  last_turn_id: null,
+});
 
 type MockCtx = Parameters<(typeof WIDGETS)[string]>[1];
 
@@ -200,6 +231,8 @@ function mockCtxFor(profileKey: string): MockCtx {
       claudeUsage: mockClaudeUsage,
       claudeBlock: mockClaudeBlock,
       codexSnap: () => null,
+      agySession: () => null,
+      grokSession: () => null,
       task: baseTask,
     };
   }
@@ -216,6 +249,44 @@ function mockCtxFor(profileKey: string): MockCtx {
       claudeUsage: () => null,
       claudeBlock: () => null,
       codexSnap: mockCodex,
+      agySession: () => null,
+      grokSession: () => null,
+      task: baseTask,
+    };
+  }
+  if (profileKey === "agy") {
+    return {
+      cwd: baseCwd,
+      git: baseGit,
+      gitStashCount: baseStash,
+      claudeTokensToday: baseTokensToday,
+      claudePlan: basePlan,
+      prStatus: basePr,
+      agentKind: () => "agy",
+      claudeSession: () => null,
+      claudeUsage: () => null,
+      claudeBlock: () => null,
+      codexSnap: () => null,
+      agySession: mockAgy,
+      grokSession: () => null,
+      task: baseTask,
+    };
+  }
+  if (profileKey === "grok") {
+    return {
+      cwd: baseCwd,
+      git: baseGit,
+      gitStashCount: baseStash,
+      claudeTokensToday: baseTokensToday,
+      claudePlan: basePlan,
+      prStatus: basePr,
+      agentKind: () => "grok",
+      claudeSession: () => null,
+      claudeUsage: () => null,
+      claudeBlock: () => null,
+      codexSnap: () => null,
+      agySession: () => null,
+      grokSession: mockGrok,
       task: baseTask,
     };
   }
@@ -231,6 +302,8 @@ function mockCtxFor(profileKey: string): MockCtx {
     claudeUsage: () => null,
     claudeBlock: () => null,
     codexSnap: () => null,
+    agySession: () => null,
+    grokSession: () => null,
     task: baseTask,
   };
 }
@@ -241,7 +314,7 @@ export interface StatuslineTabProps {
   activeTerminalId: number | null;
 }
 
-const PROFILE_ORDER_HINT = ["default", "claude", "codex"];
+const PROFILE_ORDER_HINT = ["default", "claude", "codex", "agy", "grok"];
 
 // 每条状态栏 item 的稳定客户端唯一 ID,保证增删/重排/多个重复 separator 不会错位
 interface KeyedStatusItem {
@@ -439,7 +512,7 @@ export const StatuslineTab: Component<StatuslineTabProps> = (props) => {
     setConfirmResetOpen(false);
     try {
       await ipc.saveStatusLineConfig({
-        schema_version: 2,
+        schema_version: 3,
         use_theme_colors: true,
         profiles: {
           default: {
@@ -477,6 +550,29 @@ export const StatuslineTab: Component<StatuslineTabProps> = (props) => {
               "codex-ctx",
               "codex-5h",
               "codex-7d",
+            ],
+          },
+          agy: {
+            display_name: "Antigravity",
+            items: [
+              "current-dir",
+              "git-branch",
+              "separator",
+              "agy-model",
+              "agy-effort",
+              "agy-ctx",
+              "agy-burn-rate",
+            ],
+          },
+          grok: {
+            display_name: "Grok",
+            items: [
+              "current-dir",
+              "git-branch",
+              "separator",
+              "grok-model",
+              "grok-effort",
+              "grok-ctx",
             ],
           },
         },

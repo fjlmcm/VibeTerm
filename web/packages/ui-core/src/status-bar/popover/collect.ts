@@ -193,3 +193,56 @@ export function collectCodexData(ctx: RenderContext): AgentPanelData {
     cache1hUntilMs: null,
   };
 }
+
+/// Antigravity (`agy`) → AgentPanelData.
+export function collectAgyData(ctx: RenderContext): AgentPanelData {
+  const s = ctx.agySession?.() ?? null;
+  return {
+    hasSession: s != null,
+    model: s?.model ?? null,
+    provider: "google-antigravity",
+    plan: null,
+    effort: s?.effort ?? null,
+    sessionId: s?.session_id ?? null,
+    contextTokens: s?.context_tokens ?? null,
+    contextWindow: s?.context_window ?? null,
+    contextUsedPct: s?.context_used_pct ?? null,
+    cliVersion: null,
+    quotas: [],
+    extraCredits: null,
+    tokensUsed: null,
+    burnRate:
+      s && s.tokens_per_min_recent > 0
+        ? { rate: s.tokens_per_min_recent, level: s.burn_rate_level }
+        : null,
+    elapsed: null,
+    tokens24h: null,
+    cache5mUntilMs: null,
+    cache1hUntilMs: null,
+  };
+}
+
+/// xAI Grok (`grok`) → AgentPanelData.
+export function collectGrokData(ctx: RenderContext): AgentPanelData {
+  const s = ctx.grokSession?.() ?? null;
+  return {
+    hasSession: s != null,
+    model: s?.model ?? null,
+    provider: "xai",
+    plan: null,
+    effort: s?.effort ?? null,
+    sessionId: s?.session_id ?? null,
+    contextTokens: s?.context_tokens ?? null,
+    contextWindow: s?.context_window ?? null,
+    contextUsedPct: s?.context_used_pct ?? null,
+    cliVersion: null,
+    quotas: [],
+    extraCredits: null,
+    tokensUsed: null,
+    burnRate: null,
+    elapsed: null,
+    tokens24h: null,
+    cache5mUntilMs: null,
+    cache1hUntilMs: null,
+  };
+}

@@ -986,3 +986,15 @@ fn update_terminal_status_with_epoch_rejects_stale_updates() {
         Some(TaskStatus::Idle)
     );
 }
+
+#[test]
+fn create_at_supports_top_prepend_and_bottom_append() {
+    let _cfg = isolated_config();
+    let tasks = TaskRegistry::new();
+    let t1 = tasks.create_at("first".into(), None, None, false).unwrap();
+    let t2 = tasks.create_at("tail".into(), None, None, false).unwrap();
+    let t3 = tasks.create_at("top".into(), None, None, true).unwrap();
+
+    let ids: Vec<u32> = tasks.list().unwrap().into_iter().map(|d| d.id).collect();
+    assert_eq!(ids, vec![t3, t1, t2]);
+}

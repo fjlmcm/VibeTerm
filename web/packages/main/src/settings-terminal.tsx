@@ -8,6 +8,7 @@
 
 import { For, createSignal, onMount, type Component, type JSX } from "solid-js";
 import { RotateCcw } from "lucide-solid";
+import type { NewTaskPosition } from "@vibeterm/ipc-types";
 import {
   ipc,
   t,
@@ -62,21 +63,36 @@ const EDITOR_OPTIONS: readonly ExternalEditor[] = [
   "system",
 ];
 const DEFAULT_FONT_SIZE = 13;
+const NEW_TASK_POSITIONS: readonly NewTaskPosition[] = ["bottom", "top"];
 
 export const TerminalTab: Component = () => {
-  // shell 集成开关来自后端 config.toml(spawn 时读),非 localStorage
+  // shell 集成、跨任务 AI 桥接与新建任务插入位置来自后端 config.toml,非 localStorage
   const [shellIntegration, setShellIntegrationSig] = createSignal(true);
+  const [agentBridge, setAgentBridgeSig] = createSignal(true);
+  const [newTaskPosition, setNewTaskPositionSig] = createSignal<NewTaskPosition>("bottom");
   onMount(async () => {
     try {
       const cfg = await ipc.getConfig();
       setShellIntegrationSig(cfg.shell_integration);
+      setAgentBridgeSig(cfg.agent_bridge ?? true);
+      setNewTaskPositionSig(cfg.new_task_position ?? "bottom");
     } catch {
-      /* 取不到就保持默认 true */
+      /* 取不到就保持默认 */
     }
   });
   const toggleShellIntegration = (v: boolean) => {
     setShellIntegrationSig(v);
     ipc.setShellIntegration(v).catch((e) => console.warn("[settings] setShellIntegration failed", e));
+  };
+  const toggleAgentBridge = (v: boolean) => {
+    setAgentBridgeSig(v);
+    ipc.setAgentBridge(v).catch((e) => console.warn("[settings] setAgentBridge failed", e));
+  };
+  const changeNewTaskPosition = (pos: NewTaskPosition) => {
+    setNewTaskPositionSig(pos);
+    ipc
+      .setNewTaskPosition(pos)
+      .catch((e) => console.warn("[settings] setNewTaskPosition failed", e));
   };
 
   return (
@@ -248,6 +264,22 @@ export const TerminalTab: Component = () => {
           </select>
         </Field>
 
+        <Field
+          label={t("settings.terminal.new_task_position")}
+          hint={t("settings.terminal.new_task_position_hint")}
+        >
+          <select
+            data-testid="select-new-task-position"
+            value={newTaskPosition()}
+            onChange={(e) => changeNewTaskPosition(e.currentTarget.value as NewTaskPosition)}
+            style={{ ...inputStyle(), width: "220px", cursor: "pointer" }}
+          >
+            <For each={NEW_TASK_POSITIONS}>
+              {(pos) => <option value={pos}>{t(`settings.terminal.new_task_pos.${pos}`)}</option>}
+            </For>
+          </select>
+        </Field>
+
         <label style={{ display: "flex", "align-items": "center", gap: "8px", cursor: "pointer", "font-size": "12px" }}>
           <input
             type="checkbox"
@@ -305,6 +337,19 @@ export const TerminalTab: Component = () => {
         </label>
         <div style={{ "font-size": "11px", color: "var(--color-text-2)", "line-height": "1.5", "padding-left": "24px" }}>
           {t("settings.terminal.shell_integration_hint")}
+        </div>
+
+        <label style={{ display: "flex", "align-items": "center", gap: "8px", cursor: "pointer", "font-size": "12px", "margin-top": "4px" }}>
+          <input
+            type="checkbox"
+            data-testid="toggle-agent-bridge"
+            checked={agentBridge()}
+            onChange={(e) => toggleAgentBridge(e.currentTarget.checked)}
+          />
+          {t("settings.terminal.agent_bridge")}
+        </label>
+        <div style={{ "font-size": "11px", color: "var(--color-text-2)", "line-height": "1.5", "padding-left": "24px" }}>
+          {t("settings.terminal.agent_bridge_hint")}
         </div>
       </section>
     </div>

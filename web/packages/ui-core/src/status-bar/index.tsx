@@ -22,10 +22,16 @@ import {
   onClaudeUsageChanged,
   onClaudeSessionChanged,
   onCodexSessionChanged,
+  onAgySessionChanged,
+  onGrokSessionChanged,
   getClaudeSession,
   getCodexSession,
+  getAgySession,
+  getGrokSession,
   getClaudeSessionByCwd,
   getCodexSessionByCwd,
+  getAgySessionByCwd,
+  getGrokSessionByCwd,
   getClaudeBlockByCwd,
   getCodexBlockByCwd,
   getClaudeTokensToday,
@@ -43,6 +49,8 @@ import type {
   UsageCache,
   ClaudeSession,
   CodexSnapshot,
+  AgySession,
+  GrokSession,
   WorktreeStatus,
   TaskDto,
   TerminalId,
@@ -64,7 +72,7 @@ export interface StatusBarProps {
 /// `display_name` 走 `t()` 保证 EN/JA 用户不会看到中文.
 function defaultConfig(): StatusLineFile {
   return {
-    schema_version: 2,
+    schema_version: 3,
     use_theme_colors: true,
     profiles: {
       default: {
@@ -104,6 +112,29 @@ function defaultConfig(): StatusLineFile {
           "codex-7d",
         ],
       },
+      agy: {
+        display_name: "Antigravity",
+        items: [
+          "current-dir",
+          "git-branch",
+          "separator",
+          "agy-model",
+          "agy-effort",
+          "agy-ctx",
+          "agy-burn-rate",
+        ],
+      },
+      grok: {
+        display_name: "Grok",
+        items: [
+          "current-dir",
+          "git-branch",
+          "separator",
+          "grok-model",
+          "grok-effort",
+          "grok-ctx",
+        ],
+      },
     },
   };
 }
@@ -120,6 +151,8 @@ export const StatusBar: Component<StatusBarProps> = (props) => {
   const [block, setBlock] = createSignal<ActiveBlock | null>(null);
   const [codex, setCodex] = createSignal<CodexSnapshot | null>(null);
   const [codexBlock, setCodexBlock] = createSignal<ActiveBlock | null>(null);
+  const [agy, setAgy] = createSignal<AgySession | null>(null);
+  const [grok, setGrok] = createSignal<GrokSession | null>(null);
   const [cwd, setCwd] = createSignal<string | null>(null);
   const [git, setGit] = createSignal<WorktreeStatus | null>(null);
   const [stash, setStash] = createSignal<number>(0);
@@ -133,6 +166,8 @@ export const StatusBar: Component<StatusBarProps> = (props) => {
   let unUsage: (() => void) | null = null;
   let unClaude: (() => void) | null = null;
   let unCodex: (() => void) | null = null;
+  let unAgy: (() => void) | null = null;
+  let unGrok: (() => void) | null = null;
   let unConfig: (() => void) | null = null;
   let pollTimer: number | null = null;
   let slowTimer: number | null = null;
@@ -181,6 +216,8 @@ export const StatusBar: Component<StatusBarProps> = (props) => {
       setBlock(blk);
       setCodex(null);
       setCodexBlock(null);
+      setAgy(null);
+      setGrok(null);
     } else if (kind === "codex") {
       const s = c
         ? ((await getCodexSessionByCwd(c)) ?? (await getCodexSession()))
@@ -191,11 +228,37 @@ export const StatusBar: Component<StatusBarProps> = (props) => {
       setCodexBlock(blk);
       setSession(null);
       setBlock(null);
+      setAgy(null);
+      setGrok(null);
+    } else if (kind === "agy") {
+      const s = c
+        ? ((await getAgySessionByCwd(c)) ?? (await getAgySession()))
+        : await getAgySession();
+      if (gen !== currentGen) return;
+      setAgy(s);
+      setSession(null);
+      setBlock(null);
+      setCodex(null);
+      setCodexBlock(null);
+      setGrok(null);
+    } else if (kind === "grok") {
+      const s = c
+        ? ((await getGrokSessionByCwd(c)) ?? (await getGrokSession()))
+        : await getGrokSession();
+      if (gen !== currentGen) return;
+      setGrok(s);
+      setSession(null);
+      setBlock(null);
+      setCodex(null);
+      setCodexBlock(null);
+      setAgy(null);
     } else {
       setSession(null);
       setBlock(null);
       setCodex(null);
       setCodexBlock(null);
+      setAgy(null);
+      setGrok(null);
     }
   };
 
@@ -303,6 +366,8 @@ export const StatusBar: Component<StatusBarProps> = (props) => {
       setBlock(null);
       setCodex(null);
       setCodexBlock(null);
+      setAgy(null);
+      setGrok(null);
       setAgentKind(null);
       return;
     }
@@ -364,6 +429,26 @@ export const StatusBar: Component<StatusBarProps> = (props) => {
       }
       unCodex = u3;
 
+      const uAgy = await onAgySessionChanged(() => {
+        const tid = props.activeTerminalId;
+        if (tid != null && agentKind() === "agy") void refreshSession(currentGen, cwd());
+      });
+      if (disposed) {
+        uAgy();
+        return;
+      }
+      unAgy = uAgy;
+
+      const uGrok = await onGrokSessionChanged(() => {
+        const tid = props.activeTerminalId;
+        if (tid != null && agentKind() === "grok") void refreshSession(currentGen, cwd());
+      });
+      if (disposed) {
+        uGrok();
+        return;
+      }
+      unGrok = uGrok;
+
       const u4 = await onStatusLineConfigChanged(async () => {
         try {
           const cfg = await getStatusLineConfig();
@@ -398,6 +483,10 @@ export const StatusBar: Component<StatusBarProps> = (props) => {
     unClaude = null;
     unCodex?.();
     unCodex = null;
+    unAgy?.();
+    unAgy = null;
+    unGrok?.();
+    unGrok = null;
     unConfig?.();
     unConfig = null;
     if (pollTimer !== null) window.clearInterval(pollTimer);
@@ -418,6 +507,8 @@ export const StatusBar: Component<StatusBarProps> = (props) => {
     claudeBlock: block,
     codexSnap: codex,
     codexBlock,
+    agySession: agy,
+    grokSession: grok,
     task: () => props.activeTask ?? null,
   };
 

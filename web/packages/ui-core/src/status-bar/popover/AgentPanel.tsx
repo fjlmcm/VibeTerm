@@ -18,6 +18,8 @@ import {
   type AgentPanelData,
   collectClaudeData,
   collectCodexData,
+  collectAgyData,
+  collectGrokData,
 } from "./collect";
 
 const AgentPanel: Component<{ data: AgentPanelData }> = (props) => {
@@ -49,7 +51,21 @@ const AgentPanel: Component<{ data: AgentPanelData }> = (props) => {
         <Show when={d().sessionId}>
           <Row label={t("statusbar.popover.session")} value={d().sessionId!} mono />
         </Show>
-        <Show when={d().contextTokens != null && d().contextWindow != null && d().contextWindow! > 0}>
+        <Show
+          when={d().contextTokens != null && d().contextWindow != null && d().contextWindow! > 0}
+          fallback={
+            <Show when={d().contextUsedPct != null}>
+              <Row
+                label={t("statusbar.popover.context_full")}
+                value={`${Math.round(d().contextUsedPct!)}%${
+                  d().contextWindow != null && d().contextWindow! > 0
+                    ? ` / ${formatTokens(d().contextWindow!)}`
+                    : ""
+                }`}
+              />
+            </Show>
+          }
+        >
           <Row
             label={t("statusbar.popover.context_full")}
             value={`${formatTokens(d().contextTokens!)} / ${formatTokens(d().contextWindow!)} (${Math.round(
@@ -151,4 +167,14 @@ export const ClaudePanel: Component<{ ctx: RenderContext }> = (props) => (
 /// Codex panel — 同上.
 export const CodexPanel: Component<{ ctx: RenderContext }> = (props) => (
   <AgentPanel data={collectCodexData(props.ctx)} />
+);
+
+/// Antigravity (`agy`) panel — 同上.
+export const AgyPanel: Component<{ ctx: RenderContext }> = (props) => (
+  <AgentPanel data={collectAgyData(props.ctx)} />
+);
+
+/// xAI Grok (`grok`) panel — 同上.
+export const GrokPanel: Component<{ ctx: RenderContext }> = (props) => (
+  <AgentPanel data={collectGrokData(props.ctx)} />
 );

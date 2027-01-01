@@ -1520,6 +1520,8 @@ export function Terminal(props: TerminalProps) {
           dragDropUnlisten = await getCurrentWebview().onDragDropEvent((event) => {
             if (event.payload.type !== "drop") return;
             if (disposed || !term || terminalId === null) return;
+            // 顶层打开了模态对话框(新建任务/设置/关闭确认等)时不向底层被遮挡终端粘贴路径
+            if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
             const paths = event.payload.paths ?? [];
             if (paths.length === 0) return;
             const r = hostEl.getBoundingClientRect();

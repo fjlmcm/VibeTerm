@@ -17,6 +17,14 @@ try {
     $global:OutputEncoding = $utf8NoBom
 } catch {}
 
+# Ensure VibeTerm built-in bridge CLI directory stays at the front of PATH even if $PROFILE overwrote $env:PATH.
+try {
+    if ($env:VIBETERM_BIN_DIR -and (Test-Path -LiteralPath $env:VIBETERM_BIN_DIR)) {
+        $parts = ($env:PATH -split ';') | Where-Object { $_ -and ($_.TrimEnd('\') -ne $env:VIBETERM_BIN_DIR.TrimEnd('\')) }
+        $env:PATH = (@($env:VIBETERM_BIN_DIR) + $parts) -join ';'
+    }
+} catch {}
+
 # Wrap existing prompt (preserving user $PROFILE / oh-my-posh / Starship customizations)
 # to emit OSC 133 (prompt/command boundaries), OSC 9;9, and OSC 7 (live FileSystem CWD).
 $global:__VibeTermOrigPrompt = $function:prompt

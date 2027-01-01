@@ -99,6 +99,14 @@ export const TipsTab: Component<TipsTabProps> = (props) => {
       titleKey: "tips.section.multitask",
       items: [
         {
+          id: "agent_bridge",
+          badge: () => "vibeterm list · vibeterm ask",
+          titleKey: "tips.card.agent_bridge.title",
+          descKey: "tips.card.agent_bridge.desc",
+          jumpTab: "terminal",
+          jumpLabelKey: "tips.jump.terminal",
+        },
+        {
           id: "attention_jump",
           badge: () =>
             `${liveChord("jump_attention_task", "Mod+Shift+U", "Ctrl+Shift+U")} · ${liveChord(

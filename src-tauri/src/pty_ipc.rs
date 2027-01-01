@@ -342,6 +342,66 @@ pub(crate) fn spawn_inner(
         "TERM_PROGRAM_VERSION",
         env!("CARGO_PKG_VERSION"),
     );
+
+    // 零侵入跨任务 AI 沟通路标(默认开,config.toml `agent_bridge` 可关):
+    // 平时 0 Prompt 注入、0 Token 占用;仅在用户让 AI 跨窗口沟通时由 AI 自探测环境变量发现 `vibeterm` CLI。
+    if crate::agent_bridge_enabled() {
+        if let Some(ref br) = state.bridge {
+            env_insert(
+                &mut merged,
+                "VIBETERM_BRIDGE_ADDR".into(),
+                br.addr().to_string(),
+            );
+            env_insert(
+                &mut merged,
+                "VIBETERM_BRIDGE_TOKEN".into(),
+                br.token().to_string(),
+            );
+            env_insert(
+                &mut merged,
+                "VIBETERM_AI_PROTOCOL".into(),
+                crate::BRIDGE_AI_PROTOCOL_ENV.into(),
+            );
+            env_insert(
+                &mut merged,
+                "VIBETERM_CLI_HINT".into(),
+                "See $VIBETERM_AI_PROTOCOL or run 'vibeterm --help' to list/communicate with other VibeTerm tasks by title".into(),
+            );
+            if let Some(tid) = task_id {
+                env_insert(&mut merged, "VIBETERM_TASK_ID".into(), tid.to_string());
+                if let Ok(Some(dto)) = state.tasks.task_dto(tid) {
+                    env_insert(&mut merged, "VIBETERM_TASK_NAME".into(), dto.name);
+                }
+            }
+            if let Some(sid) = slot_id {
+                env_insert(&mut merged, "VIBETERM_SLOT_ID".into(), sid.to_string());
+            }
+            if let Some(cli) = br.cli_path() {
+                env_insert(
+                    &mut merged,
+                    "VIBETERM_CLI".into(),
+                    cli.to_string_lossy().into_owned(),
+                );
+            }
+            if let Some(bin_dir) = br.bin_dir() {
+                let bin_str = bin_dir.to_string_lossy().into_owned();
+                env_insert(&mut merged, "VIBETERM_BIN_DIR".into(), bin_str.clone());
+                let sep = if cfg!(windows) { ";" } else { ":" };
+                let base_path = merged
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+                    .map(|(_, v)| v.clone())
+                    .or_else(|| std::env::var("PATH").ok())
+                    .unwrap_or_default();
+                let new_path = if base_path.is_empty() {
+                    bin_str
+                } else {
+                    format!("{bin_str}{sep}{base_path}")
+                };
+                env_insert(&mut merged, "PATH".into(), new_path);
+            }
+        }
+    }
     #[cfg(target_os = "windows")]
     {
         // Windows Python CLI(如 aider / pytest 等)在非 UTF-8 OEM 代码页下易触发编码异常或乱码。
@@ -795,6 +855,9 @@ pub(crate) async fn write_pty(
     // 标记"用户在动" — Stalled 检测要求 last_user_input > last_chunk_at,
     // 排除 agent 跑完任务停在 prompt 长期空闲被误判为卡住的场景.
     if !data.is_empty() {
+        if let Some(ref br) = state.bridge {
+            br.reset_rounds_for_terminal(&state.tasks, id);
+        }
         // 快照 Arc 后立即释放 detectors 外锁(与 status-tick 同模式):
         // 内锁可能被 PTY 读线程长持,持外锁等内锁会让所有 write_pty 堆积。
         let det = state
@@ -1331,10 +1394,12 @@ pub(crate) fn sanitize_cwd(raw: String) -> Option<String> {
     Some(raw)
 }
 
-fn osc_cwd_of(state: &AppState, terminal_id: TerminalId) -> Option<String> {
+fn osc_cwd_of_map(
+    status_detectors: &crate::bridge::DetectorMap,
+    terminal_id: TerminalId,
+) -> Option<String> {
     // 先 clone Arc 并立即释放 status_detectors 外锁,严禁持外锁等内锁。
-    let det = state
-        .status_detectors
+    let det = status_detectors
         .lock()
         .ok()
         .and_then(|m| m.get(&terminal_id).cloned())?;
@@ -1345,34 +1410,46 @@ fn osc_cwd_of(state: &AppState, terminal_id: TerminalId) -> Option<String> {
     sanitize_cwd(cwd)
 }
 
-/// 取某终端当前 cwd(per-terminal 完成检测用):
-///   - 非 Windows:优先内核权威 cwd(macOS lsof / Linux /proc),不可用时回退 OSC 7/633;
-///   - Windows:PowerShell 的 PEB cwd 停留在启动目录(`Set-Location` 不改 Win32 进程工作目录),
-///     故优先使用已经过本地主机与 UNC/NUL 校验的 OSC 7/9;9/633 cwd,缺失时再回退内核 cwd。
-pub(crate) fn terminal_cwd_for(state: &AppState, terminal_id: TerminalId) -> Option<String> {
+pub(crate) fn terminal_cwd_for_parts(
+    terminals: &vibeterm_core::TerminalRegistry,
+    _tasks: &TaskRegistry,
+    status_detectors: &crate::bridge::DetectorMap,
+    terminal_id: TerminalId,
+) -> Option<String> {
     #[cfg(target_os = "windows")]
     {
-        if let Some(cwd) = osc_cwd_of(state, terminal_id) {
+        if let Some(cwd) = osc_cwd_of_map(status_detectors, terminal_id) {
             return Some(cwd);
         }
-        state
-            .terminals
+        terminals
             .pid_of(terminal_id)
             .and_then(kernel_cwd_of)
             .and_then(sanitize_cwd)
     }
     #[cfg(not(target_os = "windows"))]
     {
-        if let Some(cwd) = state
-            .terminals
+        if let Some(cwd) = terminals
             .pid_of(terminal_id)
             .and_then(kernel_cwd_of)
             .and_then(sanitize_cwd)
         {
             return Some(cwd);
         }
-        osc_cwd_of(state, terminal_id)
+        osc_cwd_of_map(status_detectors, terminal_id)
     }
+}
+
+/// 取某终端当前 cwd(per-terminal 完成检测用):
+///   - 非 Windows:优先内核权威 cwd(macOS lsof / Linux /proc),不可用时回退 OSC 7/633;
+///   - Windows:PowerShell 的 PEB cwd 停留在启动目录(`Set-Location` 不改 Win32 进程工作目录),
+///     故优先使用已经过本地主机与 UNC/NUL 校验的 OSC 7/9;9/633 cwd,缺失时再回退内核 cwd。
+pub(crate) fn terminal_cwd_for(state: &AppState, terminal_id: TerminalId) -> Option<String> {
+    terminal_cwd_for_parts(
+        &state.terminals,
+        &state.tasks,
+        &state.status_detectors,
+        terminal_id,
+    )
 }
 
 /// 拿某个 terminal 当前 cwd:
@@ -1387,7 +1464,7 @@ pub(crate) async fn get_terminal_cwd(
 ) -> IpcResult<Option<String>> {
     require_terminal_access(&window, &state, terminal_id)?;
     #[cfg(target_os = "windows")]
-    if let Some(cwd) = osc_cwd_of(&state, terminal_id) {
+    if let Some(cwd) = osc_cwd_of_map(&state.status_detectors, terminal_id) {
         return Ok(Some(cwd));
     }
     if let Some(pid) = state.terminals.pid_of(terminal_id) {
@@ -1402,7 +1479,7 @@ pub(crate) async fn get_terminal_cwd(
     }
     #[cfg(not(target_os = "windows"))]
     {
-        Ok(osc_cwd_of(&state, terminal_id))
+        Ok(osc_cwd_of_map(&state.status_detectors, terminal_id))
     }
     #[cfg(target_os = "windows")]
     {

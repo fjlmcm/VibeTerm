@@ -89,6 +89,13 @@ add-zsh-hook preexec __vibeterm_preexec
 add-zsh-hook chpwd __vibeterm_chpwd
 __vibeterm_chpwd  # 首次 cwd 上报
 
+# 若启用了跨任务桥接(`VIBETERM_BIN_DIR`),确保内置 `vibeterm` CLI 目录始终留在 PATH 首位,
+# 防止 `/etc/zprofile` 的 `path_helper` 或用户 `.zshrc` 中硬编码 `export PATH=...` 覆盖掉它。
+if [[ -n "${VIBETERM_BIN_DIR:-}" && -d "$VIBETERM_BIN_DIR" ]]; then
+	path=("$VIBETERM_BIN_DIR" ${path:#$VIBETERM_BIN_DIR})
+	export PATH
+fi
+
 # 非 login shell:还原/unset ZDOTDIR 并清理临时变量;
 # login shell:保留 ZDOTDIR=$VIBETERM_ZDOTDIR 交给 .zlogin 完成最终收尾。
 if [[ "$options[login]" = off ]]; then

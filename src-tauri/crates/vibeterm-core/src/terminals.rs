@@ -217,6 +217,22 @@ impl TerminalRegistry {
         Ok(t.scrollback_snapshot())
     }
 
+    /// 读取 terminal 累计输出的字节总数(单调递增)。
+    pub fn total_bytes(&self, id: TerminalId) -> Result<u64, TerminalRegistryError> {
+        let t = self.get_terminal(id)?;
+        Ok(t.total_bytes())
+    }
+
+    /// 读取自 `since_total_bytes` 之后的新增输出字节与最新累计偏移。
+    pub fn scrollback_since(
+        &self,
+        id: TerminalId,
+        since_total_bytes: u64,
+    ) -> Result<(Vec<u8>, u64), TerminalRegistryError> {
+        let t = self.get_terminal(id)?;
+        Ok(t.scrollback_since(since_total_bytes))
+    }
+
     pub fn count(&self) -> usize {
         self.terminals.lock().map(|m| m.len()).unwrap_or(0)
     }

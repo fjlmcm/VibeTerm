@@ -20,6 +20,7 @@ use vibeterm_ipc::TaskLocation;
 
 mod agent_ipc;
 mod background;
+mod bridge;
 mod clipboard_files;
 mod config_ipc;
 mod git_ipc;
@@ -35,6 +36,7 @@ mod window_ipc;
 // pub(crate) glob 重导出各模块项:main.rs 原有调用点 / generate_handler! 列表零改动,
 // 跨模块的 `crate::xxx` 路径也经重导出继续成立。
 pub(crate) use agent_ipc::*;
+pub(crate) use bridge::*;
 pub(crate) use config_ipc::*;
 pub(crate) use git_ipc::*;
 pub(crate) use menu::*;
@@ -134,6 +136,12 @@ fn fix_locale_for_gui_launch() {}
 // main
 // ============================
 fn main() {
+    // 跨任务 CLI 快路径(`vibeterm list / ask / send / read / wait / diff`):
+    // 必须在 tracing / audio / single-instance / Tauri GUI 初始化前短路退出,冷启动 ~2ms 且零窗口副作用。
+    if let Some(code) = bridge::try_run_cli_from_env_args() {
+        std::process::exit(code);
+    }
+
     init_tracing();
     // CJK 根因兜底:必须最早(建任何线程前 set_var 才安全)。让全进程及所有子进程继承 UTF-8 ctype。
     fix_locale_for_gui_launch();
@@ -150,11 +158,25 @@ fn main() {
         eprintln!("config dir error: {e}");
     }
 
+    let terminals = Arc::new(TerminalRegistry::new());
+    let tasks = Arc::new(TaskRegistry::new());
+    let status_detectors: bridge::DetectorMap =
+        Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let (bridge_handle, bridge_listener) = match bridge::BridgeHandle::bind_local() {
+        Ok((h, l)) => (Some(h), Some(l)),
+        Err(e) => {
+            tracing::warn!(err = %e, "failed to bind local cross-task bridge listener");
+            (None, None)
+        }
+    };
+    let bridge_listener_slot = std::sync::Mutex::new(bridge_listener);
+
     let state = AppState {
-        terminals: Arc::new(TerminalRegistry::new()),
-        tasks: Arc::new(TaskRegistry::new()),
+        terminals,
+        tasks,
         menu_lang: std::sync::Mutex::new(MenuLang::from_env()),
-        status_detectors: std::sync::Mutex::new(std::collections::HashMap::new()),
+        status_detectors,
+        bridge: bridge_handle,
         last_notify: std::sync::Mutex::new(None),
         last_agent_completed: std::sync::Mutex::new(std::collections::HashMap::new()),
         last_persistent_remind: std::sync::Mutex::new(None),
@@ -211,6 +233,7 @@ fn main() {
             // Tasks
             list_tasks,
             create_task,
+            resolve_dropped_folder,
             close_task,
             rename_task,
             reorder_tasks,
@@ -234,6 +257,8 @@ fn main() {
             get_config,
             open_config_dir,
             set_shell_integration,
+            set_agent_bridge,
+            set_new_task_position,
             set_auto_check_updates,
             set_active_theme,
             list_themes,
@@ -262,13 +287,17 @@ fn main() {
             set_menu_lang,
             // AI CLI 检测
             detect_ai_clis,
-            // Agent watch (v1+v2+v3) — Claude usage_cache + Claude session + Codex session
+            // Agent watch (v1..v5) — Claude usage_cache + Claude/Codex/Agy/Grok session
             get_claude_usage_cache,
             get_claude_session,
             get_codex_session,
+            get_agy_session,
+            get_grok_session,
             // 按 cwd 精确查 session (per-active-terminal 语义)
             get_claude_session_by_cwd,
             get_codex_session_by_cwd,
+            get_agy_session_by_cwd,
+            get_grok_session_by_cwd,
             get_claude_block_by_cwd,
             get_codex_block_by_cwd,
             get_claude_tokens_today,
@@ -289,9 +318,32 @@ fn main() {
             // 打开外部 URL / 文件
             open_external,
         ])
-        .setup(|app| {
+        .setup(move |app| {
             // agent 状态走纯嗅探(OSC 标题 spinner + 输出时序)+ 只读文件监听, 不再装/起任何
             // hook server, 零侵入: 默认不碰 ~/.claude / ~/.codex, 也不会被外部会话污染.
+
+            if let Some(std_listener) = bridge_listener_slot.lock().ok().and_then(|mut g| g.take())
+            {
+                let st = app.state::<AppState>();
+                if let Some(ref br) = st.bridge {
+                    let app_for_dirty = app.handle().clone();
+                    let tasks_for_dirty = st.tasks.clone();
+                    let ctx = Arc::new(bridge::BridgeContext {
+                        terminals: st.terminals.clone(),
+                        tasks: st.tasks.clone(),
+                        status_detectors: st.status_detectors.clone(),
+                        bridge: br.clone(),
+                        on_tasks_dirty: Some(Arc::new(move || {
+                            emit_tasks_changed(&app_for_dirty, &tasks_for_dirty);
+                        })),
+                    });
+                    tauri::async_runtime::spawn(async move {
+                        if let Err(e) = bridge::start_bridge_server(std_listener, ctx) {
+                            tracing::warn!(err = %e, "start_bridge_server failed");
+                        }
+                    });
+                }
+            }
 
             background::start_background_tasks(&app.handle().clone());
 

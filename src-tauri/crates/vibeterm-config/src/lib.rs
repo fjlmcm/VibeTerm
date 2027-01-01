@@ -121,6 +121,31 @@ pub fn scrollback_json_path() -> Result<PathBuf, ConfigError> {
     Ok(config_dir()?.join("scrollback.json"))
 }
 
+/// 跨任务 AI 桥接运行态目录(存放内置 `vibeterm` CLI 包装脚本与超长跨任务消息临时文件)。
+/// 优先使用无空格的 `cache_dir/com.vibeterm.desktop/bridge`,让裸路径注入任意 Agent CLI 都能直接被识别;
+/// debug 构建若显式指定了 `VIBETERM_CONFIG_DIR` 则跟随隔离目录,避免测试跨实例干扰。
+pub fn bridge_runtime_dir() -> Result<PathBuf, ConfigError> {
+    #[cfg(debug_assertions)]
+    if let Ok(override_path) = std::env::var("VIBETERM_CONFIG_DIR") {
+        if !override_path.trim().is_empty() {
+            let d = config_dir()?.join("bridge");
+            if !d.exists() {
+                std::fs::create_dir_all(&d)?;
+            }
+            return Ok(d);
+        }
+    }
+    let d = if let Some(base) = dirs::cache_dir() {
+        base.join("com.vibeterm.desktop").join("bridge")
+    } else {
+        config_dir()?.join("bridge")
+    };
+    if !d.exists() {
+        std::fs::create_dir_all(&d)?;
+    }
+    Ok(d)
+}
+
 /// 粘贴图片临时目录(自动创建)。
 ///
 /// 优先级:env.toml `[clipboard_images].dir` > `<config_dir>/clipboard-images/`。
@@ -644,6 +669,15 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
     }
 }
 
+/// 新建任务在左侧任务列表中的插入位置(`config.toml` `new_task_position`)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub enum NewTaskPosition {
+    Top,
+    #[default]
+    Bottom,
+}
+
 // ---- config.toml ----
 #[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
 pub struct Config {
@@ -659,6 +693,13 @@ pub struct Config {
     /// 不上传、零遥测、不自动下载安装。可在设置·更新页关闭(关闭后开箱完全不主动联网)。
     #[serde(default = "Config::default_auto_check_updates")]
     pub auto_check_updates: bool,
+    /// 零侵入跨任务 AI 沟通桥接(默认开):仅在终端子进程内存环境变量中暴露内置 `vibeterm` CLI 与当前任务名,
+    /// 允许各任务的 AI 按任务标题发现彼此并发送/读取跨任务联调消息(绝不修改 `~/.claude`/`~/.codex` 或 dotfiles)。
+    #[serde(default = "Config::default_agent_bridge")]
+    pub agent_bridge: bool,
+    /// 新建任务插入到任务列表顶部(`top`)或尾部(`bottom`,默认)。
+    #[serde(default)]
+    pub new_task_position: NewTaskPosition,
 }
 
 impl Default for Config {
@@ -668,6 +709,8 @@ impl Default for Config {
             active_theme: Self::default_active_theme(),
             shell_integration: Self::default_shell_integration(),
             auto_check_updates: Self::default_auto_check_updates(),
+            agent_bridge: Self::default_agent_bridge(),
+            new_task_position: NewTaskPosition::default(),
         }
     }
 }
@@ -684,6 +727,9 @@ impl Config {
     }
     fn default_auto_check_updates() -> bool {
         false
+    }
+    fn default_agent_bridge() -> bool {
+        true
     }
 
     pub fn load() -> Result<Self, ConfigError> {

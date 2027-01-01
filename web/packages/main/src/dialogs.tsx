@@ -25,6 +25,10 @@ export interface WorktreeFormValue {
 }
 
 export interface NewTaskDialogProps {
+  /** 侧栏拖入文件夹时预填的任务名(文件夹名) */
+  initialName?: string;
+  /** 侧栏拖入文件夹时预填的工作目录路径 */
+  initialCwd?: string;
   onClose: () => void;
   /**
    * L1:如果用户勾了 worktree,会先 `git worktree add` 再 createTask({name, cwd: null, worktree})。
@@ -34,10 +38,10 @@ export interface NewTaskDialogProps {
 }
 
 export const NewTaskDialog: Component<NewTaskDialogProps> = (props) => {
-  const [name, setName] = createSignal("");
-  const [cwd, setCwd] = createSignal("");
+  const [name, setName] = createSignal(props.initialName ?? "");
+  const [cwd, setCwd] = createSignal(props.initialCwd ?? "");
   const [attachWt, setAttachWt] = createSignal(false);
-  const [repoPath, setRepoPath] = createSignal("");
+  const [repoPath, setRepoPath] = createSignal(props.initialCwd ?? "");
   const [repoValid, setRepoValid] = createSignal<null | boolean>(null);
   const [branches, setBranches] = createSignal<string[]>([]);
   const [branchMode, setBranchMode] = createSignal<"existing" | "new_from_head">("new_from_head");
@@ -49,8 +53,30 @@ export const NewTaskDialog: Component<NewTaskDialogProps> = (props) => {
   let inputEl: HTMLInputElement | undefined;
 
   onMount(() => {
-    const timer = setTimeout(() => inputEl?.focus(), 0);
+    const timer = setTimeout(() => {
+      inputEl?.focus();
+      if (props.initialName) inputEl?.select();
+    }, 0);
     onCleanup(() => clearTimeout(timer));
+  });
+
+  // 对话框已打开时再次拖入新文件夹 → 同步刷新预填名称与路径
+  let lastAppliedCwd = props.initialCwd ?? "";
+  createEffect(() => {
+    const nextCwd = props.initialCwd ?? "";
+    const nextName = props.initialName ?? "";
+    if (nextCwd && nextCwd !== lastAppliedCwd) {
+      lastAppliedCwd = nextCwd;
+      setName(nextName);
+      setCwd(nextCwd);
+      setRepoPath(nextCwd);
+      setRepoValid(null);
+      if (attachWt()) void validateRepo();
+      requestAnimationFrame(() => {
+        inputEl?.focus();
+        inputEl?.select();
+      });
+    }
   });
 
   const onWindowKey = (e: KeyboardEvent) => {
@@ -238,7 +264,16 @@ export const NewTaskDialog: Component<NewTaskDialogProps> = (props) => {
             type="checkbox"
             data-testid="new-task-attach-wt"
             checked={attachWt()}
-            onChange={(e) => setAttachWt(e.currentTarget.checked)}
+            onChange={(e) => {
+              const checked = e.currentTarget.checked;
+              if (checked && !repoPath().trim() && cwd().trim()) {
+                setRepoPath(cwd().trim());
+              }
+              setAttachWt(checked);
+              if (checked && repoPath().trim()) {
+                void validateRepo();
+              }
+            }}
           />
           <GitBranch size={13} />
           {t("dialog.new_task.attach_worktree")}

@@ -59,6 +59,8 @@ import {
   CircleHelp,
 } from "lucide-solid";
 import { check as checkUpdate } from "@tauri-apps/plugin-updater";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import type { UnlistenFn } from "@tauri-apps/api/event";
 import type { TaskDto, Theme, LayoutTemplate } from "@vibeterm/ipc-types";
 import { CommandPalette } from "./command-palette";
 import { DiffViewer } from "./diff-viewer";
@@ -775,10 +777,23 @@ function App() {
   };
 
   const [newTaskOpen, setNewTaskOpen] = createSignal(false);
+  const [newTaskPrefill, setNewTaskPrefill] = createSignal<{ name: string; cwd: string } | null>(
+    null,
+  );
+  const [sidebarDragOver, setSidebarDragOver] = createSignal(false);
   const [closeTarget, setCloseTarget] = createSignal<TaskDto | null>(null);
+  let sidebarEl: HTMLElement | undefined;
 
   // Cmd+N / 侧栏 + 按钮 / 命令面板 → 弹模态(macOS WKWebView 禁用 prompt())
-  const handleCreateTask = () => setNewTaskOpen(true);
+  const handleCreateTask = () => {
+    setNewTaskPrefill(null);
+    setNewTaskOpen(true);
+  };
+
+  const closeNewTaskDialog = () => {
+    setNewTaskOpen(false);
+    setNewTaskPrefill(null);
+  };
 
   const submitNewTask = async (
     name: string,
@@ -787,9 +802,80 @@ function App() {
   ) => {
     const task = await ipc.createTask({ name, cwd, worktree });
     setActiveTaskId(task.id);
-    setNewTaskOpen(false);
+    closeNewTaskDialog();
     // 后端 create_task 已带 split_tree=Leaf(0) 默认;不需要再 ensure
   };
+
+  // 将文件夹拖入左侧任务列表(或已打开的新建任务对话框)→ 自动弹出新建任务框并填好文件夹名与路径
+  onMount(() => {
+    let disposed = false;
+    let unlistenDrop: UnlistenFn | null = null;
+    const hitRect = (el: Element | null | undefined, x: number, y: number): boolean => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+    };
+    const onSidebarDragDrop: Parameters<ReturnType<typeof getCurrentWebview>["onDragDropEvent"]>[0] = (
+      event,
+    ) => {
+      if (disposed) return;
+      const payload = event.payload;
+      if (payload.type === "leave") {
+        setSidebarDragOver(false);
+        return;
+      }
+      // 设置面板 / 关闭确认 / 命令面板 / 提示词面板打开时不响应侧栏文件夹拖放
+      if (settingsOpen() || closeTarget() !== null || paletteOpen() || promptPickerOpen()) {
+        setSidebarDragOver(false);
+        return;
+      }
+      const scale = isWindowsPlatform() ? window.devicePixelRatio || 1 : 1;
+      const x = payload.position.x / scale;
+      const y = payload.position.y / scale;
+      const inSidebar = hitRect(sidebarEl, x, y);
+      const isDialogOpen = newTaskOpen();
+      const dialogEl = isDialogOpen
+        ? document.querySelector('[data-testid="new-task-dialog"]')
+        : null;
+      const inNewTaskDialog = hitRect(dialogEl, x, y);
+
+      if (payload.type === "enter" || payload.type === "over") {
+        setSidebarDragOver(inSidebar && !isDialogOpen);
+        return;
+      }
+      if (payload.type === "drop") {
+        setSidebarDragOver(false);
+        if (!inSidebar && !inNewTaskDialog) return;
+        const paths = payload.paths ?? [];
+        if (paths.length === 0) return;
+        void ipc
+          .resolveDroppedFolder(paths)
+          .then((info) => {
+            if (!disposed && info) {
+              setNewTaskPrefill({ name: info.name, cwd: info.path });
+              setNewTaskOpen(true);
+            }
+          })
+          .catch((e) => console.warn("[main] resolveDroppedFolder failed", e));
+      }
+    };
+    void getCurrentWebview()
+      .onDragDropEvent(onSidebarDragDrop)
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlistenDrop = fn;
+        }
+      })
+      .catch((e) => console.warn("[main] sidebar drag-drop subscribe failed", e));
+
+    onCleanup(() => {
+      disposed = true;
+      unlistenDrop?.();
+      unlistenDrop = null;
+    });
+  });
 
   // G6:应用布局模板 —— 创建任务 + 按 panes 构建分屏树 + 登记各 pane 启动命令(onReady 消费)。
   // 链式模型:pane[0]=根 leaf(slot 0,复用 create_task 默认),后续每个把上一个按其方向劈开。
@@ -1142,12 +1228,17 @@ function App() {
       >
       {/* 左侧任务列表 + header */}
       <aside
+        ref={sidebarEl}
+        data-testid="task-sidebar"
+        data-drop-active={sidebarDragOver() ? "true" : undefined}
         style={{
           background: "var(--color-surface)",
           // border-right 删了 — resizer 自己画 1px 中线, 不再画两条
           display: "flex",
           "flex-direction": "column",
           "min-height": 0,
+          outline: sidebarDragOver() ? "1.5px dashed var(--color-accent)" : undefined,
+          "outline-offset": "-3px",
         }}
       >
         <div
@@ -1541,7 +1632,9 @@ function App() {
 
       <Show when={newTaskOpen()}>
         <NewTaskDialog
-          onClose={() => setNewTaskOpen(false)}
+          initialName={newTaskPrefill()?.name}
+          initialCwd={newTaskPrefill()?.cwd}
+          onClose={closeNewTaskDialog}
           onSubmit={submitNewTask}
         />
       </Show>
