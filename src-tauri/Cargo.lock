@@ -5733,7 +5733,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vibeterm"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -5782,7 +5782,7 @@ dependencies = [
 
 [[package]]
 name = "vibeterm-agent-watch"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "dirs 5.0.1",
  "libc",
@@ -5798,7 +5798,7 @@ dependencies = [
 
 [[package]]
 name = "vibeterm-config"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "dirs 5.0.1",
  "dunce",
@@ -5815,7 +5815,7 @@ dependencies = [
 
 [[package]]
 name = "vibeterm-core"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "tempfile",
  "thiserror 1.0.69",
@@ -5828,7 +5828,7 @@ dependencies = [
 
 [[package]]
 name = "vibeterm-git"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "serde",
  "specta",
@@ -5840,7 +5840,7 @@ dependencies = [
 
 [[package]]
 name = "vibeterm-ipc"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "serde",
  "serde_json",
@@ -5850,7 +5850,7 @@ dependencies = [
 
 [[package]]
 name = "vibeterm-pty"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "libc",
  "portable-pty",
@@ -5862,7 +5862,7 @@ dependencies = [
 
 [[package]]
 name = "vibeterm-status"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "criterion",
  "libc",
@@ -5876,7 +5876,7 @@ dependencies = [
 
 [[package]]
 name = "vibeterm-tasks"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "serde",
  "serde_json",
