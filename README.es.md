@@ -56,7 +56,7 @@ _Todas las funciones habituales de una terminal, más detección de estado y orq
 ### Flujo
 
 - **Paleta de comandos** — Atajos y acciones a tu medida. Todo con el teclado.
-- **Plantillas de prompts** — Ajustes prácticos para claude / codex / shell, a una tecla.
+- **Plantillas de prompts** — Ajustes prácticos para claude / codex / agy / grok / shell, a una tecla.
 - **Barra de estado configurable** — Arrastra los widgets para ordenarlos; cada tipo de agente tiene su propia configuración.
 - **Notificaciones de escritorio** — 24 sonidos integrados + horas tranquilas, solo cuando cambia el estado de un agente.
 - **Temas al instante** — 10 temas integrados, cámbialos cuando quieras, macOS y Windows.

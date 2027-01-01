@@ -2458,4 +2458,97 @@ test.describe("Windows UA 兼容与回归", () => {
       });
     }).toPass({ timeout: 3000 });
   });
+
+  test("PromptPicker 多行模板:开启 ?2004h 时包裹 Bracketed Paste 且 CJK 跨行 {{cursor}} 按字素精准回退,未开启时安全折叠换行", async ({
+    page,
+  }) => {
+    await installTerminalWithPtyCapture(page, { taskName: "prompt-multiline" });
+    await page.addInitScript(() => {
+      const w = window as MockWindow;
+      const orig = w.__TAURI_INTERNALS__!.invoke;
+      w.__TAURI_INTERNALS__!.invoke = (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === "detect_agent_for_terminal") {
+          return Promise.resolve("claude");
+        }
+        if (cmd === "get_prompts") {
+          return Promise.resolve({
+            schema_version: 3,
+            prompts: [
+              {
+                id: "grill-align",
+                name: "grill-align",
+                content:
+                  "Before writing any code, align with me so zero hidden assumptions remain:\n1. Restate my core goal, the underlying problem, and the smallest change that solves it in plain words.\n2. Map open decisions as a design tree. Look up codebase facts yourself instead of asking me what the repo can tell you.\n3. Ask only the current frontier of unresolved decisions in one concise numbered round, giving your recommended option and its trade-off for each (so \"yes\" accepts your recommendation). Wait for my reply before touching code.\n\nGoal / Idea:\n{{cursor}}",
+                kind: "agent",
+                shortcut: null,
+              },
+              {
+                id: "cjk-multiline-cursor",
+                name: "CJK 多行光标定位",
+                content: "诊断问题:\n报错: {{cursor}}\n文件: 中文",
+                kind: "agent",
+                shortcut: null,
+              },
+            ],
+          });
+        }
+        return orig(cmd, args);
+      };
+    });
+
+    await page.goto("/");
+    await page.locator('[data-terminal-id="1"]').waitFor({ state: "attached", timeout: 10_000 });
+
+    // 1) 模拟 Claude Code / Codex / zsh 开启 Bracketed Paste (?2004h)
+    await page.evaluate(async () => {
+      const host = document.querySelector('[data-terminal-id="1"]') as HTMLElement & {
+        __vibeterm_term__: { reset: () => void; write: (s: string, cb?: () => void) => void };
+      };
+      host.__vibeterm_term__.reset();
+      await new Promise<void>((r) => host.__vibeterm_term__.write("\x1b[?2004h", r));
+      (window as MockWindow).__ptyWrites__!.length = 0;
+    });
+
+    const picker = page.locator('[data-testid="prompt-picker"]');
+    await expect(async () => {
+      await page.keyboard.press("Control");
+      await page.keyboard.press("Control");
+      await expect(picker).toBeVisible({ timeout: 400 });
+    }).toPass({ timeout: 5000 });
+
+    // 内置预设 grill-align 正常显示且支持按分类检索
+    await expect(page.locator('[data-testid="prompt-picker-item-grill-align"]')).toBeVisible();
+    await page.locator('[data-testid="prompt-picker-item-cjk-multiline-cursor"]').click();
+    await expect(picker).toBeHidden({ timeout: 2000 });
+
+    // 验证:① Agent 模板绝不发 Ctrl+U (\x15);② 多行内容包裹 \x1b[200~...\x1b[201~ 且 \n 归一为 \r;
+    // ③ "\n文件: 中文" 共 7 个字素簇(而非 9 列宽或 0),精确发送 7 次 \x1b[D!
+    await expect(async () => {
+      expect(await decodedPtyWrites(page)).toBe(
+        "\x1b[200~诊断问题:\r报错: \r文件: 中文\x1b[201~" + "\x1b[D".repeat(7),
+      );
+    }).toPass({ timeout: 3000 });
+
+    // 2) 模拟旧环境关闭 Bracketed Paste (?2004l):多行模板必须自动折叠换行为空格,绝不写入裸 \r / \n 误触发回车
+    await page.evaluate(async () => {
+      const host = document.querySelector('[data-terminal-id="1"]') as HTMLElement & {
+        __vibeterm_term__: { write: (s: string, cb?: () => void) => void };
+      };
+      await new Promise<void>((r) => host.__vibeterm_term__.write("\x1b[?2004l", r));
+      (window as MockWindow).__ptyWrites__!.length = 0;
+    });
+
+    await expect(async () => {
+      await page.keyboard.press("Control");
+      await page.keyboard.press("Control");
+      await expect(picker).toBeVisible({ timeout: 400 });
+    }).toPass({ timeout: 5000 });
+    await page.locator('[data-testid="prompt-picker-item-cjk-multiline-cursor"]').click();
+    await expect(picker).toBeHidden({ timeout: 2000 });
+
+    await expect(async () => {
+      // "文件: 中文" 折叠换行后右侧共 6 个字素簇,无任何 \r / \n 字节
+      expect(await decodedPtyWrites(page)).toBe("诊断问题: 报错: 文件: 中文" + "\x1b[D".repeat(6));
+    }).toPass({ timeout: 3000 });
+  });
 });

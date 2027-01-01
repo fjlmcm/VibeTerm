@@ -53,7 +53,7 @@
   "features.palette.label": "Palet perintah",
   "features.palette.desc": "Pintasan dan aksi yang bisa diatur. Semua bisa dikendalikan dari keyboard.",
   "features.prompts.label": "Templat prompt",
-  "features.prompts.desc": "Preset praktis untuk claude / codex / shell, sekali tekan.",
+  "features.prompts.desc": "Preset praktis untuk claude / codex / agy / grok / shell, sekali tekan.",
   "features.statusbar.label": "Bar status yang bisa diatur",
   "features.statusbar.desc": "Seret widget untuk menatanya; tiap jenis agent punya pengaturan sendiri.",
   "features.notify.label": "Notifikasi desktop",

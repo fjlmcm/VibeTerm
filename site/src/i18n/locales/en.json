@@ -53,7 +53,7 @@
   "features.palette.label": "Command palette",
   "features.palette.desc": "Custom keybindings and actions — drive the whole thing from the keyboard.",
   "features.prompts.label": "Prompt presets",
-  "features.prompts.desc": "Handy presets for claude / codex / shell, a keystroke away.",
+  "features.prompts.desc": "Handy presets for claude / codex / agy / grok / shell, a keystroke away.",
   "features.statusbar.label": "Configurable status bar",
   "features.statusbar.desc": "Drag the widgets around; each agent type gets its own layout.",
   "features.notify.label": "Desktop notifications",

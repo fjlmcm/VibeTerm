@@ -56,7 +56,7 @@ _Toutes les fonctions habituelles d'un terminal, plus la détection d'état et l
 ### Workflow
 
 - **Palette de commandes** — Raccourcis et actions personnalisables. Tout se pilote au clavier.
-- **Modèles de prompts** — Des préréglages pratiques pour claude / codex / shell, à portée de touche.
+- **Modèles de prompts** — Des préréglages pratiques pour claude / codex / agy / grok / shell, à portée de touche.
 - **Barre d'état configurable** — Glissez les widgets pour les agencer ; chaque type d'agent a sa propre configuration.
 - **Notifications bureau** — 24 sons intégrés + heures calmes, seulement quand l'état d'un agent change.
 - **Thèmes interchangeables** — 10 thèmes intégrés, à changer quand vous voulez, macOS et Windows.

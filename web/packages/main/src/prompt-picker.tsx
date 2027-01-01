@@ -1,125 +1,100 @@
 // Prompt 选择器
 //
-// 触发方式: 双击 Cmd (默认) / 用户自定义 keybinding.
+// 触发方式: 双击 Cmd/Ctrl (默认) / 用户自定义 keybinding.
 // 区分两类 prompt:
-//   - kind="agent" — 当前 task 跑 agent (claude / codex / aider 等) 时显示
+//   - kind="agent" — 当前 task 跑 agent (claude / codex / agy / grok 等) 时显示
 //   - kind="terminal" — 当前 task 在普通 shell 时显示
 //   - kind 未指定 → 全部显示
-// 焦点: 显式 ref + onMount focus, 同时 window-level keydown 兜底 (input 失焦也能用).
+//
+// 多行安全注入与光标精准定位:
+//   1. 目标终端开启 Bracketed Paste (?2004h, 四大 AI CLI 与现代 zsh/bash/pwsh 默认开启)时,
+//      自动包裹 \x1b[200~...\x1b[201~ 并将 \n 归一为 \r、过滤内嵌 ESC,多行模板整段进入草稿框不误触发回车提交;
+//   2. 目标终端未开启 Bracketed Paste (旧 cmd.exe / 裸 /bin/sh / REPL) 且模板含换行时,
+//      自动折叠换行为空格,杜绝裸换行直接触发多条命令执行;
+//   3. {{cursor}} 光标回退按 Unicode 15 字素簇(Intl.Segmenter grapheme,而非终端显示列宽)计步,
+//      修正 CJK 汉字/Emoji 回退双倍飞过头及多行跨行回退漏算的缺陷,并兼容 DECCKM (\x1bOD / \x1b[D)。
 
 import { For, Show, createMemo, createSignal, onMount, onCleanup, type Component } from "solid-js";
-import { ipc, t, focusTerminal, isWindowsPlatform, promptDisplayName, promptDisplayContent, truncateGraphemes } from "@vibeterm/ui-core";
+import {
+  ipc,
+  t,
+  focusTerminal,
+  getTerminalInputModes,
+  countGraphemeSteps,
+  isWindowsPlatform,
+  promptDisplayName,
+  promptDisplayContent,
+  promptCategoryLabel,
+  truncateGraphemes,
+} from "@vibeterm/ui-core";
 import type { PromptEntry, PromptKind, TerminalId } from "@vibeterm/ipc-types";
 
-// {{cursor}} 回退用的终端显示列宽 — ESC[nD (CUB) 按"列"在当前行左移光标, 不是按 UTF-16
-// code unit. 用 Intl.Segmenter 按 Unicode 15 grapheme cluster 迭代, 正确处理 CJK / 全角 /
-// ZWJ 组合 emoji / 肤色修饰符 / VS16 变体选择符, 多行文本仅计算最后一个换行之后(当前行)的列宽.
-const GRAPHEME_SEGMENTER =
-  typeof Intl !== "undefined" && "Segmenter" in Intl
-    ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
-    : null;
+const ENCODER = new TextEncoder();
+const CURSOR_MARKER = "{{cursor}}";
+const MAX_CURSOR_BACK_STEPS = 4096;
 
-function displayWidth(s: string): number {
-  // CUB (ESC[nD) 仅在当前行内左移;含换行时只算最后一个 \n 之后的列宽
-  const lastNl = s.lastIndexOf("\n");
-  const tail = lastNl >= 0 ? s.slice(lastNl + 1) : s;
-  let width = 0;
-  if (GRAPHEME_SEGMENTER) {
-    for (const { segment } of GRAPHEME_SEGMENTER.segment(tail)) {
-      width += graphemeWidth(segment);
+export interface PreparedPromptPayload {
+  /** 是否需要先发送 Ctrl+U 清空当前 Shell 输入行 */
+  sendCtrlU: boolean;
+  /** 注入 PTY 的主文本(必要时已包裹 Bracketed Paste 序列) */
+  pastePayload: string;
+  /** 粘贴完成后向左回退到 {{cursor}} 所需的方向键序列(空串表示无需回退) */
+  cursorBackPayload: string;
+}
+
+export function buildPromptPayloads(
+  rawTemplate: string,
+  kind: PromptKind,
+  opts: {
+    bracketedPasteMode: boolean;
+    applicationCursorKeysMode: boolean;
+    isWindows: boolean;
+  },
+): PreparedPromptPayload {
+  const normalized = rawTemplate.replace(/\r\n?/g, "\n");
+  const idx = normalized.indexOf(CURSOR_MARKER);
+  const beforeRaw = idx >= 0 ? normalized.slice(0, idx) : normalized;
+  const afterRaw =
+    idx >= 0
+      ? normalized.slice(idx + CURSOR_MARKER.length).replace(/\{\{cursor\}\}/g, "")
+      : "";
+
+  // 仅在非 Windows 的普通 Shell 命令下发 Ctrl+U 清空半截旧命令;
+  // Agent TUI 下绝不发 Ctrl+U,避免清空用户已贴入的图片附件([Image #1])或 @file 上下文。
+  const sendCtrlU = kind === "terminal" && !opts.isWindows;
+
+  const hasNewline = beforeRaw.includes("\n") || afterRaw.includes("\n");
+  let pastePayload: string;
+  let afterEffective: string;
+
+  if (opts.bracketedPasteMode) {
+    const full = beforeRaw + afterRaw;
+    const sanitized = full.replace(/\n/g, "\r").replace(/\x1b/g, "\u241b");
+    pastePayload = `\x1b[200~${sanitized}\x1b[201~`;
+    afterEffective = afterRaw;
+  } else if (hasNewline) {
+    const beforeFlat = beforeRaw.replace(/\n+/g, " ");
+    let afterFlat = afterRaw.replace(/\n+/g, " ");
+    if (beforeFlat.endsWith(" ") && afterFlat.startsWith(" ")) {
+      afterFlat = afterFlat.slice(1);
     }
+    pastePayload = beforeFlat + afterFlat;
+    afterEffective = afterFlat;
   } else {
-    for (const ch of tail) {
-      width += charWidth(ch.codePointAt(0) ?? 0);
+    pastePayload = beforeRaw + afterRaw;
+    afterEffective = afterRaw;
+  }
+
+  let cursorBackPayload = "";
+  if (idx >= 0 && afterEffective.length > 0) {
+    const steps = countGraphemeSteps(afterEffective);
+    if (steps > 0 && steps <= MAX_CURSOR_BACK_STEPS) {
+      const leftUnit = opts.applicationCursorKeysMode ? "\x1bOD" : "\x1b[D";
+      cursorBackPayload = leftUnit.repeat(steps);
     }
   }
-  return width;
-}
 
-function isZeroWidth(cp: number): boolean {
-  return (
-    cp < 0x20 ||
-    (cp >= 0x7f && cp <= 0x9f) ||
-    (cp >= 0x0300 && cp <= 0x036f) || // 组合变音符
-    (cp >= 0x1ab0 && cp <= 0x1aff) ||
-    (cp >= 0x1dc0 && cp <= 0x1dff) ||
-    (cp >= 0x200b && cp <= 0x200f) || // 零宽空格 / ZWJ / 方向标记
-    (cp >= 0x20d0 && cp <= 0x20ff) ||
-    (cp >= 0xfe00 && cp <= 0xfe0f) || // 变体选择符 VS1-VS16
-    (cp >= 0xfe20 && cp <= 0xfe2f) ||
-    (cp >= 0xe0100 && cp <= 0xe01ef) // 变体选择符补充
-  );
-}
-
-function isEastAsianWide(cp: number): boolean {
-  return (
-    (cp >= 0x1100 && cp <= 0x115f) || // 韩文字母 Jamo
-    (cp >= 0x2e80 && cp <= 0x303e) || // CJK 部首补充 .. CJK 符号
-    (cp >= 0x3041 && cp <= 0x33ff) || // 平假名 .. CJK 兼容
-    (cp >= 0x3400 && cp <= 0x4dbf) || // CJK 扩展 A
-    (cp >= 0x4e00 && cp <= 0x9fff) || // CJK 统一表意文字
-    (cp >= 0xa000 && cp <= 0xa4cf) || // 彝文
-    (cp >= 0xac00 && cp <= 0xd7a3) || // 韩文音节
-    (cp >= 0xf900 && cp <= 0xfaff) || // CJK 兼容表意文字
-    (cp >= 0xfe30 && cp <= 0xfe4f) || // CJK 兼容形式
-    (cp >= 0xff00 && cp <= 0xff60) || // 全角 ASCII
-    (cp >= 0xffe0 && cp <= 0xffe6) || // 全角符号
-    (cp >= 0x20000 && cp <= 0x3fffd) // CJK 扩展 B+
-  );
-}
-
-function charWidth(cp: number): number {
-  if (isZeroWidth(cp)) return 0;
-  if (
-    isEastAsianWide(cp) ||
-    (cp >= 0x1f1e6 && cp <= 0x1f1ff) || // 区域指示符(国旗 emoji)
-    (cp >= 0x1f300 && cp <= 0x1faff) // Emoji / 符号扩展
-  ) {
-    return 2;
-  }
-  return 1;
-}
-
-function graphemeWidth(seg: string): number {
-  let hasZwj = false;
-  let hasVs16 = false;
-  let hasVs15 = false;
-  let hasKeycap = false;
-  let hasSkinTone = false;
-  let firstCp = 0;
-  let hasBase = false;
-  for (const ch of seg) {
-    const cp = ch.codePointAt(0) ?? 0;
-    if (cp === 0x200d) {
-      hasZwj = true;
-      continue;
-    }
-    if (cp === 0xfe0f) {
-      hasVs16 = true;
-      continue;
-    }
-    if (cp === 0xfe0e) {
-      hasVs15 = true;
-      continue;
-    }
-    if (cp === 0x20e3) {
-      hasKeycap = true;
-      continue;
-    }
-    if (cp >= 0x1f3fb && cp <= 0x1f3ff) {
-      hasSkinTone = true;
-      continue;
-    }
-    if (!hasBase && !isZeroWidth(cp)) {
-      firstCp = cp;
-      hasBase = true;
-    }
-  }
-  if (!hasBase) return 0;
-  if (hasZwj || hasKeycap || hasSkinTone) return 2;
-  if (hasVs16 && !hasVs15) return 2;
-  if (hasVs15) return isEastAsianWide(firstCp) ? 2 : 1;
-  return charWidth(firstCp);
+  return { sendCtrlU, pastePayload, cursorBackPayload };
 }
 
 export interface PromptPickerProps {
@@ -137,15 +112,12 @@ export const PromptPicker: Component<PromptPickerProps> = (props) => {
   const [highlighted, setHighlighted] = createSignal(-1);
   // kind 用 signal — props.kind 是 task DTO 的 agent_kind (3s 缓存),
   // mount 时立即对当前焦点 terminal 做一次实时嗅探, 把结果覆盖到 detectedKind.
-  // 用户焦点是更准的信号 — 他在哪个 terminal 双击 Cmd, 就嗅探哪个.
   const [detectedKind, setDetectedKind] = createSignal<PromptKind | undefined>(undefined);
   const effectiveKind = () => detectedKind() ?? props.kind;
   let inputEl: HTMLInputElement | undefined;
   let listEl: HTMLDivElement | undefined;
 
   onMount(async () => {
-    // 立即对焦点所在 terminal 做实时 agent 嗅探, 覆盖 props.kind.
-    // 即使后台 3s 轮询还没识别到 codex, 用户在 codex 终端双击 Cmd 也能立刻拿到正确 kind.
     if (props.terminalId !== null) {
       ipc
         .detectAgentForTerminal(props.terminalId)
@@ -171,65 +143,56 @@ export const PromptPicker: Component<PromptPickerProps> = (props) => {
   const filtered = createMemo(() => {
     const query = q().trim().toLowerCase();
     const kind = effectiveKind();
-    return prompts()
-      .filter((p) => {
-        const k = p.kind ?? "agent";
-        if (kind && k !== kind) return false;
-        if (!query) return true;
-        // i18n 显示名 + 显示内容 + id + 原 name + 原 content 都参与匹配
-        const display = promptDisplayName(p).toLowerCase();
-        const displayContent = promptDisplayContent(p).toLowerCase();
-        return (
-          display.includes(query) ||
-          displayContent.includes(query) ||
-          p.id.toLowerCase().includes(query) ||
-          p.name.toLowerCase().includes(query) ||
-          p.content.toLowerCase().includes(query)
-        );
-      });
+    return prompts().filter((p) => {
+      const k = p.kind ?? "agent";
+      if (kind && k !== kind) return false;
+      if (!query) return true;
+      const display = promptDisplayName(p).toLowerCase();
+      const displayContent = promptDisplayContent(p).toLowerCase();
+      const category = promptCategoryLabel(p).toLowerCase();
+      return (
+        display.includes(query) ||
+        category.includes(query) ||
+        displayContent.includes(query) ||
+        p.id.toLowerCase().includes(query) ||
+        p.name.toLowerCase().includes(query) ||
+        p.content.toLowerCase().includes(query)
+      );
+    });
   });
 
   const insert = async (p: PromptEntry) => {
-    if (props.terminalId === null) {
+    const tid = props.terminalId;
+    if (tid === null) {
       props.onClose();
       return;
     }
-    // 替换当前行 — 非 Windows 下发 Ctrl+U (\x15) 删光标到行首(zsh/bash 及 Ink TUI 通用);
-    // Windows 下跳过 0x15(cmd.exe 会印出 ^U,PSReadLine Windows 模式为 no-op)。
-    if (!isWindowsPlatform()) {
-      const ctrlU = new Uint8Array([0x15]);
-      await ipc.writePty(props.terminalId, ctrlU).catch(console.error);
+
+    const modes = getTerminalInputModes(tid);
+    const { sendCtrlU, pastePayload, cursorBackPayload } = buildPromptPayloads(
+      promptDisplayContent(p),
+      p.kind ?? "agent",
+      {
+        bracketedPasteMode: Boolean(modes?.bracketedPasteMode),
+        applicationCursorKeysMode: Boolean(modes?.applicationCursorKeysMode),
+        isWindows: isWindowsPlatform(),
+      },
+    );
+
+    if (sendCtrlU) {
+      await ipc.writePty(tid, new Uint8Array([0x15])).catch(console.error);
+    }
+    if (pastePayload.length > 0) {
+      await ipc.writePty(tid, ENCODER.encode(pastePayload)).catch(console.error);
+    }
+    if (cursorBackPayload.length > 0) {
+      await ipc.writePty(tid, ENCODER.encode(cursorBackPayload)).catch(console.error);
     }
 
-    // {{cursor}} 光标定位 — 内容用 displayContent (按当前 lang 翻译, fallback p.content)
-    const rawContent = promptDisplayContent(p);
-    const marker = "{{cursor}}";
-    const idx = rawContent.indexOf(marker);
-    const clean = rawContent.replace(/\{\{cursor\}\}/g, "");
-    await ipc
-      .writePty(props.terminalId, new TextEncoder().encode(clean))
-      .catch(console.error);
-
-    if (idx >= 0) {
-      // {{cursor}} 右侧内容的终端列宽 — 不能用 .length (CJK/Emoji 列宽 != code unit 数).
-      // 用重复单步左移 \x1b[D 替代 \x1b[nD,同时兼容 PSReadLine / zsh / bash / TUI。
-      const backCount = displayWidth(clean.slice(idx));
-      if (backCount > 0) {
-        const esc = "\x1b[D".repeat(backCount);
-        await ipc
-          .writePty(props.terminalId, new TextEncoder().encode(esc))
-          .catch(console.error);
-      }
-    }
-    // 让 xterm 拿回焦点, 用户不必点击就能直接按 Enter 提交.
-    const tid = props.terminalId;
     props.onClose();
     requestAnimationFrame(() => focusTerminal(tid));
   };
 
-  // 防重复:Enter 按下 → handleKey 同时被 window capture + input target/bubble 触发
-  // 会导致 insert N 次. 用一个 generation 锁: handleKey 在 capture 命中后置 true,
-  // target/bubble 阶段看到 true 直接 return.
   let consumedThisKey = false;
 
   const handleKey = (e: KeyboardEvent): boolean => {
@@ -246,13 +209,11 @@ export const PromptPicker: Component<PromptPickerProps> = (props) => {
       scrollHighlightedIntoView();
       consumed = true;
     } else if (e.key === "Enter") {
-      // 必须有主动选中 (highlighted >= 0) 才 insert; 防误弹场景下 Enter 误触
       const h = highlighted();
       if (h >= 0) {
         const it = items[h];
-        if (it) insert(it);
+        if (it) void insert(it);
       } else {
-        // 没主动选 → 关闭, 不 insert (用户透传 Enter 给 PTY 由后续按键完成)
         props.onClose();
       }
       consumed = true;
@@ -265,7 +226,6 @@ export const PromptPicker: Component<PromptPickerProps> = (props) => {
       e.stopPropagation();
       e.stopImmediatePropagation();
       consumedThisKey = true;
-      // 下一帧重置,允许后续按键再次处理
       queueMicrotask(() => {
         consumedThisKey = false;
       });
@@ -279,11 +239,7 @@ export const PromptPicker: Component<PromptPickerProps> = (props) => {
 
   const onKey = (e: KeyboardEvent) => handleKey(e);
 
-  // 关键:listener 注册 + onCleanup 必须在组件函数体顶层同步执行 (不能放进 onMount 的
-  // async function — await 之后调 onCleanup 已脱离 SolidJS owner scope, 注册无效).
-  // 否则:组件 unmount 时 listener 不卸载 → 每打开一次 picker leak 一个全局 keydown
-  // listener → 用户后续按 Enter 触发 leaked listener → 自动 insert 上次 highlighted
-  // 的 prompt. 这是 "用户输 codex 没主动开 picker 却被插入 grep -rn ..." 的真根因.
+  // listener 注册 + onCleanup 必须在组件函数体顶层同步执行(不能放进 async onMount)
   window.addEventListener("keydown", onWindowKey, true);
   onCleanup(() => window.removeEventListener("keydown", onWindowKey, true));
 
@@ -306,11 +262,11 @@ export const PromptPicker: Component<PromptPickerProps> = (props) => {
       style={{
         position: "fixed",
         inset: 0,
-        background: "rgba(0,0,0,0.3)",
+        background: "rgba(0,0,0,0.34)",
         display: "flex",
         "justify-content": "center",
         "align-items": "flex-end",
-        "padding-bottom": "20vh",
+        "padding-bottom": "16vh",
         "z-index": 1500,
       }}
       onClick={() => props.onClose()}
@@ -322,14 +278,14 @@ export const PromptPicker: Component<PromptPickerProps> = (props) => {
         style={{
           background: "var(--color-surface)",
           border: "1px solid var(--color-border)",
-          "border-radius": "8px",
-          width: "500px",
-          "max-width": "90vw",
-          "max-height": "40vh",
+          "border-radius": "10px",
+          width: "560px",
+          "max-width": "92vw",
+          "max-height": "54vh",
           display: "flex",
           "flex-direction": "column",
           overflow: "hidden",
-          "box-shadow": "0 8px 24px rgba(0,0,0,0.4)",
+          "box-shadow": "0 14px 36px rgba(0,0,0,0.45)",
         }}
       >
         <input
@@ -338,7 +294,6 @@ export const PromptPicker: Component<PromptPickerProps> = (props) => {
           value={q()}
           onInput={(e) => {
             setQ(e.currentTarget.value);
-            // 用户开始输入搜索 → 默认选中第一条; 空字符串保持 -1
             setHighlighted(e.currentTarget.value.length > 0 ? 0 : -1);
           }}
           onKeyDown={onKey}
@@ -348,46 +303,78 @@ export const PromptPicker: Component<PromptPickerProps> = (props) => {
             color: "var(--color-text)",
             border: "none",
             "border-bottom": "1px solid var(--color-border)",
-            padding: "10px 14px",
+            padding: "11px 14px",
             "font-size": "13px",
             outline: "none",
           }}
         />
-        <div ref={(el) => (listEl = el)} style={{ "overflow-y": "auto", flex: "1" }}>
+        <div ref={(el) => (listEl = el)} style={{ "overflow-y": "auto", flex: "1", padding: "4px 0" }}>
           <For each={filtered()}>
-            {(p, i) => (
-              <div
-                onClick={() => insert(p)}
-                onMouseEnter={() => setHighlighted(i())}
-                style={{
-                  padding: "8px 14px",
-                  cursor: "pointer",
-                  background: i() === highlighted() ? "var(--color-accent-subtle)" : "transparent",
-                  color: "var(--color-text)",
-                  "font-size": "12px",
-                  "border-bottom": "1px solid var(--color-border)",
-                }}
-              >
-                <div style={{ display: "flex", "align-items": "center", gap: "8px" }}>
-                  <span style={{ "font-weight": 600 }}>{promptDisplayName(p)}</span>
-                  <span style={{
-                    "font-size": "9px",
-                    color: "var(--color-text-2)",
-                    "padding": "1px 4px",
-                    border: "1px solid var(--color-border)",
-                    "border-radius": "3px",
-                  }}>
-                    {p.kind === "terminal" ? "⌨" : "✨"}
-                  </span>
+            {(p, i) => {
+              const isSelected = () => i() === highlighted();
+              const cat = () => promptCategoryLabel(p);
+              return (
+                <div
+                  data-testid={`prompt-picker-item-${p.id}`}
+                  onClick={() => void insert(p)}
+                  onMouseEnter={() => setHighlighted(i())}
+                  style={{
+                    padding: "8px 14px 8px 12px",
+                    cursor: "pointer",
+                    background: isSelected() ? "var(--color-accent-subtle)" : "transparent",
+                    "border-left": isSelected()
+                      ? "2px solid var(--color-accent)"
+                      : "2px solid transparent",
+                    color: "var(--color-text)",
+                    "font-size": "12px",
+                  }}
+                >
+                  <div style={{ display: "flex", "align-items": "center", "justify-content": "space-between", gap: "8px" }}>
+                    <span style={{ "font-weight": 600, "font-size": "12.5px", overflow: "hidden", "text-overflow": "ellipsis", "white-space": "nowrap" }}>
+                      {promptDisplayName(p)}
+                    </span>
+                    <Show when={cat()}>
+                      <span
+                        style={{
+                          "flex-shrink": 0,
+                          "font-size": "10px",
+                          "font-weight": 500,
+                          color: isSelected() ? "var(--color-accent)" : "var(--color-text-2)",
+                          background: "color-mix(in srgb, var(--color-text) 7%, transparent)",
+                          padding: "1px 6px",
+                          "border-radius": "4px",
+                        }}
+                      >
+                        {cat()}
+                      </span>
+                    </Show>
+                  </div>
+                  <div
+                    style={{
+                      color: "var(--color-text-2)",
+                      "font-size": "11px",
+                      "line-height": "1.4",
+                      "margin-top": "3px",
+                      "font-family": (p.kind ?? "agent") === "terminal" ? "var(--font-mono)" : "inherit",
+                      display: "-webkit-box",
+                      "-webkit-line-clamp": "2",
+                      "-webkit-box-orient": "vertical",
+                      overflow: "hidden",
+                    }}
+                  >
+                    {truncateGraphemes(
+                      promptDisplayContent(p)
+                        .replace(/\{\{cursor\}\}/g, "▏")
+                        .replace(/\r?\n+/g, " ↵ "),
+                      150,
+                    )}
+                  </div>
                 </div>
-                <div style={{ color: "var(--color-text-2)", "font-size": "10px", "margin-top": "2px", "white-space": "nowrap", overflow: "hidden", "text-overflow": "ellipsis" }}>
-                  {truncateGraphemes(promptDisplayContent(p).replace(/\n/g, " "), 80)}
-                </div>
-              </div>
-            )}
+              );
+            }}
           </For>
           <Show when={filtered().length === 0}>
-            <div style={{ padding: "16px", color: "var(--color-text-2)", "font-size": "12px", "text-align": "center" }}>
+            <div style={{ padding: "20px 16px", color: "var(--color-text-2)", "font-size": "12px", "text-align": "center" }}>
               {t("prompts.empty")}
             </div>
           </Show>
@@ -396,4 +383,3 @@ export const PromptPicker: Component<PromptPickerProps> = (props) => {
     </div>
   );
 };
-

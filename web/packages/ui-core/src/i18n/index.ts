@@ -138,18 +138,91 @@ export function tOr(key: string, fallback: string): string {
   return DICTS[l]?.[key] ?? DICTS[DEFAULT_LANG]?.[key] ?? fallback;
 }
 
-/**
- * prompt 显示名 — 先查 i18n key `prompts.preset.<id>.name`,
- * 找不到 fallback 到 PromptEntry.name (用户自定义的不撞 i18n key, 直接走 fallback).
- */
-export function promptDisplayName(entry: { id: string; name: string }): string {
-  return tOr(`prompts.preset.${entry.id}.name`, entry.name);
+const PRESET_CATEGORY_MAP: Record<string, string> = {
+  // Agent — 对齐与立项
+  "grill-align": "prompts.cat.align",
+  "eng-arch-plan": "prompts.cat.align",
+  "empirical-research": "prompts.cat.align",
+  "design-principles": "prompts.cat.align",
+  "project-goals": "prompts.cat.align",
+  // Agent — 深潜与实现
+  "repro-root-cause": "prompts.cat.build",
+  "tdd-vertical": "prompts.cat.build",
+  "subtract-refactor": "prompts.cat.build",
+  "unslop-ui": "prompts.cat.build",
+  // Agent — 审计与巡航
+  "redline-audit": "prompts.cat.audit",
+  "overnight-loop": "prompts.cat.audit",
+  "encode-lesson": "prompts.cat.audit",
+  // Agent — 军团编排
+  "fleet-slice": "prompts.cat.fleet",
+  "fleet-arena": "prompts.cat.fleet",
+  "fleet-interrogate": "prompts.cat.fleet",
+  // Terminal — 四大 AI CLI
+  "claude-auto": "prompts.cat.cli",
+  "claude-resume": "prompts.cat.cli",
+  "codex-auto": "prompts.cat.cli",
+  "codex-yolo": "prompts.cat.cli",
+  "codex-resume": "prompts.cat.cli",
+  "agy-auto": "prompts.cat.cli",
+  "agy-resume": "prompts.cat.cli",
+  "grok-auto": "prompts.cat.cli",
+  "grok-resume": "prompts.cat.cli",
+  // Terminal — Git
+  "git-status": "prompts.cat.git",
+  "git-diff": "prompts.cat.git",
+  "git-log": "prompts.cat.git",
+  "git-commit-all": "prompts.cat.git",
+  "git-worktree": "prompts.cat.git",
+  // Terminal — 系统排障与检索
+  "port-find": "prompts.cat.ops",
+  "port-kill": "prompts.cat.ops",
+  "ps-grep": "prompts.cat.ops",
+  "tail-log": "prompts.cat.ops",
+  "grep-rn": "prompts.cat.ops",
+  "find-name": "prompts.cat.ops",
+};
+
+/** 内置预设在当前语言下的默认标题(不存在则返回 undefined)。 */
+export function promptStockName(id: string): string | undefined {
+  const key = `prompts.preset.${id}.name`;
+  const l = lang();
+  return DICTS[l]?.[key] ?? DICTS[DEFAULT_LANG]?.[key];
+}
+
+/** 内置预设在当前语言下的默认正文(不存在则返回 undefined)。 */
+export function promptStockContent(id: string): string | undefined {
+  const key = `prompts.preset.${id}.content`;
+  const l = lang();
+  return DICTS[l]?.[key] ?? DICTS[DEFAULT_LANG]?.[key];
 }
 
 /**
- * prompt 实际写入 PTY 的内容 — 内置 agent 预设按当前 lang 翻译,
- * terminal 类命令不走翻译 (i18n 字典里也不存 content key, 自然 fallback 到原文).
+ * prompt 显示名 — 若用户在设置中自定义了不同于 id 的名称则优先使用用户名称;
+ * 否则查内置 i18n key `prompts.preset.<id>.name`,找不到再 fallback 到 entry.name。
+ */
+export function promptDisplayName(entry: { id: string; name: string }): string {
+  const trimmed = entry.name.trim();
+  if (trimmed && trimmed !== entry.id) {
+    return entry.name;
+  }
+  return tOr(`prompts.preset.${entry.id}.name`, entry.name || entry.id);
+}
+
+/**
+ * prompt 实际写入 PTY 的内容 — 若内置预设的 content 未被用户改过(仍等于权威英文默认串),
+ * 则按当前 UI 语言返回本地化模板;若用户已在设置或 prompts.toml 中自定义修改,则忠实使用用户内容。
  */
 export function promptDisplayContent(entry: { id: string; content: string }): string {
+  const stockEn = DICTS[DEFAULT_LANG]?.[`prompts.preset.${entry.id}.content`];
+  if (stockEn !== undefined && entry.content !== stockEn) {
+    return entry.content;
+  }
   return tOr(`prompts.preset.${entry.id}.content`, entry.content);
+}
+
+/** prompt 所属分类标签(内置预设按工作流阶段分类,用户自建项标记为自定义)。 */
+export function promptCategoryLabel(entry: { id: string }): string {
+  const catKey = PRESET_CATEGORY_MAP[entry.id] ?? "prompts.cat.custom";
+  return tOr(catKey, "");
 }

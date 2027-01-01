@@ -53,7 +53,7 @@
   "features.palette.label": "Палитра команд",
   "features.palette.desc": "Свои горячие клавиши и действия. Управляйте целиком с клавиатуры.",
   "features.prompts.label": "Шаблоны промптов",
-  "features.prompts.desc": "Удобные заготовки для claude / codex / shell, в одно нажатие.",
+  "features.prompts.desc": "Удобные заготовки для claude / codex / agy / grok / shell, в одно нажатие.",
   "features.statusbar.label": "Настраиваемая строка состояния",
   "features.statusbar.desc": "Перетаскивайте виджеты; у каждого типа агента своя настройка.",
   "features.notify.label": "Уведомления на рабочем столе",

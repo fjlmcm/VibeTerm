@@ -56,7 +56,7 @@ _Alle üblichen Terminal-Funktionen, dazu Zustandserkennung und Orchestrierung f
 ### Workflow
 
 - **Befehlspalette** — Eigene Tastenkürzel und Aktionen — alles per Tastatur.
-- **Prompt-Vorlagen** — Praktische Vorlagen für claude / codex / shell, sofort per Tastendruck abrufbar.
+- **Prompt-Vorlagen** — Praktische Vorlagen für claude / codex / agy / grok / shell, sofort per Tastendruck abrufbar.
 - **Konfigurierbare Statusleiste** — Widgets per Drag-and-drop anordnen; jeder Agent-Typ bekommt seine eigene Konfiguration.
 - **Desktop-Benachrichtigungen** — 24 eingebaute Sounds + Ruhezeiten, nur wenn sich der Zustand eines Agents ändert.
 - **Themes live umschalten** — 10 eingebaute Themes, jederzeit wechseln, macOS und Windows.

@@ -56,7 +56,7 @@ _Semua fitur terminal biasa, plus kesadaran status dan orkestrasi untuk layar pe
 ### Alur
 
 - **Palet perintah** — Pintasan dan aksi yang bisa diatur. Semua bisa dikendalikan dari keyboard.
-- **Templat prompt** — Preset praktis untuk claude / codex / shell, sekali tekan.
+- **Templat prompt** — Preset praktis untuk claude / codex / agy / grok / shell, sekali tekan.
 - **Bar status yang bisa diatur** — Seret widget untuk menatanya; tiap jenis agent punya pengaturan sendiri.
 - **Notifikasi desktop** — 24 suara bawaan + jam tenang, hanya saat status agent berubah.
 - **Ganti tema seketika** — 10 tema bawaan, ganti kapan saja, macOS dan Windows.

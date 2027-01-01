@@ -51,6 +51,7 @@ import {
   isMacPlatform,
   isWindowsPlatform,
   registerTerminalFocus,
+  registerTerminalInputModes,
   resetDoubleTap,
 } from "../keybindings";
 import { shellQuotePaths } from "./shell-quote";
@@ -350,6 +351,7 @@ export function Terminal(props: TerminalProps) {
   // focus registry 注销函数 — 必须在同步 onCleanup 里调用
   //   (在异步 rAF 回调里调 onCleanup 时 owner 已丢失,注册会被静默忽略)
   let unregisterFocus: (() => void) | null = null;
+  let unregisterInputModes: (() => void) | null = null;
   // 卸载守卫:异步 spawn 链(rAF + 50ms + spawn await)期间组件可能先卸载.
   //   onCleanup 同步置 true;每个 await 后检查,确保 PTY / 监听器无论何时卸载都被清理.
   let disposed = false;
@@ -1884,6 +1886,10 @@ export function Terminal(props: TerminalProps) {
         unregisterFocus = registerTerminalFocus(terminalId, () => {
           term?.focus();
         });
+        unregisterInputModes = registerTerminalInputModes(terminalId, () => ({
+          bracketedPasteMode: Boolean(term?.modes.bracketedPasteMode),
+          applicationCursorKeysMode: Boolean(term?.modes.applicationCursorKeysMode),
+        }));
         props.onReady?.(terminalId);
 
         // G5:注册 scrollback 序列化(仅主窗口下的 slot 终端;浮窗独立窗口不启用 startScrollbackAutosave)。
@@ -2109,6 +2115,7 @@ export function Terminal(props: TerminalProps) {
     commandBlocks.length = 0;
     dragDropUnlisten?.();
     unregisterFocus?.();
+    unregisterInputModes?.();
     unregisterSnapshot?.();
     window.removeEventListener("keydown", onWinKeydown, true);
     window.removeEventListener("keyup", onWinKeyup, true);

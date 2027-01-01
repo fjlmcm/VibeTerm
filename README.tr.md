@@ -56,7 +56,7 @@ _Her zamanki terminal özellikleri, artı ekranı dolduran yapay zekâ ajanları
 ### Akış
 
 - **Komut paleti** — Özel kısayollar ve eylemler. Hepsini klavyeden yönet.
-- **Prompt şablonları** — claude / codex / shell için kullanışlı hazır şablonlar, bir tuş ötede.
+- **Prompt şablonları** — claude / codex / agy / grok / shell için kullanışlı hazır şablonlar, bir tuş ötede.
 - **Yapılandırılabilir durum çubuğu** — Widget'ları sürükleyerek diz; her ajan türünün kendi düzeni var.
 - **Masaüstü bildirimleri** — 24 yerleşik ses + sessiz saatler, yalnızca bir ajanın durumu değiştiğinde.
 - **Anında tema değişimi** — 10 yerleşik tema, istediğin zaman değiştir, macOS ve Windows.

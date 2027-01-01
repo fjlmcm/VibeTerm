@@ -53,7 +53,7 @@
   "features.palette.label": "命令面板",
   "features.palette.desc": "快捷键和动作都能自己配,键盘一把梭。",
   "features.prompts.label": "Prompt 模板",
-  "features.prompts.desc": "claude / codex / shell 常用的预设,随手就调。",
+  "features.prompts.desc": "claude / codex / agy / grok / shell 常用的预设,随手就调。",
   "features.statusbar.label": "状态栏随便配",
   "features.statusbar.desc": "拖一拖摆 widget,不同 agent 各用各的配置。",
   "features.notify.label": "桌面通知",

@@ -53,7 +53,7 @@
   "features.palette.label": "명령 팔레트",
   "features.palette.desc": "단축키와 액션을 직접 설정. 키보드만으로 다 됩니다.",
   "features.prompts.label": "프롬프트 프리셋",
-  "features.prompts.desc": "claude / codex / shell용 프리셋, 한 번에 호출.",
+  "features.prompts.desc": "claude / codex / agy / grok / shell용 프리셋, 한 번에 호출.",
   "features.statusbar.label": "설정 가능한 상태바",
   "features.statusbar.desc": "위젯을 드래그로 배치, 에이전트 종류별로 따로.",
   "features.notify.label": "데스크톱 알림",

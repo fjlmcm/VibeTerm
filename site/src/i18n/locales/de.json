@@ -53,7 +53,7 @@
   "features.palette.label": "Befehlspalette",
   "features.palette.desc": "Eigene Tastenkürzel und Aktionen — alles per Tastatur.",
   "features.prompts.label": "Prompt-Vorlagen",
-  "features.prompts.desc": "Praktische Vorlagen für claude / codex / shell, sofort per Tastendruck abrufbar.",
+  "features.prompts.desc": "Praktische Vorlagen für claude / codex / agy / grok / shell, sofort per Tastendruck abrufbar.",
   "features.statusbar.label": "Konfigurierbare Statusleiste",
   "features.statusbar.desc": "Widgets per Drag-and-drop anordnen; jeder Agent-Typ bekommt seine eigene Konfiguration.",
   "features.notify.label": "Desktop-Benachrichtigungen",

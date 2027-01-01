@@ -53,7 +53,7 @@
   "features.palette.label": "Komut paleti",
   "features.palette.desc": "Özel kısayollar ve eylemler. Hepsini klavyeden yönet.",
   "features.prompts.label": "Prompt şablonları",
-  "features.prompts.desc": "claude / codex / shell için kullanışlı hazır şablonlar, bir tuş ötede.",
+  "features.prompts.desc": "claude / codex / agy / grok / shell için kullanışlı hazır şablonlar, bir tuş ötede.",
   "features.statusbar.label": "Yapılandırılabilir durum çubuğu",
   "features.statusbar.desc": "Widget'ları sürükleyerek diz; her ajan türünün kendi düzeni var.",
   "features.notify.label": "Masaüstü bildirimleri",

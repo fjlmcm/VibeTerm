@@ -29,7 +29,17 @@ import {
   TerminalSquare,
   Trash2,
 } from "lucide-solid";
-import { ipc, t, Titlebar, promptDisplayName, truncateGraphemes } from "@vibeterm/ui-core";
+import {
+  ipc,
+  t,
+  Titlebar,
+  promptDisplayName,
+  promptDisplayContent,
+  promptStockName,
+  promptStockContent,
+  promptCategoryLabel,
+  truncateGraphemes,
+} from "@vibeterm/ui-core";
 import type { Theme, EnvFile, CliStatus, PromptsFile, PromptEntry, PromptKind } from "@vibeterm/ipc-types";
 import { ConfirmDialog, PromptDialog } from "./dialogs";
 import { StatuslineTab } from "./settings-statusline";
@@ -521,7 +531,12 @@ const PromptsTab: Component = () => {
 
   const startEdit = (p: PromptEntry) => {
     setDupIdErr(null);
-    setDraft({ origId: p.id, id: p.id, name: p.name, content: p.content });
+    setDraft({
+      origId: p.id,
+      id: p.id,
+      name: promptDisplayName(p),
+      content: promptDisplayContent(p),
+    });
   };
 
   const findDuplicateId = (f: PromptsFile, d: PromptDraft): string | null => {
@@ -538,11 +553,22 @@ const PromptsTab: Component = () => {
     }
     setDupIdErr(null);
     const nextId = d.id.trim() || d.origId;
+    const stockLocalName = promptStockName(nextId);
+    const stockLocalContent = promptStockContent(nextId);
     return {
       ...f,
-      prompts: f.prompts.map((p) =>
-        p.id === d.origId ? { ...p, id: nextId, name: d.name, content: d.content } : p,
-      ),
+      prompts: f.prompts.map((p) => {
+        if (p.id !== d.origId) return p;
+        const nextName =
+          p.name === p.id && stockLocalName !== undefined && d.name === stockLocalName
+            ? nextId
+            : d.name;
+        const nextContent =
+          stockLocalContent !== undefined && d.content === stockLocalContent && p.id === nextId
+            ? p.content
+            : d.content;
+        return { ...p, id: nextId, name: nextName, content: nextContent };
+      }),
     };
   };
 
@@ -706,7 +732,7 @@ const PromptsTab: Component = () => {
         {(target) => (
           <ConfirmDialog
             testid="prompts-delete-dialog"
-            message={t("prompts.confirm_delete", { name: target().name })}
+            message={t("prompts.confirm_delete", { name: promptDisplayName(target()) })}
             confirmLabel={t("prompts.delete")}
             danger
             onCancel={() => setPendingDelete(null)}
@@ -746,7 +772,9 @@ const KindToggle: Component<{ kind: PromptKind; active: PromptKind; onSelect: (k
         "font-size": "12px",
       }}
     >
-      <span style={{ "margin-right": "4px" }}>{p.kind === "agent" ? "✨" : "⌨"}</span>
+      <span style={{ display: "inline-flex", "align-items": "center", "margin-right": "5px", "vertical-align": "-1px" }}>
+        {p.kind === "agent" ? <Sparkles size={12} /> : <TerminalSquare size={12} />}
+      </span>
       {label()}
     </button>
   );
@@ -778,9 +806,16 @@ const PromptRow: Component<{
         fallback={
           <div style={{ display: "flex", "align-items": "center", "justify-content": "space-between", gap: "8px" }}>
             <div style={{ flex: 1, overflow: "hidden" }}>
-              <div style={{ "font-weight": 600, "font-size": "12px", color: "var(--color-text)" }}>{promptDisplayName(p.prompt)}</div>
-              <div style={{ "font-family": "var(--font-mono)", "font-size": "10px", color: "var(--color-text-2)", "white-space": "nowrap", overflow: "hidden", "text-overflow": "ellipsis", "margin-top": "2px" }}>
-                {truncateGraphemes(p.prompt.content.replace(/\n/g, " ⏎ "), 100)}
+              <div style={{ display: "flex", "align-items": "center", gap: "6px" }}>
+                <span style={{ "font-weight": 600, "font-size": "12px", color: "var(--color-text)" }}>{promptDisplayName(p.prompt)}</span>
+                <Show when={promptCategoryLabel(p.prompt)}>
+                  <span style={{ "font-size": "10px", color: "var(--color-text-2)", background: "color-mix(in srgb, var(--color-text) 7%, transparent)", padding: "1px 6px", "border-radius": "4px" }}>
+                    {promptCategoryLabel(p.prompt)}
+                  </span>
+                </Show>
+              </div>
+              <div style={{ "font-family": "var(--font-mono)", "font-size": "10px", color: "var(--color-text-2)", "white-space": "nowrap", overflow: "hidden", "text-overflow": "ellipsis", "margin-top": "3px" }}>
+                {truncateGraphemes(promptDisplayContent(p.prompt).replace(/\n/g, " ↵ "), 100)}
               </div>
             </div>
             <button onClick={() => p.onEdit()} style={btnStyle()} title={t("prompts.edit")}>

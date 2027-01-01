@@ -56,7 +56,7 @@ _Todos os recursos comuns de terminal, mais percepção de estado e orquestraç�
 ### Fluxo
 
 - **Paleta de comandos** — Atalhos e ações personalizáveis. Faça tudo pelo teclado.
-- **Modelos de prompt** — Predefinições práticas para claude / codex / shell, a uma tecla.
+- **Modelos de prompt** — Predefinições práticas para claude / codex / agy / grok / shell, a uma tecla.
 - **Barra de status configurável** — Arraste os widgets pra organizar; cada tipo de agente tem a própria configuração.
 - **Notificações na área de trabalho** — 24 sons embutidos + horas de silêncio, só quando o estado de um agente muda.
 - **Temas na hora** — 10 temas embutidos, troque quando quiser, macOS e Windows.

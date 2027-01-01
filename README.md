@@ -56,7 +56,7 @@ _All the usual terminal features, plus state-awareness and orchestration built f
 ### Workflow
 
 - **Command palette** — Custom keybindings and actions — drive the whole thing from the keyboard.
-- **Prompt presets** — Handy presets for claude / codex / shell, a keystroke away.
+- **Prompt presets** — Handy presets for claude / codex / agy / grok / shell, a keystroke away.
 - **Configurable status bar** — Drag the widgets around; each agent type gets its own layout.
 - **Desktop notifications** — 24 built-in sounds + quiet hours, only when an agent's state changes.
 - **Hot-swap themes** — 10 built-in themes, switch anytime, macOS and Windows.

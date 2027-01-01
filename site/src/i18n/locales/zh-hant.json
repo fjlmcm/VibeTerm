@@ -53,7 +53,7 @@
   "features.palette.label": "命令面板",
   "features.palette.desc": "快捷鍵和動作都能自己設,鍵盤全包了。",
   "features.prompts.label": "Prompt 範本",
-  "features.prompts.desc": "claude / codex / shell 常用的預設,隨手就叫。",
+  "features.prompts.desc": "claude / codex / agy / grok / shell 常用的預設,隨手就叫。",
   "features.statusbar.label": "狀態列隨便配",
   "features.statusbar.desc": "拖一拖擺 widget,不同 agent 各用各的設定。",
   "features.notify.label": "桌面通知",

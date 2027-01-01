@@ -53,7 +53,7 @@
   "features.palette.label": "Bảng lệnh",
   "features.palette.desc": "Phím tắt và hành động tùy chỉnh. Làm hết bằng bàn phím.",
   "features.prompts.label": "Mẫu prompt",
-  "features.prompts.desc": "Mẫu sẵn tiện lợi cho claude / codex / shell, chỉ một phím.",
+  "features.prompts.desc": "Mẫu sẵn tiện lợi cho claude / codex / agy / grok / shell, chỉ một phím.",
   "features.statusbar.label": "Thanh trạng thái tùy chỉnh",
   "features.statusbar.desc": "Kéo widget để sắp xếp; mỗi loại agent có cấu hình riêng.",
   "features.notify.label": "Thông báo trên màn hình",

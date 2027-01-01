@@ -53,7 +53,7 @@
   "features.palette.label": "Palette dei comandi",
   "features.palette.desc": "Scorciatoie e azioni personalizzabili. Tutto dalla tastiera.",
   "features.prompts.label": "Modelli di prompt",
-  "features.prompts.desc": "Preset comodi per claude / codex / shell, a un tasto.",
+  "features.prompts.desc": "Preset comodi per claude / codex / agy / grok / shell, a un tasto.",
   "features.statusbar.label": "Barra di stato configurabile",
   "features.statusbar.desc": "Trascina i widget per disporli; ogni tipo di agente ha la sua configurazione.",
   "features.notify.label": "Notifiche desktop",

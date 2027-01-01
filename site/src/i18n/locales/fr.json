@@ -53,7 +53,7 @@
   "features.palette.label": "Palette de commandes",
   "features.palette.desc": "Raccourcis et actions personnalisables. Tout se pilote au clavier.",
   "features.prompts.label": "Modèles de prompts",
-  "features.prompts.desc": "Des préréglages pratiques pour claude / codex / shell, à portée de touche.",
+  "features.prompts.desc": "Des préréglages pratiques pour claude / codex / agy / grok / shell, à portée de touche.",
   "features.statusbar.label": "Barre d'état configurable",
   "features.statusbar.desc": "Glissez les widgets pour les agencer ; chaque type d'agent a sa propre configuration.",
   "features.notify.label": "Notifications bureau",

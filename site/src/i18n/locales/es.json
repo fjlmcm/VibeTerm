@@ -53,7 +53,7 @@
   "features.palette.label": "Paleta de comandos",
   "features.palette.desc": "Atajos y acciones a tu medida. Todo con el teclado.",
   "features.prompts.label": "Plantillas de prompts",
-  "features.prompts.desc": "Ajustes prácticos para claude / codex / shell, a una tecla.",
+  "features.prompts.desc": "Ajustes prácticos para claude / codex / agy / grok / shell, a una tecla.",
   "features.statusbar.label": "Barra de estado configurable",
   "features.statusbar.desc": "Arrastra los widgets para ordenarlos; cada tipo de agente tiene su propia configuración.",
   "features.notify.label": "Notificaciones de escritorio",

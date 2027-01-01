@@ -53,7 +53,7 @@
   "features.palette.label": "コマンドパレット",
   "features.palette.desc": "キーバインドもアクションも自分で設定。キーボードだけで回せる。",
   "features.prompts.label": "プロンプト定型",
-  "features.prompts.desc": "claude / codex / shell のよく使う定型、すぐ呼べる。",
+  "features.prompts.desc": "claude / codex / agy / grok / shell のよく使う定型、すぐ呼べる。",
   "features.statusbar.label": "ステータスバー自由に",
   "features.statusbar.desc": "ウィジェットをドラッグで配置、agent の種類ごとに別設定。",
   "features.notify.label": "デスクトップ通知",

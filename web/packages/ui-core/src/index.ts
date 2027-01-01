@@ -3,10 +3,11 @@ export { playNotifySound, stopNotifySound, disposeNotifyAudio } from "./notify-a
 export * as theme from "./theme";
 export * as i18n from "./i18n";
 export * as split from "./split";
-export { t, tOr, promptDisplayName, promptDisplayContent, setLang, currentLang, LANGS, LANG_NAMES } from "./i18n";
+export { t, tOr, promptDisplayName, promptDisplayContent, promptStockName, promptStockContent, promptCategoryLabel, setLang, currentLang, LANGS, LANG_NAMES } from "./i18n";
 export type { Lang } from "./i18n";
 export { Terminal, getTerminalFontSize, setTerminalFontSize, requestRenderRepair, performEditCopy, performSelectAll, performFindInTerminal } from "./terminal";
 export { shellQuoteOne, shellQuotePaths } from "./terminal/shell-quote";
+export { countGraphemeSteps } from "./terminal/click-cursor";
 export {
   loadSavedScrollback,
   startScrollbackAutosave,
@@ -77,12 +78,14 @@ export {
   createKeybindingDispatcher,
   registerTerminalFocus,
   focusTerminal,
+  registerTerminalInputModes,
+  getTerminalInputModes,
   isMacPlatform,
   isWindowsPlatform,
   modKeyLabel,
   formatChord,
   isWebViewBrowserHotkey,
 } from "./keybindings";
-export type { ActionHandler, ActionMap } from "./keybindings";
+export type { ActionHandler, ActionMap, TerminalInputModes } from "./keybindings";
 export { clampMenuToViewport, menuClampRef } from "./menu-clamp";
 export { truncateGraphemes } from "./text";

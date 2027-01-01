@@ -56,7 +56,7 @@ _Đủ các tính năng terminal thường thấy, cộng thêm nhận biết tr
 ### Hiệu suất
 
 - **Bảng lệnh** — Phím tắt và hành động tùy chỉnh. Làm hết bằng bàn phím.
-- **Mẫu prompt** — Mẫu sẵn tiện lợi cho claude / codex / shell, chỉ một phím.
+- **Mẫu prompt** — Mẫu sẵn tiện lợi cho claude / codex / agy / grok / shell, chỉ một phím.
 - **Thanh trạng thái tùy chỉnh** — Kéo widget để sắp xếp; mỗi loại agent có cấu hình riêng.
 - **Thông báo trên màn hình** — 24 âm thanh tích hợp + giờ yên tĩnh, chỉ khi trạng thái agent đổi.
 - **Đổi giao diện tức thì** — 10 giao diện tích hợp, đổi bất cứ lúc nào, macOS và Windows.

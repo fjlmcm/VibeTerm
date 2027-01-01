@@ -56,7 +56,7 @@ _Tutte le solite funzioni di un terminale, più consapevolezza dello stato e orc
 ### Workflow
 
 - **Palette dei comandi** — Scorciatoie e azioni personalizzabili. Tutto dalla tastiera.
-- **Modelli di prompt** — Preset comodi per claude / codex / shell, a un tasto.
+- **Modelli di prompt** — Preset comodi per claude / codex / agy / grok / shell, a un tasto.
 - **Barra di stato configurabile** — Trascina i widget per disporli; ogni tipo di agente ha la sua configurazione.
 - **Notifiche desktop** — 24 suoni integrati + ore di silenzio, solo quando cambia lo stato di un agente.
 - **Temi al volo** — 10 temi integrati, cambiali quando vuoi, macOS e Windows.

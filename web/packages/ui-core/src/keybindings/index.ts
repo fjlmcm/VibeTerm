@@ -369,3 +369,26 @@ export function registerTerminalFocus(id: number, fn: () => void): () => void {
 export function focusTerminal(id: number): void {
   terminalFocusers.get(id)?.();
 }
+
+export interface TerminalInputModes {
+  bracketedPasteMode: boolean;
+  applicationCursorKeysMode: boolean;
+}
+
+const terminalInputModeGetters = new Map<number, () => TerminalInputModes>();
+
+export function registerTerminalInputModes(
+  id: number,
+  fn: () => TerminalInputModes,
+): () => void {
+  terminalInputModeGetters.set(id, fn);
+  return () => {
+    if (terminalInputModeGetters.get(id) === fn) {
+      terminalInputModeGetters.delete(id);
+    }
+  };
+}
+
+export function getTerminalInputModes(id: number): TerminalInputModes | undefined {
+  return terminalInputModeGetters.get(id)?.();
+}
