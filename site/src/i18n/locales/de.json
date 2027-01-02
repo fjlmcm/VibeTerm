@@ -120,7 +120,7 @@
   "download.build": "Oder aus dem Quellcode bauen",
   "footer.tagline": "Überall Funken, alles auf einen Blick.",
   "footer.license": "MIT License",
-  "footer.copyright": "© 2026 VibeTerm contributors",
+  "footer.copyright": "© 2026–2027 VibeTerm contributors",
   "footer.madeWith": "Tauri · Rust · SolidJS",
   "footer.repo": "Quellcode"
 }

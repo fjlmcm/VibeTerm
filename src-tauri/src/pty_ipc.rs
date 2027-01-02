@@ -492,7 +492,9 @@ pub(crate) fn spawn_headless_inner(
     // Mutex<Option<TerminalId>>,spawn 返回后回填;读线程 push/finish 对 None 容忍。
     let term_id_holder: Arc<std::sync::Mutex<Option<TerminalId>>> =
         Arc::new(std::sync::Mutex::new(None));
-    let status = Arc::new(std::sync::Mutex::new(StatusDetector::new(&command)));
+    let mut detector = StatusDetector::new(&command);
+    detector.set_waiting_confirm_ms(vibeterm_status::DEFAULT_WAITING_CONFIRM_MS);
+    let status = Arc::new(std::sync::Mutex::new(detector));
     let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let sink = HeadlessStatusSink {
         terminal_id_holder: term_id_holder.clone(),

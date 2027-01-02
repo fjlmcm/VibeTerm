@@ -29,6 +29,7 @@ export const CREDIT_GROUPS: CreditGroup[] = [
       { name: 'portable-pty', url: 'https://github.com/wezterm/wezterm', note: 'PTY abstraction' },
       { name: 'tokio', url: 'https://tokio.rs' },
       { name: 'serde', url: 'https://serde.rs' },
+      { name: 'specta', url: 'https://github.com/specta-rs/specta', note: 'Rust → TS IPC types' },
       { name: 'notify', url: 'https://github.com/notify-rs/notify' },
       { name: 'thiserror', url: 'https://github.com/dtolnay/thiserror' },
       { name: 'tracing', url: 'https://github.com/tokio-rs/tracing' },
@@ -48,6 +49,8 @@ export const CREDIT_GROUPS: CreditGroup[] = [
     id: 'inspiration',
     items: [
       { name: 'ccusage', url: 'https://github.com/ryoppippi/ccusage', note: '5h blocks & usage aggregation' },
+      { name: 'Ghostty', url: 'https://github.com/ghostty-org/ghostty', note: 'Terminal ergonomics & OSC 133 UX' },
+      { name: 'agentboard', url: 'https://github.com/backmeupplz/agentboard', note: 'Dependency unlocking & event streaming' },
       { name: 'WezTerm', url: 'https://github.com/wezterm/wezterm', note: 'PTY & terminal craft' },
       { name: 'Tabby', url: 'https://github.com/Eugeny/tabby', note: 'Terminal UX' },
       { name: 'Prowl', note: 'Agent status inspiration' },

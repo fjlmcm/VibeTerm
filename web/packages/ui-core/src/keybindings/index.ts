@@ -229,9 +229,15 @@ function ensureDoubleTapListeners(): void {
   window.addEventListener("mousedown", resetDoubleTap, true);
   window.addEventListener("copy", resetDoubleTap, true);
   window.addEventListener("paste", resetDoubleTap, true);
+  window.addEventListener("compositionstart", resetDoubleTap, true);
+  window.addEventListener("compositionend", resetDoubleTap, true);
   window.addEventListener(
     "keydown",
     (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) {
+        resetDoubleTap();
+        return;
+      }
       if (!MODIFIER_KEYS.has(e.key)) {
         resetDoubleTap();
         return;
@@ -248,6 +254,10 @@ function ensureDoubleTapListeners(): void {
   window.addEventListener(
     "keyup",
     (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) {
+        resetDoubleTap();
+        return;
+      }
       if (
         activeModDown &&
         e.key === activeModDown.key &&

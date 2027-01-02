@@ -120,7 +120,7 @@
   "download.build": "またはソースからビルド",
   "footer.tagline": "画面いっぱいの火花、ひと目で見渡す。",
   "footer.license": "MIT License",
-  "footer.copyright": "© 2026 VibeTerm contributors",
+  "footer.copyright": "© 2026–2027 VibeTerm contributors",
   "footer.madeWith": "Tauri · Rust · SolidJS",
   "footer.repo": "ソース"
 }

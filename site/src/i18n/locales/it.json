@@ -120,7 +120,7 @@
   "download.build": "Oppure compila dal sorgente",
   "footer.tagline": "Scintille ovunque, tutto in un colpo d'occhio.",
   "footer.license": "MIT License",
-  "footer.copyright": "© 2026 VibeTerm contributors",
+  "footer.copyright": "© 2026–2027 VibeTerm contributors",
   "footer.madeWith": "Tauri · Rust · SolidJS",
   "footer.repo": "Sorgente"
 }

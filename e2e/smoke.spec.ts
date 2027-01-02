@@ -2901,4 +2901,155 @@ test.describe("Windows UA 兼容与回归", () => {
     expect(instantState.focusedInPane2).toBe(true);
     expect(instantState.resizePtyCount).toBe(0);
   });
+
+  test("IME 健壮性:上翻历史自动回底、搜索框防误关、预编辑框主题配色、孤立合成态自愈与点击不乱移光标", async ({
+    page,
+  }) => {
+    await installTerminalWithPtyCapture(page);
+    await page.goto("/");
+    const host = page.locator('[data-terminal-id="1"]');
+    await host.waitFor({ state: "attached", timeout: 10_000 });
+
+    // 1) .xterm .composition-view 使用主题变量 --vt-term-bg/--vt-term-fg(不再硬编码 #000000)
+    const compColors = await page.evaluate(() => {
+      const rootStyle = getComputedStyle(document.documentElement);
+      const view = document.querySelector(".xterm .composition-view") as HTMLElement | null;
+      return {
+        termBgVar: rootStyle.getPropertyValue("--vt-term-bg").trim(),
+        termFgVar: rootStyle.getPropertyValue("--vt-term-fg").trim(),
+        compBg: view ? getComputedStyle(view).backgroundColor : "",
+        compShadow: view ? getComputedStyle(view).boxShadow : "",
+      };
+    });
+    expect(compColors.termBgVar).not.toBe("");
+    expect(compColors.termFgVar).not.toBe("");
+    expect(compColors.compBg).not.toBe("rgb(0, 0, 0)");
+    expect(compColors.compShadow).not.toBe("none");
+
+    // 2) 上翻历史后打中文(keydown 229 / compositionstart)立即滚回底部,不滞留历史区
+    const scrollAfterIme = await page.evaluate(async () => {
+      const h = document.querySelector('[data-terminal-id="1"]') as HTMLElement & {
+        __vibeterm_term__: {
+          write: (s: string, cb?: () => void) => void;
+          scrollToTop: () => void;
+          buffer: { active: { baseY: number; viewportY: number } };
+        };
+      };
+      const t = h.__vibeterm_term__;
+      const lines = Array.from({ length: 80 }, (_, i) => `history-line-${i + 1}`).join("\r\n") + "\r\n";
+      await new Promise<void>((r) => t.write(lines, r));
+      t.scrollToTop();
+      const before = t.buffer.active.viewportY;
+      const ta = h.querySelector(".xterm-helper-textarea") as HTMLTextAreaElement;
+      ta.focus();
+      const kd = new KeyboardEvent("keydown", { key: "Process", bubbles: true, cancelable: true });
+      Object.defineProperty(kd, "keyCode", { get: () => 229 });
+      ta.dispatchEvent(kd);
+      return {
+        before,
+        after: t.buffer.active.viewportY,
+        baseY: t.buffer.active.baseY,
+      };
+    });
+    expect(scrollAfterIme.before).toBe(0);
+    expect(scrollAfterIme.baseY).toBeGreaterThan(20);
+    expect(scrollAfterIme.after).toBe(scrollAfterIme.baseY);
+
+    // 3) 孤立 compositionstart 后 window.blur(如切桌面/切输入法漏发 compositionend)可正常恢复键盘输入,
+    //    且 WKWebView 独立 insertFromComposition(语音听写等无 compositionstart 直出)可单次直达 PTY
+    await page.evaluate(() => {
+      const ta = document.querySelector(".xterm-helper-textarea") as HTMLTextAreaElement;
+      ta.focus();
+      ta.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+      window.dispatchEvent(new Event("blur"));
+      ta.focus();
+      ta.value += "语音直出";
+      // Chromium 将未实现的 Level-2 inputType 归一为空串,用 defineProperty 模拟 WKWebView 真实派发
+      const ev = new InputEvent("input", {
+        data: "语音直出",
+        inputType: "insertText",
+        bubbles: true,
+        composed: true,
+      });
+      Object.defineProperty(ev, "inputType", { get: () => "insertFromComposition" });
+      ta.dispatchEvent(ev);
+    });
+    await expect(async () => {
+      expect(await decodedPtyWrites(page)).toContain("语音直出");
+    }).toPass({ timeout: 3000 });
+    await page.keyboard.type("ok");
+    await expect(async () => {
+      expect(await decodedPtyWrites(page)).toContain("ok");
+    }).toPass({ timeout: 3000 });
+
+    // 3b) IME 合成期敲击修饰键(如切中英文)会复位 DoubleTap 序列,绝不误弹 PromptPicker
+    await page.evaluate(() => {
+      const ta = document.querySelector(".xterm-helper-textarea") as HTMLTextAreaElement;
+      ta.focus();
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Control", bubbles: true }));
+      window.dispatchEvent(new KeyboardEvent("keyup", { key: "Control", bubbles: true }));
+      ta.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+      ta.dispatchEvent(new CompositionEvent("compositionend", { data: "", bubbles: true }));
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Control", bubbles: true }));
+      window.dispatchEvent(new KeyboardEvent("keyup", { key: "Control", bubbles: true }));
+    });
+    await expect(page.locator('[data-testid="prompt-picker"]')).toHaveCount(0);
+
+    // 4) 合成期间鼠标单击输入行不触发点击移光标方向键序列(\x1b[D / \x1b[C)
+    const beforeClickLen = (await decodedPtyWrites(page)).length;
+    await page.evaluate(async () => {
+      const h = document.querySelector('[data-terminal-id="1"]') as HTMLElement & {
+        __vibeterm_term__: { write: (s: string, cb?: () => void) => void };
+      };
+      await new Promise<void>((r) => h.__vibeterm_term__.write("\x1b]133;A\x07> \x1b]133;B\x07abcdef", r));
+      const ta = h.querySelector(".xterm-helper-textarea") as HTMLTextAreaElement;
+      const screen = h.querySelector(".xterm-screen") as HTMLElement;
+      const rect = screen.getBoundingClientRect();
+      ta.focus();
+      ta.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+      h.dispatchEvent(
+        new MouseEvent("mousedown", {
+          button: 0,
+          clientX: rect.left + 20,
+          clientY: rect.bottom - 10,
+          bubbles: true,
+        }),
+      );
+      ta.dispatchEvent(new CompositionEvent("compositionend", { data: "", bubbles: true }));
+      h.dispatchEvent(
+        new MouseEvent("mouseup", {
+          button: 0,
+          detail: 1,
+          clientX: rect.left + 20,
+          clientY: rect.bottom - 10,
+          bubbles: true,
+        }),
+      );
+    });
+    await page.waitForTimeout(100);
+    const deltaAfterClick = (await decodedPtyWrites(page)).slice(beforeClickLen);
+    expect(deltaAfterClick).not.toContain("\x1b[D");
+    expect(deltaAfterClick).not.toContain("\x1b[C");
+
+    // 5) 终端内搜索框(Windows UA 下 Mod=Control → Ctrl+F)在 IME 合成态按 Esc / Enter 绝不误关搜索框
+    await page.locator(".xterm-helper-textarea").focus();
+    await page.keyboard.press("Control+f");
+    const searchBox = page.locator('[data-testid="terminal-search"]');
+    const searchInput = page.locator('[data-testid="terminal-search-input"]');
+    await expect(searchBox).toBeVisible({ timeout: 3000 });
+    await page.evaluate(() => {
+      const inp = document.querySelector('[data-testid="terminal-search-input"]') as HTMLInputElement;
+      inp.focus();
+      const escIme = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+      Object.defineProperty(escIme, "keyCode", { get: () => 229 });
+      inp.dispatchEvent(escIme);
+      const enterIme = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+      Object.defineProperty(enterIme, "isComposing", { get: () => true });
+      inp.dispatchEvent(enterIme);
+    });
+    await expect(searchBox).toBeVisible();
+    // 真正非合成态 Esc 才正常关闭
+    await searchInput.press("Escape");
+    await expect(searchBox).toHaveCount(0);
+  });
 });

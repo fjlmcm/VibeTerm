@@ -79,9 +79,10 @@ export function computeTreeTaskOrder(tasks: TaskDto[]): TaskDto[] {
 }
 
 export function isTaskAttention(tk: TaskDto): boolean {
+  // 仅纳入确定性“需要人工介入”信号(授权/信任弹窗、验证失败、跨 Worktree 文件冲突);
+  // 启发式 `stalled`(长时间无 PTY 输出)仍保留侧栏橙红呼吸环视觉提示,但不误占“待介入”过滤与跳转。
   return (
     tk.status === "waiting_input" ||
-    tk.status === "stalled" ||
     tk.verify_status === "failed" ||
     tk.worker_phase === "verify_failed" ||
     Boolean(tk.conflict_files && tk.conflict_files.length > 0)
@@ -450,6 +451,7 @@ export const TaskList: Component<TaskListProps> = (props) => {
   createEffect(() => {
     if (!ctxMenu()) return;
     const onEsc = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
@@ -678,6 +680,19 @@ export const TaskList: Component<TaskListProps> = (props) => {
                     } as const;
                   };
 
+                  const statusTooltip = () => {
+                    const s = task().status;
+                    const collapsedBubbleWaiting =
+                      isCollapsed() && (childSummary()?.waiting ?? 0) > 0;
+                    if (s === "waiting_input" || collapsedBubbleWaiting) {
+                      return t("task.status.waiting_input");
+                    }
+                    if (s === "running") return t("task.status.running");
+                    if (s === "done") return t("task.status.done");
+                    if (s === "stalled") return t("task.status.stalled");
+                    return t("task.status.idle");
+                  };
+
                   return (
                     <div
                       class="task-row"
@@ -840,6 +855,7 @@ export const TaskList: Component<TaskListProps> = (props) => {
 
                         <span
                           data-testid={`task-status-dot-${task().id}`}
+                          title={statusTooltip()}
                           style={{
                             width: isChild() ? "6.5px" : "7px",
                             height: isChild() ? "6.5px" : "7px",

@@ -120,7 +120,7 @@
   "download.build": "Ou compilez depuis les sources",
   "footer.tagline": "Des étincelles partout, tout en un coup d'œil.",
   "footer.license": "MIT License",
-  "footer.copyright": "© 2026 VibeTerm contributors",
+  "footer.copyright": "© 2026–2027 VibeTerm contributors",
   "footer.madeWith": "Tauri · Rust · SolidJS",
   "footer.repo": "Source"
 }

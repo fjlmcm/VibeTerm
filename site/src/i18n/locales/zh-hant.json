@@ -120,7 +120,7 @@
   "download.build": "或者自己從原始碼編譯",
   "footer.tagline": "滿螢幕星火,一目了然。",
   "footer.license": "MIT License",
-  "footer.copyright": "© 2026 VibeTerm contributors",
+  "footer.copyright": "© 2026–2027 VibeTerm contributors",
   "footer.madeWith": "Tauri · Rust · SolidJS",
   "footer.repo": "原始碼"
 }

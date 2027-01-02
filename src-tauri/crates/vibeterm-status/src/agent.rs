@@ -107,54 +107,74 @@ macro_rules! agent_def {
     };
 }
 
+/// 匹配真实交互审批/信任菜单行首(兼容 `\n` / `\r` 换行、常见方框竖边 `│┃║|╭╰┌└├`、
+/// 选中光标 `❯>›●•▸►→` 与编号前缀 `1. `), 拦截正文叙述、引号、代码字符串与 git diff 中的误报。
+macro_rules! menu_pat {
+    ($body:literal) => {
+        concat!(
+            r"(?im)(?:^|\r)[ \t]*(?:[│┃║|╭╰┌└├]\s*)?(?:[❯>›●•▸►→]\s*)?(?:\d+\.\s*)?",
+            $body
+        )
+    };
+}
+
 /// 14 个 agent 的唯一数据源。新增 agent 只改这里(TS 镜像测试会提醒同步 ipc-types)。
 pub static AGENT_DEFS: [AgentDef; 14] = [
     // claude 真实授权 UI(2.x, 实测): 带框编号菜单
     //   "Do you want to proceed?  ❯ 1. Yes / 2. Yes, and don't ask again / 3. No, and tell Claude…"
-    // 信任框(实测): "❯ 1. Yes, I trust this folder / 2. No, exit"。
+    // 信任框(实测): "Do you trust the files in this folder? / ❯ 1. Yes, I trust this folder / 2. No, exit"。
     //   - claude 2.x 菜单根本不用 (y/n);
-    //   - "No, and tell Claude" 是授权菜单选项 3, 必与每个授权框同现 → 留它即可全覆盖。
+    //   - 全部行首锚定, 杜绝正文/代码/diff 里出现 "trust this folder" 或引号引用菜单文案时假闪黄灯。
     agent_def!(
         AgentKind::Claude,
         &["claude", "claude-code"],
         &["claude"],
         &[
-            r"(?i)\bno, and tell claude\b",      // 授权菜单选项 3, 菜单独有, 最稳
-            r"(?i)\byes, and don't ask again\b", // 授权菜单选项 2(避免正文 "don't ask again" 误报)
-            r"(?i)\btrust (the files|this folder)\b", // 首次进目录"信任此文件夹"(实测)
-            r"(?i)\bcontinue with this plan\?",  // plan 模式确认
+            menu_pat!(r"no, and tell claude\b"), // 授权菜单选项 3, 菜单独有, 最稳
+            menu_pat!(r"yes, and don't ask again\b"), // 授权菜单选项 2(避免正文 "don't ask again" 误报)
+            menu_pat!(r"do you trust the files in this folder\?"), // 首次进目录信任框标题
+            menu_pat!(r"yes, i trust this folder\b"), // 首次进目录信任框选项 1(替代泛词 "trust this folder")
+            menu_pat!(r"continue with this plan\?"),  // plan 模式确认
         ]
     ),
-    // codex 命令/编辑/权限/网络审批 & 信任框 UI(原生 Rust 二进制实测校准, 仅匹配菜单独有措辞)
+    // codex 命令/编辑/权限/网络审批 & 信任框 UI(原生 Rust 二进制实测校准):
+    //   - Codex 原生 TUI 使用编号菜单, 不用 (y/n) / [y/n], 移除后彻底消除测试日志与正文误报;
+    //   - 全部行首锚定(配合 AnsiStripper 的 CSI 行变化换行还原, 兼容 Ratatui / ConPTY 全屏框)。
     agent_def!(
         AgentKind::Codex,
         &["codex"],
         &["codex"],
         &[
-            r"(?i)\bwould you like to (run the following command|make the following edits|grant these permissions|send input to (the existing )?terminal)\?",
-            r"(?i)\bdo you want to approve network access to\b",
-            r"(?i)\bno, and tell codex what to do differently\b",
-            r"(?i)\bno, continue without running it\b",
-            r"(?i)\byes, and don't ask again for (this command|commands that start with|these files)\b",
-            r"(?i)\byes, and allow these permissions for this session\b",
-            r"(?i)\btrust all and continue\b",
-            r"(?i)\(y/n\)",
-            r"(?i)\[y/n\]",
+            menu_pat!(
+                r"would you like to (run the following command|make the following edits|grant these permissions|send input to (the existing )?terminal)\?"
+            ),
+            menu_pat!(r"do you want to approve network access to\b"),
+            menu_pat!(r"no, and tell codex what to do differently\b"),
+            menu_pat!(r"no, continue without running it\b"),
+            menu_pat!(
+                r"yes, and don't ask again for (this command|commands that start with|these files)\b"
+            ),
+            menu_pat!(r"yes, and allow these permissions for this session\b"),
+            menu_pat!(r"trust all and continue\b"),
         ]
     ),
-    // Google Antigravity CLI (`agy`) — 授权与项目信任菜单独有选项(二进制实测校准, 避开正文泛词)
+    // Google Antigravity CLI (`agy`) — 授权与项目信任菜单独有选项(行首锚定, 避开正文/代码/diff 误报)
     agent_def!(
         AgentKind::Agy,
         &["agy", "antigravity", "antigravity-cli"],
         &["antigravity-cli", "antigravity", "agy"],
         &[
-            r"(?i)\byes, and always (allow|grant permission)\b",
-            r"(?i)\bno, and always deny\b",
-            r"(?i)\byes, grant permission for\b",
-            r"(?i)\byes, allow (for this (conversation|task)|tool call|once|access|creation)\b",
-            r"(?i)\bno, (deny (tool call|permission|access|creation)|reject (this change|call))\b",
-            r"(?i)\bdo you trust the contents of this project\?",
-            r"(?i)\byes, i trust this folder\b",
+            menu_pat!(r"yes, and always (allow|grant permission)\b"),
+            menu_pat!(r"no, and always deny\b"),
+            menu_pat!(r"yes, grant permission for\b"),
+            menu_pat!(
+                r"yes, allow (for this (conversation|task)|tool call|once|access|creation)\b"
+            ),
+            menu_pat!(
+                r"no, (deny (tool call|permission|access|creation)|reject (this change|call))\b"
+            ),
+            menu_pat!(r"do you trust the contents of this project\?"),
+            menu_pat!(r"yes, i trust this folder\b"),
         ]
     ),
     // xAI Grok CLI (`grok` / Grok Build, 实际可执行目标常链接到 ~/.grok/[downloads/]agent-host*)
@@ -169,12 +189,12 @@ pub static AGENT_DEFS: [AgentDef; 14] = [
             ".grok\\downloads\\agent-host",
         ],
         &[
-            r"(?i)\bno, and tell grok\b",
-            r"(?i)\byes, and don't ask again\b",
-            r"(?i)\bno, reject \(type to add feedback\)",
-            r"(?i)\bdo you trust the contents of this directory\b",
-            r"(?i)\balways allow (this command|on all sessions)\b",
-            r"(?i)\byes, allow (edits in|once)\b",
+            menu_pat!(r"no, and tell grok\b"),
+            menu_pat!(r"yes, and don't ask again\b"),
+            menu_pat!(r"no, reject \(type to add feedback\)"),
+            menu_pat!(r"do you trust the contents of this directory\b"),
+            menu_pat!(r"always allow (this command|on all sessions)\b"),
+            menu_pat!(r"yes, allow (edits in|once)\b"),
         ]
     ),
     agent_def!(

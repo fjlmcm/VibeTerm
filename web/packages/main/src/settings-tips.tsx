@@ -100,7 +100,7 @@ export const TipsTab: Component<TipsTabProps> = (props) => {
       items: [
         {
           id: "fleet_legion",
-          badge: () => "vibeterm spawn · --verify · inbox",
+          badge: () => "vibeterm spawn · --after · --verify · watch · inbox",
           titleKey: "tips.card.fleet_legion.title",
           descKey: "tips.card.fleet_legion.desc",
           jumpTab: "terminal",

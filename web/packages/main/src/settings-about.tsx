@@ -13,11 +13,16 @@ const REPO_URL = "https://github.com/fjlmcm/VibeTerm";
 const FEATURES: { group: string; items: string[] }[] = [
   {
     group: "features.group.agent",
-    items: ["features.agent.sniff", "features.agent.monitor"],
+    items: ["features.agent.sniff", "features.agent.monitor", "features.agent.fleet"],
   },
   {
     group: "features.group.terminal",
-    items: ["features.terminal.split", "features.terminal.floating", "features.terminal.render"],
+    items: [
+      "features.terminal.split",
+      "features.terminal.floating",
+      "features.terminal.render",
+      "features.terminal.ux",
+    ],
   },
   {
     group: "features.group.productivity",
@@ -45,6 +50,8 @@ const PRINCIPLES = [
  *  url 只填确证的官方仓库;无法确证的留空(只列名 + 借鉴点,不编造链接)。 */
 const INSPIRATION: { name: string; by?: string; url?: string; note: string }[] = [
   { name: "ccusage", by: "ryoppippi", url: "https://github.com/ryoppippi/ccusage", note: "about.inspire.ccusage" },
+  { name: "Ghostty", by: "mitchellh", url: "https://github.com/ghostty-org/ghostty", note: "about.inspire.ghostty" },
+  { name: "agentboard", by: "backmeupplz", url: "https://github.com/backmeupplz/agentboard", note: "about.inspire.agentboard" },
   { name: "WezTerm", by: "wez", url: "https://github.com/wez/wezterm", note: "about.inspire.wezterm" },
   { name: "Tabby", by: "Eugeny", url: "https://github.com/Eugeny/tabby", note: "about.inspire.tabby" },
   { name: "Prowl", note: "about.inspire.prowl" },
@@ -55,9 +62,37 @@ const INSPIRATION: { name: string; by?: string; url?: string; note: string }[] =
 /** 技术栈致谢分组:组标题 i18n key + 依赖名(专有名词不翻译)。 */
 const CREDITS: { group: string; items: string[] }[] = [
   { group: "about.credits.framework", items: ["Tauri 2", "SolidJS", "xterm.js", "WebGL / fit / search / web-links / unicode-graphemes"] },
-  { group: "about.credits.rust", items: ["portable-pty", "tokio", "serde", "notify", "chrono", "tracing", "thiserror", "image", "blake3", "base64", "rodio", "which", "tempfile", "objc2", "window-vibrancy"] },
+  {
+    group: "about.credits.rust",
+    items: [
+      "portable-pty",
+      "tokio",
+      "serde",
+      "specta",
+      "notify",
+      "chrono",
+      "tracing",
+      "thiserror",
+      "image",
+      "blake3",
+      "base64",
+      "getrandom",
+      "rodio",
+      "which",
+      "tempfile",
+      "objc2",
+      "window-vibrancy",
+      "sysinfo",
+      "arboard",
+      "webview2-com",
+      "windows-sys",
+    ],
+  },
   { group: "about.credits.frontend", items: ["lucide-solid", "solid-dnd", "@tauri-apps/api", "@xterm/addon-serialize", "Vite"] },
-  { group: "about.credits.themes", items: ["Gruvbox", "Nord", "Tokyo Night", "Catppuccin", "Solarized"] },
+  {
+    group: "about.credits.themes",
+    items: ["Vibe", "Nord", "Tokyo Night", "Catppuccin", "Solarized", "GitHub Light", "One Dark Pro", "Gruvbox"],
+  },
 ];
 
 const card = (): Record<string, string> => ({

@@ -519,7 +519,7 @@ function App() {
     if (next >= 0 && next < order.length) setActiveTaskId(order[next].id);
   };
 
-  // 一键跳到下一个待介入任务(waiting_input 优先,其次验证失败/文件冲突/stalled)
+  // 一键跳到下一个待介入任务(waiting_input 优先,其次验证失败/文件冲突)
   const jumpAttentionTask = () => {
     const list = orderedTasks();
     if (list.length === 0) return;

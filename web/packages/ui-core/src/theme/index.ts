@@ -25,6 +25,9 @@ export function applyShellTheme(theme: Theme) {
   for (const [cssVar, themeKey] of Object.entries(SHELL_VAR_MAP)) {
     root.style.setProperty(cssVar, theme.shell[themeKey]);
   }
+  // 供 .xterm .composition-view 预编辑框与终端画布底色/前景色严丝合缝对齐(含亮色与非纯黑暗色主题)
+  root.style.setProperty("--vt-term-bg", theme.terminal.background);
+  root.style.setProperty("--vt-term-fg", theme.terminal.foreground);
   // 启动闪屏修复:缓存 bg + appearance 到 localStorage,下次启动 index.html
   // 内联脚本读出来先上色,跳过"白 → 紫 → 真色"三段闪烁。
   try {

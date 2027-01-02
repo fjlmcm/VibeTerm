@@ -354,6 +354,19 @@ pub(crate) fn poll_agent_turn_for_terminal(
     let (changed, just_completed) = tasks
         .set_agent_turn_done(task_id, term_id, done, turn_id.as_deref())
         .unwrap_or((false, false));
+    // transcript 刚确认本轮完成时,同步清理 StatusDetector 残留的 ring / pending_waiting /
+    // title_spinner / WaitingInput / Stalled,避免后续状态栏微重绘复活上一轮旧文本触发假"待介入"。
+    if just_completed || (changed && done) {
+        if let Some(d) = detector.as_ref() {
+            let flipped = d
+                .lock()
+                .ok()
+                .and_then(|mut det| det.mark_turn_completed().map(|s| (s, det.epoch())));
+            if let Some((s, epoch)) = flipped {
+                let _ = tasks.update_terminal_status_with_epoch(term_id, s, false, epoch);
+            }
+        }
+    }
     // 补发被吞的授权通知:上一轮的 agent_turn_done=Some(true) 残留期间,终端在聚合里被
     // 跳过 → 新一轮第一个授权框的 WaitingInput 跃迁不产生聚合变化、横幅被吞。此刻轮询把
     // done 翻回 false(changed && !done),若嗅探态已是 WaitingInput,把欠的通知补上。

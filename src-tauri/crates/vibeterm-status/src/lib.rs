@@ -27,8 +27,20 @@ const OSC_RATE_WINDOW_MS: u64 = 1000;
 /// 既容纳常见大载荷跨 chunk 不泄漏为 stdout, 又防止畸形未终结串永久吞噬后续提示。
 const STRING_SEQ_MAX_BYTES: usize = 64 * 1024;
 const CSI_MAX_BYTES: usize = 256;
-/// Stalled 默认阈值: agent 在 Idle 状态超过这个时间无任何输出 → Stalled
-const DEFAULT_STALL_THRESHOLD_MS: u64 = 5 * 60 * 1000;
+/// Stalled 默认阈值: agent 在提交或 spinner 活跃后持续无任何输出超此时间 → Stalled (15 分钟,
+/// 避免现代长推理 / 长工具调用 / 后台任务被 5 分钟阈值频繁误判)。
+const DEFAULT_STALL_THRESHOLD_MS: u64 = 15 * 60 * 1000;
+/// 真实 PTY 终端启用 `WaitingInput` 静默确认窗口的推荐时长(毫秒):
+/// 命中授权文案后静默满该时长且无后续流式正文覆盖才正式升为 `WaitingInput`, 消除流式输出闪假黄灯。
+pub const DEFAULT_WAITING_CONFIRM_MS: u64 = 500;
+/// 待确认 `WaitingInput` 期间若后续涌入超过此字节数的非命中可见输出, 视为流式正文/日志途经而非停在弹窗, 立即撤回。
+const PENDING_WAITING_CANCEL_BYTES: usize = 512;
+/// 已进入 `WaitingInput` 后的流式自愈滑动窗口(毫秒)与非命中可见字节阈值:
+/// 普通 1Hz TUI 计时器/后台任务栏重绘不会跨过阈值; 若 agent 持续流式输出正文/工具结果则自动逃逸回 `Running`。
+const WAITING_BURST_WINDOW_MS: u64 = 1500;
+const WAITING_BURST_ESCAPE_BYTES: usize = 1024;
+/// `set_agent_rules` 首次挂载规则时向前回扫 `ring` 的尾部字节上限(覆盖首屏信任/授权框, 避开更早的 shell 历史)。
+const STARTUP_BACKSCAN_BYTES: usize = 1024;
 /// match_waiting 扫描窗口在本次追加字节之前额外回看的字节数 —— 覆盖跨 chunk 被切开的
 /// 授权文案(单条 waiting pattern 远短于此).
 const MATCH_LOOKBACK: usize = 512;
@@ -70,11 +82,23 @@ pub struct StatusDetector {
     /// 本 detector 生命周期内是否曾 Running.
     /// 纯 idle 的终端 (新开窗口 + 无输入) 不应升 Stalled — "从来没活过" 不算 "卡住".
     has_been_running: bool,
-    /// 最近一次用户按键 / 写入 PTY 的时刻.
+    /// 最近一次用户提交指令的时刻(通过 `mark_user_input_bytes` 仅在真实提交非空输入回车时更新,
+    /// 方向键/Tab/Esc/草稿键入与空提示符误按回车均不触发)。
     /// Stalled 真实语义是"用户发指令但 agent 没回应",而非"用户离席,agent 空闲".
-    /// claude/codex 跑完任务停在 `>` 提示符长时间不动,不应被判为卡住.
-    /// 升 Stalled 要求 last_user_input_at > last_chunk_at — 用户是最新事件.
+    /// 升 Stalled 要求 last_user_input_at > last_chunk_at — 用户提交是最新事件.
     last_user_input_at: Option<Instant>,
+    /// 自上次提交以来用户是否输入/粘贴过实质内容(防空提示符误按回车后假报 Stalled)。
+    has_typed_since_submit: bool,
+    /// `WaitingInput` 静默确认窗口(毫秒): `0` = 立即生效(默认,保持同步单测确定性);
+    /// 真实 PTY 设为 `DEFAULT_WAITING_CONFIRM_MS` (500ms)。
+    waiting_confirm_ms: u64,
+    /// 已命中 `waiting_patterns` 但尚未静默满 `waiting_confirm_ms` 的待确认起点。
+    pending_waiting_at: Option<Instant>,
+    /// 待确认期间累计的后续非命中可见字节数; 超过 `PENDING_WAITING_CANCEL_BYTES` 立即撤回。
+    pending_after_bytes: usize,
+    /// 已进入 `WaitingInput` 后的流式自愈窗口起点与累计非命中可见字节数。
+    waiting_burst_start: Option<Instant>,
+    waiting_burst_bytes: usize,
     /// agent 在 OSC 0/2 窗口标题里编码工作态: 含 braille spinner(⠋⠙⠹…) = 正在思考/工作,
     /// 转静态(claude `✳` / codex 纯 cwd 名) = 本 turn 完成. claude/codex 官方行为
     /// (VS Code 也靠此识别 agent 终端). 这是 agent 自己发的语义信号, 比"输出时序"可靠.
@@ -134,6 +158,43 @@ pub fn is_pty_submit_input(data: &[u8]) -> bool {
         return true;
     }
     contains_subslice(data, b"\x1b[13u") || contains_subslice(data, b"\x1b[13;1u")
+}
+
+/// 判断一次写入是否包含除回车/控制中断键之外的实质输入内容(用于区分"输入/粘贴后回车"与"空提示符误按回车")。
+fn has_substantive_input(data: &[u8]) -> bool {
+    let mut i = 0;
+    while i < data.len() {
+        let b = data[i];
+        if b == 0x1b {
+            // 跳过 bracketed paste 定界符 `\x1b[200~` / `\x1b[201~` 与 Kitty 回车序列本身
+            if data[i..].starts_with(b"\x1b[200~") || data[i..].starts_with(b"\x1b[201~") {
+                i += 6;
+                continue;
+            }
+            if data[i..].starts_with(b"\x1b[13u") {
+                i += 5;
+                continue;
+            }
+            if data[i..].starts_with(b"\x1b[13;1u") {
+                i += 7;
+                continue;
+            }
+            let (consumed, _) = classify_pty_token(&data[i..]);
+            i += consumed.max(1);
+            continue;
+        }
+        // 可打印 ASCII(非纯空白)或非 ASCII UTF-8 字节视为实质输入
+        if (0x21..=0x7e).contains(&b) || b >= 0x80 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// 是否为会清空或取消当前草稿行的控制键(裸 Esc、Ctrl+C、Ctrl+D、Ctrl+U)。
+fn is_draft_cancel_input(data: &[u8]) -> bool {
+    matches!(data, b"\x1b" | b"\x03" | b"\x04" | b"\x15")
 }
 
 fn classify_pty_token(slice: &[u8]) -> (usize, PtyInputKind) {
@@ -295,6 +356,12 @@ impl StatusDetector {
             stall_threshold_ms: DEFAULT_STALL_THRESHOLD_MS,
             has_been_running: false,
             last_user_input_at: None,
+            has_typed_since_submit: false,
+            waiting_confirm_ms: 0,
+            pending_waiting_at: None,
+            pending_after_bytes: 0,
+            waiting_burst_start: None,
+            waiting_burst_bytes: 0,
             title_spinner: false,
             last_effort: None,
             bracketed_paste: false,
@@ -315,6 +382,42 @@ impl StatusDetector {
         self.epoch
     }
 
+    fn clear_pending_waiting(&mut self) {
+        self.pending_waiting_at = None;
+        self.pending_after_bytes = 0;
+    }
+
+    fn reset_waiting_burst(&mut self) {
+        self.waiting_burst_start = None;
+        self.waiting_burst_bytes = 0;
+    }
+
+    /// 配置 `WaitingInput` 静默确认窗口(毫秒): `0` = 立即生效; 真实 PTY 设为 `DEFAULT_WAITING_CONFIRM_MS`。
+    pub fn set_waiting_confirm_ms(&mut self, ms: u64) {
+        self.waiting_confirm_ms = ms;
+    }
+
+    /// 上层只读 transcript 轮询确认本终端当前轮已结束(`turn_done = true`)时调用:
+    /// 清空本轮残留的 `ring`、`pending_waiting_at`、`title_spinner` 与 `last_user_input_at`,
+    /// 防止收尾重绘或下一轮启动前把上一轮旧文本/旧状态复活为幽灵 `WaitingInput` 或 `Stalled`。
+    /// 若当前处于 `WaitingInput` 或 `Stalled`,同步回落到 `Idle`(推进 `epoch`)并返回 `Some(Idle)`。
+    pub fn mark_turn_completed(&mut self) -> Option<TaskStatus> {
+        self.ring.clear();
+        self.last_appended = 0;
+        self.clear_pending_waiting();
+        self.reset_waiting_burst();
+        self.title_spinner = false;
+        self.last_user_input_at = None;
+        self.has_typed_since_submit = false;
+        self.ansi_stripper.reset();
+        if matches!(self.current, TaskStatus::WaitingInput | TaskStatus::Stalled) {
+            self.set_status(TaskStatus::Idle);
+            self.idle_finalized_by_osc = false;
+            return Some(TaskStatus::Idle);
+        }
+        None
+    }
+
     /// 上层在 write_pty (用户键入 → PTY) 时调用. 标记用户当前正在等响应.
     /// 触发 Stalled 的必要条件之一: 此时间 > last_chunk_at.
     ///
@@ -324,11 +427,15 @@ impl StatusDetector {
     /// Stalled 检测被旁路。返回 Some(Running) 表示状态翻转(上层据此回写 registry)。
     pub fn mark_user_input(&mut self) -> Option<TaskStatus> {
         self.last_user_input_at = Some(Instant::now());
+        self.has_typed_since_submit = false;
+        self.clear_pending_waiting();
+        self.reset_waiting_burst();
         if self.current == TaskStatus::WaitingInput {
             self.set_status(TaskStatus::Running);
             self.idle_finalized_by_osc = false;
             self.has_been_running = true;
             self.ring.clear();
+            self.last_appended = 0;
             return Some(TaskStatus::Running);
         }
         None
@@ -336,16 +443,35 @@ impl StatusDetector {
 
     /// 按输入字节分类处理 PTY 写入:
     /// - `TerminalReport`(焦点/鼠标/CPR/DA/DECRPM/配色回报):完全忽略,不碰 `last_user_input_at`、不解除 `WaitingInput`;
-    /// - `MenuNavigation`(方向键/Tab/PgUp/PgDn):仅记录用户在交互,保持 `WaitingInput` 不闪灭;
-    /// - `UserAction`(回车/Esc/数字/y/n/文本输入等):解除 `WaitingInput` → `Running`。
+    /// - `MenuNavigation`(方向键/Tab/PgUp/PgDn):仅浏览选项/历史,不武装 Stalled、不解除 `WaitingInput`;
+    /// - `UserAction`(回车/Esc/数字/y/n/文本输入等):解除 `WaitingInput` / 撤回 `pending_waiting_at`,
+    ///   且**仅当真实提交非空输入回车**时更新 `last_user_input_at`,消除草稿键入/Esc/空回车误报 Stalled。
     pub fn mark_user_input_bytes(&mut self, data: &[u8]) -> Option<TaskStatus> {
         match classify_pty_input(data) {
-            PtyInputKind::TerminalReport => None,
-            PtyInputKind::MenuNavigation => {
-                self.last_user_input_at = Some(Instant::now());
+            PtyInputKind::TerminalReport | PtyInputKind::MenuNavigation => None,
+            PtyInputKind::UserAction => {
+                self.clear_pending_waiting();
+                self.reset_waiting_burst();
+                if is_pty_submit_input(data) {
+                    if self.has_typed_since_submit || has_substantive_input(data) {
+                        self.last_user_input_at = Some(Instant::now());
+                    }
+                    self.has_typed_since_submit = false;
+                } else if is_draft_cancel_input(data) {
+                    self.has_typed_since_submit = false;
+                } else if has_substantive_input(data) {
+                    self.has_typed_since_submit = true;
+                }
+                if self.current == TaskStatus::WaitingInput {
+                    self.set_status(TaskStatus::Running);
+                    self.idle_finalized_by_osc = false;
+                    self.has_been_running = true;
+                    self.ring.clear();
+                    self.last_appended = 0;
+                    return Some(TaskStatus::Running);
+                }
                 None
             }
-            PtyInputKind::UserAction => self.mark_user_input(),
         }
     }
 
@@ -364,6 +490,11 @@ impl StatusDetector {
         self.stall_enabled = false;
         self.title_spinner = false;
         self.ring.clear();
+        self.last_appended = 0;
+        self.clear_pending_waiting();
+        self.reset_waiting_burst();
+        self.last_user_input_at = None;
+        self.has_typed_since_submit = false;
         self.last_effort = None;
         self.ansi_stripper.reset();
         if matches!(self.current, TaskStatus::Stalled | TaskStatus::WaitingInput) {
@@ -381,7 +512,7 @@ impl StatusDetector {
     /// 关键修复:
     /// 1) 幂等守卫:同 kind 反复轮询(每 3s)直接 no-op,绝不中途 `ansi_stripper.reset()` 撕裂跨 chunk CSI;
     /// 2) 补扫首屏启动窗口:agent 启动 0~3s 内、规则尚未挂载前打印的信任/授权框已提前缓存在 `ring`,
-    ///    首次挂载规则时立即回扫尾部 4KB 触发 `WaitingInput`(同步推进 `epoch` 让上层回写并通知)。
+    ///    首次挂载规则时回扫尾部 1KB 并遵循 `waiting_confirm_ms`(已静默满窗口则立即触发, 否则进入待确认)。
     pub fn set_agent_rules(&mut self, kind: Option<&str>) {
         let next = kind.and_then(pick_rules);
         if self.agent_rules.map(|r| r.kind) == next.map(|r| r.kind) {
@@ -392,16 +523,31 @@ impl StatusDetector {
             Some(rules) => {
                 if self.current != TaskStatus::WaitingInput
                     && !self.ring.is_empty()
-                    && self.match_waiting_window(rules, 4096)
+                    && self.match_waiting_window(rules, STARTUP_BACKSCAN_BYTES)
                 {
-                    self.set_status(TaskStatus::WaitingInput);
-                    self.idle_finalized_by_osc = false;
+                    if self.waiting_confirm_ms == 0
+                        || self.last_chunk_at.elapsed()
+                            >= Duration::from_millis(self.waiting_confirm_ms)
+                    {
+                        self.clear_pending_waiting();
+                        self.set_status(TaskStatus::WaitingInput);
+                        self.idle_finalized_by_osc = false;
+                        self.reset_waiting_burst();
+                    } else if self.pending_waiting_at.is_none() {
+                        self.pending_waiting_at = Some(self.last_chunk_at);
+                        self.pending_after_bytes = 0;
+                    }
                 }
             }
             None => {
                 self.ansi_stripper.reset();
                 self.title_spinner = false;
                 self.ring.clear();
+                self.last_appended = 0;
+                self.clear_pending_waiting();
+                self.reset_waiting_burst();
+                self.last_user_input_at = None;
+                self.has_typed_since_submit = false;
                 self.last_effort = None;
                 if self.current == TaskStatus::WaitingInput {
                     self.set_status(TaskStatus::Idle);
@@ -463,6 +609,7 @@ impl StatusDetector {
         if self.current != TaskStatus::WaitingInput {
             self.ring.clear();
             self.last_appended = 0;
+            self.clear_pending_waiting();
         }
     }
 
@@ -471,6 +618,9 @@ impl StatusDetector {
     pub fn notify_input_submitted(&mut self) {
         self.idle_finalized_by_osc = false;
         self.last_user_input_at = Some(Instant::now());
+        self.has_typed_since_submit = false;
+        self.clear_pending_waiting();
+        self.reset_waiting_burst();
         self.ring.clear();
         self.last_appended = 0;
     }
@@ -602,10 +752,7 @@ impl StatusDetector {
                 // 供 0~3s 启动窗口内首次识别到 agent 时补扫信任/授权框)。
                 self.append_ring(append_slice);
                 if let Some(rules) = self.agent_rules {
-                    if self.current != TaskStatus::WaitingInput && self.match_waiting(rules) {
-                        self.set_status(TaskStatus::WaitingInput);
-                        self.idle_finalized_by_osc = false;
-                    }
+                    self.handle_waiting_rules(rules);
                 }
             }
             OscOutcome::None => {
@@ -620,10 +767,7 @@ impl StatusDetector {
                     // 始终剥离并维护 16KB ring,确保启动前 0~3s 尚未挂规则时的信任/授权框不丢失。
                     self.append_ring(append_slice);
                     if let Some(rules) = self.agent_rules {
-                        if self.current != TaskStatus::WaitingInput && self.match_waiting(rules) {
-                            self.set_status(TaskStatus::WaitingInput);
-                            self.idle_finalized_by_osc = false;
-                        }
+                        self.handle_waiting_rules(rules);
                     }
                 }
             }
@@ -647,8 +791,20 @@ impl StatusDetector {
         }
     }
 
-    /// 周期性 tick(由上层定时调用) — 检测 idle 超时 + stalled 超时。
+    /// 周期性 tick(由上层定时调用) — 推进待确认 WaitingInput + 检测 idle 超时 + stalled 超时。
     pub fn tick(&mut self) -> Option<TaskStatus> {
+        // 0) 待确认授权弹窗静默满 waiting_confirm_ms → 正式晋升 WaitingInput
+        if let Some(pending_at) = self.pending_waiting_at {
+            if pending_at.elapsed() >= Duration::from_millis(self.waiting_confirm_ms) {
+                self.clear_pending_waiting();
+                self.set_status(TaskStatus::WaitingInput);
+                self.idle_finalized_by_osc = false;
+                self.reset_waiting_burst();
+                return Some(TaskStatus::WaitingInput);
+            }
+            // 仍在确认窗口内:不提前回落 Idle,等待静默确认完成或被后续流式输出撤回。
+            return None;
+        }
         // 1) Running 持续 IDLE_TIMEOUT_MS 无输出 → Idle
         if self.current == TaskStatus::Running
             && self.last_chunk_at.elapsed() > Duration::from_millis(IDLE_TIMEOUT_MS)
@@ -699,6 +855,72 @@ impl StatusDetector {
                 self.ring.drain(0..(total - RING_SIZE));
             }
             self.ring.extend_from_slice(&stripped);
+        }
+    }
+
+    /// 统一处理 `waiting_patterns` 匹配、待确认静默窗口的流式撤回, 以及已进入 `WaitingInput` 后的流式突发自愈。
+    fn handle_waiting_rules(&mut self, rules: &'static agent::AgentDef) {
+        let appended = self.last_appended;
+        if self.current == TaskStatus::WaitingInput {
+            if appended == 0 {
+                return;
+            }
+            // 若本次新到达的块本身再次命中授权菜单(如 Ink/Ratatui 整帧重绘弹窗),
+            // 重置逃逸窗口,保持稳态 WaitingInput。
+            if self.match_waiting_window(rules, appended) {
+                self.reset_waiting_burst();
+                return;
+            }
+            // 否则在短滑动窗口内累计非命中可见输出: 1Hz TUI 计时器/状态栏小幅刷新不会越界;
+            // 若 agent 持续流式输出正文/工具结果(>= 1024B / 1.5s), 说明先前为误命中或弹窗已结束, 自动回 Running。
+            let now = Instant::now();
+            let reset_window = self.waiting_burst_start.is_none_or(|t| {
+                now.duration_since(t) > Duration::from_millis(WAITING_BURST_WINDOW_MS)
+            });
+            if reset_window {
+                self.waiting_burst_start = Some(now);
+                self.waiting_burst_bytes = appended;
+            } else {
+                self.waiting_burst_bytes = self.waiting_burst_bytes.saturating_add(appended);
+            }
+            if self.waiting_burst_bytes >= WAITING_BURST_ESCAPE_BYTES {
+                self.set_status(TaskStatus::Running);
+                self.idle_finalized_by_osc = false;
+                self.has_been_running = true;
+                self.ring.clear();
+                self.last_appended = 0;
+                self.reset_waiting_burst();
+            }
+            return;
+        }
+
+        if self.pending_waiting_at.is_some() {
+            if appended > 0 {
+                if self.match_waiting_window(rules, appended) {
+                    // 弹窗自身的后续选项(如 Codex 底部选项 3)命中:保留原起点并清零尾随字节。
+                    self.pending_after_bytes = 0;
+                } else {
+                    self.pending_after_bytes = self.pending_after_bytes.saturating_add(appended);
+                    if self.pending_after_bytes >= PENDING_WAITING_CANCEL_BYTES {
+                        // 命中后紧跟着大量非弹窗流式输出 → 必为正文/代码/日志途经,立即撤回待确认并清 ring!
+                        self.clear_pending_waiting();
+                        self.ring.clear();
+                        self.last_appended = 0;
+                    }
+                }
+            }
+            return;
+        }
+
+        if self.match_waiting(rules) {
+            if self.waiting_confirm_ms == 0 {
+                self.set_status(TaskStatus::WaitingInput);
+                self.idle_finalized_by_osc = false;
+                self.reset_waiting_burst();
+            } else {
+                self.pending_waiting_at = Some(Instant::now());
+                self.pending_after_bytes = 0;
+            }
         }
     }
 
@@ -1054,6 +1276,8 @@ impl StatusDetector {
                 // 仅 133/633;D 标记 idle_finalized_by_osc = true; A/B 在本就 Idle 时保留原值
                 // (支持 D 与 A 同 chunk 或相邻 chunk), 否则置 false(防启动 MOTD/首屏 prompt 误报完成)。
                 self.title_spinner = false;
+                self.clear_pending_waiting();
+                self.reset_waiting_burst();
                 let mut cleared = false;
                 if self.current == TaskStatus::WaitingInput {
                     self.ring.clear();
@@ -1069,6 +1293,8 @@ impl StatusDetector {
                 self.set_status(TaskStatus::Running);
                 self.idle_finalized_by_osc = false;
                 self.has_been_running = true;
+                self.clear_pending_waiting();
+                self.reset_waiting_burst();
                 // 状态转出 WaitingInput: 清空 ring, 否则旧的 `(y/n)` 等残留文本
                 // 会在下一个普通输出 chunk 触发 match_waiting, 把状态误弹回 WaitingInput.
                 self.ring.clear();
@@ -1078,6 +1304,8 @@ impl StatusDetector {
                 self.set_status(TaskStatus::Idle);
                 self.idle_finalized_by_osc = true;
                 self.title_spinner = false;
+                self.clear_pending_waiting();
+                self.reset_waiting_burst();
                 // 同上: 命令结束转 Idle 时清空 ring, 防残留确认提示误命中.
                 self.ring.clear();
                 (true, true)
@@ -1116,6 +1344,8 @@ impl StatusDetector {
             self.has_been_running = true;
             self.title_spinner = true;
             self.last_spinner_at = Some(Instant::now());
+            self.clear_pending_waiting();
+            self.reset_waiting_burst();
             self.ring.clear();
             TitleEffect::SpinnerActive
         } else if self.title_spinner {
@@ -1129,9 +1359,9 @@ impl StatusDetector {
             }
             self.title_flip_count += 1;
             self.title_spinner = false;
-            // 若前一个 chunk 已触发 WaitingInput(授权框先渲染、随后标题 spinner 才停),
-            // 严禁把 WaitingInput 覆盖回 Idle/标真完成,否则"待介入"黄灯闪一下就灭且误弹完成通知。
-            if self.current != TaskStatus::WaitingInput {
+            // 若前一个 chunk 已触发 WaitingInput 或处于待确认窗口(授权框先渲染、随后标题 spinner 才停),
+            // 严禁把 WaitingInput / 待确认覆盖回 Idle/标真完成,否则"待介入"黄灯闪一下就灭且误弹完成通知。
+            if self.current != TaskStatus::WaitingInput && self.pending_waiting_at.is_none() {
                 self.set_status(TaskStatus::Idle);
                 self.idle_finalized_by_osc = true;
             }
@@ -1481,6 +1711,9 @@ enum StripState {
     EscIntermediate,
     Csi {
         len: usize,
+        /// 解析首段十进制参数(如 `CSI row;col H` 中的 `row`), 供行变化时还原 `\n`
+        first_param: u16,
+        first_param_done: bool,
     },
     /// 控制字符串: OSC (`\x1b]`) / DCS (`\x1bP`) / APC (`\x1b_`) / PM (`\x1b^`) / SOS (`\x1bX`)
     StringSeq {
@@ -1494,16 +1727,20 @@ enum StripState {
 }
 
 /// 有状态 ANSI / 控制序列剥离器: 跨 chunk 处理 CSI、OSC、DCS、APC、PM、SOS、字符集指定,
-/// 并对未终结控制串设置上限防止畸形转义吞噬后续授权框。
+/// 并在 Ratatui/ConPTY 跨行光标定位时还原 `\n`、同行定位时补单空格, 防止粘连或合并多行破坏行首锚定正则。
 #[derive(Debug, Clone)]
 struct AnsiStripper {
     state: StripState,
+    last_csi_row: Option<u16>,
+    had_output_since_nl: bool,
 }
 
 impl Default for AnsiStripper {
     fn default() -> Self {
         Self {
             state: StripState::Ground,
+            last_csi_row: None,
+            had_output_since_nl: false,
         }
     }
 }
@@ -1511,11 +1748,17 @@ impl Default for AnsiStripper {
 impl AnsiStripper {
     fn reset(&mut self) {
         self.state = StripState::Ground;
+        self.last_csi_row = None;
+        self.had_output_since_nl = false;
     }
 
     fn dispatch_esc(&mut self, b: u8) {
         self.state = match b {
-            b'[' => StripState::Csi { len: 0 },
+            b'[' => StripState::Csi {
+                len: 0,
+                first_param: 0,
+                first_param_done: false,
+            },
             b']' => StripState::StringSeq {
                 is_osc: true,
                 len: 0,
@@ -1532,6 +1775,14 @@ impl AnsiStripper {
 
     fn strip(&mut self, input: &[u8]) -> Vec<u8> {
         if self.state == StripState::Ground && !input.contains(&0x1b) {
+            if let Some(&last) = input.last() {
+                if last == b'\n' {
+                    self.had_output_since_nl = false;
+                    self.last_csi_row = None;
+                } else {
+                    self.had_output_since_nl = last != b'\r';
+                }
+            }
             return input.to_vec();
         }
         let mut out = Vec::with_capacity(input.len());
@@ -1541,6 +1792,12 @@ impl AnsiStripper {
                     if b == 0x1b {
                         self.state = StripState::Esc;
                     } else {
+                        if b == b'\n' {
+                            self.had_output_since_nl = false;
+                            self.last_csi_row = None;
+                        } else {
+                            self.had_output_since_nl = b != b'\r';
+                        }
                         out.push(b);
                     }
                 }
@@ -1556,17 +1813,44 @@ impl AnsiStripper {
                         self.state = StripState::Ground;
                     }
                 }
-                StripState::Csi { len } => {
+                StripState::Csi {
+                    len,
+                    first_param,
+                    first_param_done,
+                } => {
                     if (0x40..=0x7e).contains(&b) {
-                        // ConPTY 常以光标移动 CSI(如 `\x1b[1C` / `\x1b[r;cH`)替代空格定位,
-                        // 直接剥离会粘连单词导致授权菜单正则失配; 仅在此类终结字节处补单个空格。
-                        if matches!(
-                            b,
-                            b'H' | b'f' | b'C' | b'E' | b'F' | b'G' | b'd' | b'A' | b'B'
-                        ) && !out.is_empty()
-                            && out.last() != Some(&b' ')
-                        {
-                            out.push(b' ');
+                        // 区分跨行光标定位(补 `\n`, 供全屏 Ratatui/ConPTY 还原视觉行边界)与
+                        // 同行水平光标移动(补单空格, 避免 ConPTY `\x1b[1C` / 同行 `\x1b[r;cH` 粘连单词)。
+                        match b {
+                            b'H' | b'f' => {
+                                let row = if first_param == 0 { 1 } else { first_param };
+                                let row_changed = self.last_csi_row.is_some_and(|prev| prev != row);
+                                self.last_csi_row = Some(row);
+                                if row_changed {
+                                    if self.had_output_since_nl {
+                                        out.push(b'\n');
+                                        self.had_output_since_nl = false;
+                                    }
+                                } else if !out.is_empty()
+                                    && !matches!(out.last(), Some(b' ' | b'\n' | b'\r'))
+                                {
+                                    out.push(b' ');
+                                }
+                            }
+                            b'A' | b'B' | b'E' | b'F' | b'd' => {
+                                self.last_csi_row = None;
+                                if self.had_output_since_nl {
+                                    out.push(b'\n');
+                                    self.had_output_since_nl = false;
+                                }
+                            }
+                            b'C' | b'G'
+                                if !out.is_empty()
+                                    && !matches!(out.last(), Some(b' ' | b'\n' | b'\r')) =>
+                            {
+                                out.push(b' ');
+                            }
+                            _ => {}
                         }
                         self.state = StripState::Ground;
                     } else if matches!(b, 0x07 | 0x18 | 0x1a) {
@@ -1576,7 +1860,25 @@ impl AnsiStripper {
                     } else if len + 1 >= CSI_MAX_BYTES {
                         self.state = StripState::Ground;
                     } else {
-                        self.state = StripState::Csi { len: len + 1 };
+                        let (next_param, next_done) = if !first_param_done {
+                            if b.is_ascii_digit() {
+                                (
+                                    first_param
+                                        .saturating_mul(10)
+                                        .saturating_add(u16::from(b - b'0')),
+                                    false,
+                                )
+                            } else {
+                                (first_param, true)
+                            }
+                        } else {
+                            (first_param, true)
+                        };
+                        self.state = StripState::Csi {
+                            len: len + 1,
+                            first_param: next_param,
+                            first_param_done: next_done,
+                        };
                     }
                 }
                 StripState::StringSeq { is_osc, len } => {
@@ -2474,7 +2776,7 @@ mod logic_fix_tests {
         assert_eq!(d.current(), TaskStatus::Idle);
 
         // set_agent_rules(None) 清理 WaitingInput → Idle、ring、title_spinner、last_effort 并推进 epoch
-        let _ = d.feed(b"\x1b]0;\xe2\xa0\x8b working\x07thinking with high effort");
+        let _ = d.feed(b"\x1b]0;\xe2\xa0\x8b working\x07thinking with high effort\n");
         let _ = d.feed(b"3. No, and tell Claude what to do differently");
         assert_eq!(d.current(), TaskStatus::WaitingInput);
         assert_eq!(d.last_effort(), Some("high"));
@@ -2535,7 +2837,7 @@ mod logic_fix_tests {
         assert_eq!(aider.current(), TaskStatus::Running);
 
         let mut claude = StatusDetector::new("claude");
-        let _ = claude.feed(b"Please don't ask again in the docs.");
+        let _ = claude.feed(b"Please don't ask again in the docs.\n");
         assert_eq!(claude.current(), TaskStatus::Running);
         let _ = claude.feed(b"2. Yes, and don't ask again");
         assert_eq!(claude.current(), TaskStatus::WaitingInput);
@@ -2546,19 +2848,23 @@ mod logic_fix_tests {
         let _ = kimi.feed("是否同意修改？".as_bytes());
         assert_eq!(kimi.current(), TaskStatus::WaitingInput);
 
+        // Codex 使用编号菜单, 不应被日志/正文中的 (Y/n) / [y/n] 误触发; Gemini 等仍支持大小写无关 (Y/n)
         let mut codex = StatusDetector::new("codex");
-        let _ = codex.feed(b"Proceed? (Y/n)");
-        assert_eq!(codex.current(), TaskStatus::WaitingInput);
+        let _ = codex.feed(b"Proceed? (Y/n)\nConfirm [y/n]\n");
+        assert_eq!(codex.current(), TaskStatus::Running);
+        let mut gemini = StatusDetector::new("gemini");
+        let _ = gemini.feed(b"Proceed? (Y/n)");
+        assert_eq!(gemini.current(), TaskStatus::WaitingInput);
 
         // agy / grok: 普通模型叙述不闪假黄灯, 真实授权菜单项精准进 WaitingInput
         let mut agy = StatusDetector::new("agy");
-        let _ = agy.feed(b"Do you want to proceed with refactoring the module?");
+        let _ = agy.feed(b"Do you want to proceed with refactoring the module?\n");
         assert_eq!(agy.current(), TaskStatus::Running);
         let _ = agy.feed(b"2. Yes, and always allow for commands that start with 'cargo test'");
         assert_eq!(agy.current(), TaskStatus::WaitingInput);
 
         let mut grok = StatusDetector::new("grok");
-        let _ = grok.feed(b"Always allow sufficient buffer capacity before reading.");
+        let _ = grok.feed(b"Always allow sufficient buffer capacity before reading.\n");
         assert_eq!(grok.current(), TaskStatus::Running);
         let _ = grok.feed(b"3. No, and tell Grok what to do differently");
         assert_eq!(grok.current(), TaskStatus::WaitingInput);
@@ -2567,7 +2873,7 @@ mod logic_fix_tests {
         let mut d4 = StatusDetector::new("claude");
         let mut malformed = b"\x1b]0;".to_vec();
         malformed.extend(vec![b'z'; STRING_SEQ_MAX_BYTES + 16]);
-        malformed.extend_from_slice(b"3. No, and tell Claude what to do differently");
+        malformed.extend_from_slice(b"\n3. No, and tell Claude what to do differently");
         let _ = d4.feed(&malformed);
         assert_eq!(d4.current(), TaskStatus::WaitingInput);
 
@@ -2912,5 +3218,181 @@ mod logic_fix_tests {
         assert_eq!(d.current(), TaskStatus::WaitingInput);
         assert!(!d.title_spinner);
         assert!(!d.idle_by_osc());
+    }
+
+    /// 误报回归 1: 行首锚定拦截正文叙述、引号、源码字符串、git diff 与 Codex (y/n);
+    /// 同时 AnsiStripper 还原 Ratatui/ConPTY 跨行 CSI 定位 `\n`, 真实全屏审批框照常命中。
+    #[test]
+    fn line_anchored_patterns_block_prose_diffs_and_keep_ratatui_boxes() {
+        for (agent, noise) in [
+            (
+                "claude",
+                "We should trust this folder before running tests.\n",
+            ),
+            (
+                "claude",
+                "Click \"No, and tell Claude\" or 'Yes, and don't ask again'.\n",
+            ),
+            (
+                "claude",
+                "+            menu_pat!(r\"yes, i trust this folder\\b\"),\n",
+            ),
+            ("codex", "git apply patch? (y/n) or [y/n] in log output\n"),
+            (
+                "codex",
+                "Docs mention \"No, and tell Codex what to do differently\".\n",
+            ),
+            (
+                "agy",
+                "User reported seeing 'Yes, I trust this folder' on startup.\n",
+            ),
+            (
+                "agy",
+                "-  > Yes, I trust this folder\n+  > Yes, allow once\n",
+            ),
+            ("agy", "src/agent.rs:150: r\"(?i)\\byes, allow once\\b\"\n"),
+            (
+                "grok",
+                "Test asserts \"No, and tell Grok\" appears in menu.\n",
+            ),
+        ] {
+            let mut d = StatusDetector::new(agent);
+            let _ = d.feed(noise.as_bytes());
+            assert_eq!(
+                d.current(),
+                TaskStatus::Running,
+                "{agent} must not false-trigger WaitingInput on noise: {noise:?}"
+            );
+        }
+
+        // Ratatui / ConPTY 无字面 `\n` 的多行光标定位弹窗: 必须还原行边界并准确命中
+        let mut codex = StatusDetector::new("codex");
+        let _ = codex.feed(
+            b"\x1b[10;1H\xe2\x94\x8c\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\x1b[11;1H\xe2\x94\x82 1. Yes, proceed\x1b[12;1H\xe2\x94\x82 2. No, and tell Codex what to do differently",
+        );
+        assert_eq!(codex.current(), TaskStatus::WaitingInput);
+
+        // 跨 chunk 换行定位同样保留行边界
+        let mut agy = StatusDetector::new("agy");
+        let _ = agy.feed(b"\x1b[8;1HProject permissions:");
+        let _ = agy.feed(b"\x1b[9;1H> Yes, I trust this folder");
+        assert_eq!(agy.current(), TaskStatus::WaitingInput);
+    }
+
+    /// 误报回归 2: `waiting_confirm_ms` 静默确认窗口拦截流式途经误报(后续正文流式输出或新 spinner 帧撤回),
+    /// 真弹窗静默满窗口(含随后标题 spinner 停止)稳定晋升 `WaitingInput`。
+    #[test]
+    fn waiting_confirm_window_filters_streaming_and_promotes_settled_prompt() {
+        // A) 流式途经命中后紧跟 >=512B 正常输出 → 撤回待确认, 全程绝不闪 WaitingInput
+        let mut stream_d = StatusDetector::new("agy");
+        stream_d.set_waiting_confirm_ms(60);
+        let _ = stream_d.feed(b"> Yes, I trust this folder\n");
+        assert_eq!(stream_d.current(), TaskStatus::Running);
+        let _ = stream_d.feed(&[b'a'; 300]);
+        let _ = stream_d.feed(&[b'b'; 300]);
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert_eq!(stream_d.tick(), None);
+        assert_eq!(stream_d.current(), TaskStatus::Running);
+
+        // B) 待确认期间新到达标题 spinner 帧 → 撤回待确认
+        let mut spin_d = StatusDetector::new("claude");
+        spin_d.set_waiting_confirm_ms(60);
+        let _ = spin_d.feed(b"3. No, and tell Claude what to do differently\n");
+        assert_eq!(spin_d.current(), TaskStatus::Running);
+        let _ = spin_d.feed(b"\x1b]0;\xe2\xa0\x8b Claude Code\x07");
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert_eq!(spin_d.tick(), None);
+        assert_eq!(spin_d.current(), TaskStatus::Running);
+
+        // C) 真实弹窗: chunk 1 命中 + chunk 2 标题 spinner 停 + 少量 footer 提示 → 静默满窗口后稳定晋升 WaitingInput
+        let mut real_d = StatusDetector::new("claude");
+        real_d.set_waiting_confirm_ms(60);
+        let _ = real_d.feed(b"\x1b]0;\xe2\xa0\x8b Claude Code\x07");
+        let _ = real_d.feed(b"3. No, and tell Claude what to do differently\r\n");
+        let _ = real_d.feed(b"\x1b]0;\xe2\x9c\xb3 Claude Code\x07  Esc to cancel\r\n");
+        assert_eq!(
+            real_d.current(),
+            TaskStatus::Running,
+            "spinner stop during pending confirm must not jump to Idle"
+        );
+        assert!(!real_d.idle_by_osc());
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert_eq!(real_d.tick(), Some(TaskStatus::WaitingInput));
+        assert_eq!(real_d.current(), TaskStatus::WaitingInput);
+    }
+
+    /// 误报回归 3: 已进入 WaitingInput 后, TUI 小幅重绘/弹窗重绘维持稳态, 而持续流式突发(>=1024B/1.5s)自动自愈回 Running。
+    #[test]
+    fn waiting_input_survives_footer_redraw_and_escapes_streaming_burst() {
+        let mut d = StatusDetector::new("agy");
+        let _ = d.feed(b"> Yes, I trust this folder\n");
+        assert_eq!(d.current(), TaskStatus::WaitingInput);
+
+        // 1) 少量状态栏刷新(~200B)不脱离 WaitingInput
+        let _ = d.feed(&[b'.'; 200]);
+        assert_eq!(d.current(), TaskStatus::WaitingInput);
+
+        // 2) TUI 重绘弹窗自身(即使重复多次)重置逃逸累计, 稳态保持 WaitingInput
+        for _ in 0..8 {
+            let _ = d.feed(b"> Yes, I trust this folder\n  No, exit\n");
+        }
+        assert_eq!(d.current(), TaskStatus::WaitingInput);
+
+        // 3) 持续流式非命中输出 >=1024B → 自动自愈回 Running 并清 ring
+        let _ = d.feed(&[b'x'; 600]);
+        let _ = d.feed(&[b'y'; 600]);
+        assert_eq!(d.current(), TaskStatus::Running);
+        assert!(d.ring.is_empty());
+    }
+
+    /// 误报回归 4: 方向键/Tab/Esc/草稿键入/空行回车不武装 Stalled; 仅输入实质内容后回车才武装;
+    /// 且 `mark_turn_completed()` 清空旧 ring / WaitingInput / title_spinner 杜绝幽灵复燃。
+    #[test]
+    fn non_submit_keys_do_not_stall_and_turn_completed_clears_stale_state() {
+        let mut d = StatusDetector::new("agy");
+        d.enable_stall_detection(50);
+        let _ = d.feed(b"Done.\n");
+        std::thread::sleep(std::time::Duration::from_millis(IDLE_TIMEOUT_MS + 60));
+        assert_eq!(d.tick(), Some(TaskStatus::Idle));
+
+        // 导航键、Esc、草稿未提交、空行回车均不得触发 Stalled
+        for non_submit in [
+            b"\x1b[A".as_slice(),
+            b"\t",
+            b"\x1b",
+            b"\x7f",
+            b"draft text without enter",
+            b"\x03", // Ctrl+C 清掉草稿
+            b"\r",   // 空提示符误按回车
+        ] {
+            let _ = d.mark_user_input_bytes(non_submit);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert_eq!(
+            d.tick(),
+            None,
+            "navigation/draft/empty-enter must never trigger false Stalled"
+        );
+
+        // 真实输入内容 + 回车且 agent 彻底静默 → 正常触发 Stalled
+        let _ = d.mark_user_input_bytes(b"fix the bug");
+        let _ = d.mark_user_input_bytes(b"\r");
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert_eq!(d.tick(), Some(TaskStatus::Stalled));
+
+        // mark_turn_completed 清理 Stalled/WaitingInput/ring/title_spinner, 后续微重绘不会复活旧文本
+        let mut d2 = StatusDetector::new("agy");
+        let _ = d2.feed(b"\x1b]0;\xe2\xa0\x8b working\x07\n> Yes, I trust this folder\n");
+        assert_eq!(d2.current(), TaskStatus::WaitingInput);
+        let before_ep = d2.epoch();
+        assert_eq!(d2.mark_turn_completed(), Some(TaskStatus::Idle));
+        assert_eq!(d2.current(), TaskStatus::Idle);
+        assert!(d2.epoch() > before_ep);
+        assert!(!d2.title_spinner);
+        assert!(d2.ring.is_empty());
+
+        // 随后状态栏微重绘绝不能借旧 ring 复活 WaitingInput
+        let _ = d2.feed(b"footer 00:01");
+        assert_eq!(d2.current(), TaskStatus::Running);
     }
 }

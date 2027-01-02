@@ -184,7 +184,8 @@ function activeModalDialog(): Element | null {
 }
 
 // 仅在按住 Cmd/Ctrl 修饰键时才把 xterm 悬停链接光标切成手型 pointer,
-// 消除「未按修饰键就出现 👆 手型、普通左键点了却无反应」的误导体验。
+// 消除「未按修饰键就出现 👆 手型、普通左键点了却无反应」的误导体验;
+// 同步为 .xterm .composition-view 注入主题自适应样式(覆盖 xterm.css 硬编码黑底白字)。
 function ensureTerminalLinkCursorStyles() {
   if (typeof document === "undefined") return;
   if (document.head.querySelector("style[data-vibeterm-link-cursor]")) return;
@@ -198,6 +199,12 @@ function ensureTerminalLinkCursorStyles() {
 .terminal-host:not([data-link-mod="1"]) .xterm.enable-mouse-events.xterm-cursor-pointer,
 .terminal-host:not([data-link-mod="1"]) .xterm.enable-mouse-events .xterm-cursor-pointer {
   cursor: default;
+}
+.xterm .composition-view {
+  background: var(--vt-term-bg, var(--color-bg));
+  color: var(--vt-term-fg, var(--color-text));
+  box-shadow: inset 0 -1.5px 0 var(--color-accent);
+  border-radius: 2px;
 }
 `;
   document.head.appendChild(style);
@@ -930,6 +937,7 @@ export function Terminal(props: TerminalProps) {
     if (disposed) return;
     dismissLinkHint();
     closeCtxMenu();
+    resetImeState();
     if (focusInHost()) {
       term?.blur();
     }
@@ -1266,19 +1274,56 @@ export function Terminal(props: TerminalProps) {
   // Win32 Input Mode 孤儿 keyup 防护:onWinKeydown 或 customKeyEventHandler 拦截 keydown 后,
   // 若对应 keyup 仍落进 xterm._keyUp,win32InputMode 会给 ConPTY 发一条无配对 keydown 的 kd=0 序列。
   const suppressedKeyCodes = new Set<string>();
-  // CJK IME 合成态:由 compositionstart/end 维护,比 keydown 的 isComposing/keyCode===229 可靠。
+  // CJK IME 合成态:由 compositionstart/update/end 维护,比 keydown 的 isComposing/keyCode===229 可靠。
   // WKWebView 下拼音选词「提交候选的数字键 keydown」常不带这俩标记 → 漏进 PTY(打中文成 2112)。
-  // 合成期间用本标志在 customKeyEventHandler 里一律拦下。
+  // 同时记录最近一次合成活动时间,防止输入法异常切换未发 compositionend 时永久锁死终端键盘。
   let composing = false;
+  let lastCompositionActivityAt = 0;
   // compositionend 后 xterm CompositionHelper 要 setTimeout(0) 才读 textarea.value.substring(start)
   // 提交合成结果,并且**设计上**会把这一拍里合成后追加的字符一起带出(源码注释:"pick up any
-  // characters after the composition")。标点键提交拼音时("zhongwen,")compositionend 与
-  // 标点的 insertText 在同一事件链里:组件若直送 "," 再清空 value → xterm 读到空串,中文丢;
-  // 若直送但不清空 → xterm 再把 "," 带出一次,双发(e2e 已实锤)。所以这一拍内组件完全让路。
+  // characters after the composition")。优先直接读 xterm 内部 `_compositionHelper._isSendingComposition`
+  // 消除"双 setTimeout(0) 宏任务间隙吞字"竞态; 仅在未来版本改名私有字段时退回本地 finalizing 标志。
   let finalizing = false;
   let finalizingTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearFinalizing = () => {
+    finalizing = false;
+    if (finalizingTimer !== null) {
+      clearTimeout(finalizingTimer);
+      finalizingTimer = null;
+    }
+  };
+  const resetImeState = () => {
+    composing = false;
+    lastCompositionActivityAt = 0;
+    clearFinalizing();
+    suppressedKeyCodes.clear();
+  };
+  const isXtermSendingComposition = (): boolean => {
+    const ch = (
+      term as (XTerm & { _core?: { _compositionHelper?: { _isSendingComposition?: boolean } } }) | null
+    )?._core?._compositionHelper;
+    if (typeof ch?._isSendingComposition === "boolean") {
+      return ch._isSendingComposition;
+    }
+    return finalizing;
+  };
+  const ensureScrolledToBottomForIme = () => {
+    if (!term) return;
+    if (term.buffer.active.viewportY !== term.buffer.active.baseY) {
+      scrollTerminalToBottom();
+    }
+    const core = (term as (XTerm & { _core?: { _syncTextArea?: () => void } }) | null)?._core;
+    core?._syncTextArea?.();
+  };
   const onCompositionStart = () => {
+    clearFinalizing();
     composing = true;
+    lastCompositionActivityAt = performance.now();
+    ensureScrolledToBottomForIme();
+  };
+  const onCompositionUpdate = () => {
+    composing = true;
+    lastCompositionActivityAt = performance.now();
   };
   const onCompositionEnd = () => {
     composing = false;
@@ -1289,12 +1334,8 @@ export function Terminal(props: TerminalProps) {
       finalizingTimer = null;
     }, 0);
   };
-  const onCompositionReset = () => {
-    composing = false;
-  };
   const onTextareaBlur = () => {
-    composing = false;
-    suppressedKeyCodes.clear();
+    resetImeState();
   };
 
   // IME 直提交字符的事件驱动直送(v1.1.4 的 textarea 差分方案对第三方 IME 无效,复盘):
@@ -1305,7 +1346,8 @@ export function Terminal(props: TerminalProps) {
   //   系统拼音是同步落值所以差分能中 —— 时序赌博,不同 IME 结果不同。
   // 修法:彻底不赌时序。keydown 229 一律拦下(customKeyEventHandler,路径唯一化,
   //   xterm 的差分路径不再参与);字符到达的唯一可靠信号是 input 事件本身 ——
-  //   非合成态的 insertText 直接 term.input() 送 PTY,与到达时机无关。
+  //   非合成态的 insertText(及无 compositionend 归属的独立 insertFromComposition,如语音听写)
+  //   直接 term.input() 送 PTY,与到达时机无关。
   // 必须挂 hostEl capture 而非 textarea(v1.1.5 双发复盘):xterm 原生 _inputEvent
   //   也是 textarea capture 监听,条件 `!_keyDownSeen` —— 快速连敲时 insertText 落值
   //   已晚于 keyup(_keyDownSeen 已清 false),它会自己 triggerDataEvent 发一次;
@@ -1319,12 +1361,17 @@ export function Terminal(props: TerminalProps) {
     const ie = ev as InputEvent;
     if (ie.target !== term?.textarea) return;
     if (ie.isComposing || composing) return;
-    if (ie.inputType !== "insertText" || !ie.data) return;
-    // 祖先 capture 截走,xterm 原生 _inputEvent 永远看不到非合成 insertText。
-    ev.stopPropagation();
-    // compositionend 后的 finalizing 一拍:字符已在 textarea.value 里排在合成文本之后,
+    const isDirectInsert =
+      ie.inputType === "insertText" || ie.inputType === "insertFromComposition";
+    if (!isDirectInsert || !ie.data) return;
+    // compositionend 后 xterm 正在 flush 合成文本的同一拍:字符已在 textarea.value 里排在合成文本之后,
     // xterm 的 timer 会连同合成文本一次性送出 —— 这里不直送、不清空,否则丢字或双发。
-    if (finalizing) return;
+    if (isXtermSendingComposition()) {
+      ev.stopPropagation();
+      return;
+    }
+    // 祖先 capture 截走,xterm 原生 _inputEvent 永远看不到非合成直提交文本。
+    ev.stopPropagation();
     // xterm 6.1 对大写字母 / 空格 / Option / 死键走 _keyPress(或无障碍模式 _keyDown)发送并置位标志,
     // 随后浏览器仍派发 insertText input —— 若不守门会重复送一次(双输入)。
     const core = (
@@ -1356,8 +1403,10 @@ export function Terminal(props: TerminalProps) {
     if (e.key !== "Meta" && e.key !== "Control") {
       dismissLinkHint();
     }
-    // CJK IME 合成期间不拦截快捷键 — 让 IME 自己消费 Enter / Esc / 上下选词.
-    if (e.isComposing || e.keyCode === 229 || composing) return;
+    // CJK IME 合成期间不拦截普通快捷键 — 让 IME 自己消费 Enter / Esc / 上下选词;
+    // 但 macOS 下非 229/非 isComposing 的 Cmd 组合键(如 Cmd+C/V/F)绝不被残留 composing 锁死。
+    if (e.isComposing || e.keyCode === 229) return;
+    if (composing && !(isMacPlatform() && e.metaKey && !e.ctrlKey && !e.altKey)) return;
 
     if (!focusInHost()) return;
     if (terminalId === null || !term) return;
@@ -1434,6 +1483,7 @@ export function Terminal(props: TerminalProps) {
   const onWinBlur = () => {
     setHostLinkModifier(false);
     dismissLinkHint();
+    resetImeState();
   };
 
   // 统一打开终端链接(去重 250ms 防止双通道重复触发;自动补齐相对路径实时 CWD 与首选编辑器参数)
@@ -1710,11 +1760,23 @@ export function Terminal(props: TerminalProps) {
     }
   };
 
-  // 鼠标左键单击输入行移动光标:记录 mousedown 起点与时间以排除拖拽选区
-  let mouseDownInfo: { x: number; y: number; t: number; button: number } | null = null;
+  // 鼠标左键单击输入行移动光标:记录 mousedown 起点、时间与 IME 合成态,排除拖拽选区与合成期误点
+  let mouseDownInfo: {
+    x: number;
+    y: number;
+    t: number;
+    button: number;
+    startedDuringIme: boolean;
+  } | null = null;
   const onHostMouseDown = (e: MouseEvent) => {
     if (e.button === 0) {
-      mouseDownInfo = { x: e.clientX, y: e.clientY, t: e.timeStamp, button: e.button };
+      mouseDownInfo = {
+        x: e.clientX,
+        y: e.clientY,
+        t: e.timeStamp,
+        button: e.button,
+        startedDuringIme: composing || isXtermSendingComposition(),
+      };
     } else {
       mouseDownInfo = null;
     }
@@ -1723,6 +1785,7 @@ export function Terminal(props: TerminalProps) {
     const info = mouseDownInfo;
     mouseDownInfo = null;
     if (!info || !term || terminalId === null) return;
+    if (info.startedDuringIme || composing || isXtermSendingComposition()) return;
     if (e.button !== 0 || e.detail !== 1) return;
     if (e.metaKey || e.ctrlKey || e.shiftKey) return;
     if (e.timeStamp - info.t > 450) return;
@@ -1973,14 +2036,34 @@ export function Terminal(props: TerminalProps) {
         if (e.type === "keydown" && e.code) suppressedKeyCodes.add(e.code);
         return false;
       }
-      if (composing || e.isComposing || e.keyCode === 229) {
-        if (e.keyCode === 229) {
-          const core = (
-            term as (XTerm & { _core?: { _keyPressHandled?: boolean } }) | null
-          )?._core;
-          if (core) core._keyPressHandled = false;
+      // 孤立 composing 自愈:若输入法切中英/异常中断漏发 compositionend(且 textarea 已空超 1.5s,
+      // 或用户显式触发 Ctrl/Cmd 控制组合键),主动解除 composing 防终端键盘永久卡死。
+      if (composing && !e.isComposing && e.keyCode !== 229) {
+        const isStaleEmpty =
+          (term?.textarea?.value ?? "") === "" &&
+          performance.now() - lastCompositionActivityAt > 1500;
+        if (isStaleEmpty || e.metaKey || (e.ctrlKey && !e.altKey)) {
+          composing = false;
         }
-        if (e.type === "keydown" && e.code) suppressedKeyCodes.add(e.code);
+      }
+      if (composing || e.isComposing || e.keyCode === 229) {
+        if (e.type === "keydown") {
+          // 补齐被 customKeyEventHandler 短接掉的 xterm scrollOnUserInput:
+          // 上翻历史后直接打中文立即滚回底部并同步 textarea 坐标,避免 IME 候选框漂移。
+          ensureScrolledToBottomForIme();
+          if (e.keyCode === 229) {
+            const core = (
+              term as (XTerm & {
+                _core?: { _keyPressHandled?: boolean; _keyDownHandled?: boolean };
+              }) | null
+            )?._core;
+            if (core) {
+              core._keyPressHandled = false;
+              core._keyDownHandled = false;
+            }
+          }
+          if (e.code) suppressedKeyCodes.add(e.code);
+        }
         return false;
       }
       const xt = term as (XTerm & {
@@ -2051,12 +2134,12 @@ export function Terminal(props: TerminalProps) {
       if (e.type === "keydown" && e.code) suppressedKeyCodes.delete(e.code);
       return true;
     });
-    // compositionstart/end 在 xterm 自己的隐藏 textarea 上触发 — 在此订阅维护合成态。
+    // compositionstart/update/end 在 xterm 自己的隐藏 textarea 上触发 — 在此订阅维护合成态。
     const ta = term.textarea;
     if (ta) {
       ta.addEventListener("compositionstart", onCompositionStart);
+      ta.addEventListener("compositionupdate", onCompositionUpdate);
       ta.addEventListener("compositionend", onCompositionEnd);
-      ta.addEventListener("compositioncancel", onCompositionReset);
       ta.addEventListener("blur", onTextareaBlur);
     }
     // 直送监听挂 hostEl capture(不挂 textarea):见 onHostInputCapture 注释。
@@ -2261,6 +2344,17 @@ export function Terminal(props: TerminalProps) {
           }, delayMs);
         }
 
+        // 粘贴图片/文本与键盘监听 — 紧随 PTY 就绪即刻挂载,不被后续异步 drag-drop 订阅阻塞
+        window.addEventListener("keydown", onWinKeydown, true);
+        window.addEventListener("keyup", onWinKeyup, true);
+        window.addEventListener("paste", onWinPaste, true);
+        // 拦截 WKWebView 默认右键(Cut/Copy/Paste/Spelling/AutoFill…),
+        // 改用自定义 i18n ContextMenu(仅终端区生效)
+        hostEl.addEventListener("contextmenu", onHostContextMenu);
+        // Cmd+C / 自动复制与右键菜单 Copy 走同一 grapheme 守门:xterm 选区可能切在宽字符
+        // /代理对/ZWJ 中间,normalizeGraphemes 防撕裂(CJK 一等公民红线)。
+        hostEl.addEventListener("copy", onHostCopy, true);
+
         // Tauri 2 native drag-drop — 仅处理 drop 事件;事件全 webview 广播,
         // 按可见态与 hostEl 的 viewport 矩形过滤,确保多终端布局下命中正确实例
         try {
@@ -2286,7 +2380,7 @@ export function Terminal(props: TerminalProps) {
             term.paste(text);
           });
           // 订阅返回前组件可能已卸载:onCleanup 调过的 dragDropUnlisten?.() 此时还是 null,
-          // 监听器永不释放 — 这里立即注销并退出,不再注册 window 监听器。
+          // 监听器永不释放 — 这里立即注销并退出。
           if (disposed) {
             dragDropUnlisten?.();
             dragDropUnlisten = null;
@@ -2295,18 +2389,6 @@ export function Terminal(props: TerminalProps) {
         } catch (e) {
           console.warn("[terminal] drag-drop subscribe failed", e);
         }
-
-        // 粘贴图片/文本 — 双入口 window 级 capture(键盘 + 右键菜单)
-        window.addEventListener("keydown", onWinKeydown, true);
-        window.addEventListener("keyup", onWinKeyup, true);
-        window.addEventListener("blur", onWinBlur);
-        window.addEventListener("paste", onWinPaste, true);
-        // 拦截 WKWebView 默认右键(Cut/Copy/Paste/Spelling/AutoFill…),
-        // 改用自定义 i18n ContextMenu(仅终端区生效)
-        hostEl.addEventListener("contextmenu", onHostContextMenu);
-        // Cmd+C / 自动复制与右键菜单 Copy 走同一 grapheme 守门:xterm 选区可能切在宽字符
-        // /代理对/ZWJ 中间,normalizeGraphemes 防撕裂(CJK 一等公民红线)。
-        hostEl.addEventListener("copy", onHostCopy, true);
       } catch (e) {
         console.error("[terminal] spawn failed", e);
       }
@@ -2337,6 +2419,7 @@ export function Terminal(props: TerminalProps) {
     // 点进终端 / app 焦点回归 → fit + PTY 尺寸断言,详见 reconcileSize 注释。
     hostEl.addEventListener("focusin", reconcileSize);
     window.addEventListener("focus", onWinFocus);
+    window.addEventListener("blur", onWinBlur);
 
     // IntersectionObserver 负责捕捉真正的 display:none 切入/切出(如弹出/收回浮窗),
     // 同时在 xterm 内置 IO 触发后紧随其后压回隐藏任务的 RenderService 暂停态。
@@ -2469,6 +2552,7 @@ export function Terminal(props: TerminalProps) {
   createEffect(() => {
     if (!ctxMenu()) return;
     const onEsc = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
@@ -2534,11 +2618,10 @@ export function Terminal(props: TerminalProps) {
     hostEl?.removeEventListener("mousedown", onHostMouseDown);
     hostEl?.removeEventListener("mouseup", onHostMouseUp);
     term?.textarea?.removeEventListener("compositionstart", onCompositionStart);
+    term?.textarea?.removeEventListener("compositionupdate", onCompositionUpdate);
     term?.textarea?.removeEventListener("compositionend", onCompositionEnd);
-    term?.textarea?.removeEventListener("compositioncancel", onCompositionReset);
     term?.textarea?.removeEventListener("blur", onTextareaBlur);
-    suppressedKeyCodes.clear();
-    if (finalizingTimer !== null) clearTimeout(finalizingTimer);
+    resetImeState();
     hostEl?.removeEventListener("input", onHostInputCapture, true);
     resizeObserver?.disconnect();
     intersectionObserver?.disconnect();
@@ -2557,6 +2640,8 @@ export function Terminal(props: TerminalProps) {
 
   // 搜索浮层 — 输入框 + 上/下/关闭;Enter=findNext,Shift+Enter=findPrev,Esc=close
   const onSearchKeydown = (e: KeyboardEvent) => {
+    // IME 组合态下 Enter=确认英文/候选、Esc=取消候选,绝不劫持为搜索跳转或关闭搜索框
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === "Escape") {
       e.preventDefault();
       closeSearch();

@@ -3955,6 +3955,22 @@ async fn inspect_running_worker(ctx: &Arc<BridgeContext>, snap: ManagedWorker) {
             let _ =
                 ctx.tasks
                     .set_agent_turn_done(snap.task_id, term_id, true, r.turn_id.as_deref());
+            if let Some(det) = ctx
+                .status_detectors
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&term_id).cloned())
+            {
+                let flipped = det
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.mark_turn_completed().map(|s| (s, g.epoch())));
+                if let Some((s, epoch)) = flipped {
+                    let _ = ctx
+                        .tasks
+                        .update_terminal_status_with_epoch(term_id, s, false, epoch);
+                }
+            }
             let summary_text = if r.text.trim().is_empty() {
                 "(completed turn with tool actions)".into()
             } else {

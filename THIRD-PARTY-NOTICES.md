@@ -42,7 +42,8 @@ https://www.mozilla.org/en-US/MPL/2.0/.
 | `notify` | CC0-1.0 | https://github.com/notify-rs/notify |
 | `tracing` / `tracing-subscriber` | MIT | https://github.com/tokio-rs/tracing |
 | `thiserror` | MIT / Apache-2.0 | https://github.com/dtolnay/thiserror |
-| `dirs`, `which`, `base64`, `sysinfo` (Windows) | MIT / Apache-2.0 | crates.io |
+| `specta` | MIT | https://github.com/specta-rs/specta |
+| `dirs`, `which`, `base64`, `getrandom`, `sysinfo` / `arboard` / `webview2-com` / `windows-sys` (Windows) | MIT / Apache-2.0 | crates.io |
 
 ### Frontend (`web/packages/`)
 
@@ -112,8 +113,12 @@ the local GitHub CLI (`gh pr view`) to display pull-request status for the activ
 repository **only** when explicitly enabled by the user in statusline settings.
 
 No telemetry or user data is uploaded, and there is no hidden background polling or
-automatic installation. Agent configuration and session files are only read locally;
-VibeTerm does not write to `~/.claude` or `~/.codex`.
+automatic installation. Agent status sniffing and usage reading are strictly read-only
+and never touch your agent settings or business Git repositories. When the optional
+Cross-Task AI Bridge & Fleet feature is enabled, VibeTerm binds a local authenticated
+`127.0.0.1` loopback bridge and manages one reversible `vibeterm/SKILL.md` file
+(tagged `managed-by: vibeterm`, never overwriting user-authored files and removed
+automatically when disabled).
 
 ---
 
@@ -123,6 +128,8 @@ Several parts of VibeTerm were informed by reading these projects — design and
 approach only; no third-party code is redistributed:
 
 - **ccusage** (ryoppippi, MIT) — usage aggregation, 5-hour block algorithm — https://github.com/ryoppippi/ccusage
+- **Ghostty** (mitchellh, MIT) — click-to-move cursor, split zoom, OSC 133 command navigation & terminal ergonomics — https://github.com/ghostty-org/ghostty
+- **agentboard** (backmeupplz, MIT) — declarative `--after` dependency unlocking, streaming `watch` events & self-documenting agent CLI protocol — https://github.com/backmeupplz/agentboard
 - **WezTerm** (wez, MIT) — macOS clipboard file-URL handling — https://github.com/wez/wezterm
 - **Tabby** (Eugeny, MIT) — window vibrancy & n-ary split recursion — https://github.com/Eugeny/tabby
 - **Prowl** — process-level agent classification

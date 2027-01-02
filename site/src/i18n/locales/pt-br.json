@@ -120,7 +120,7 @@
   "download.build": "Ou compile a partir do código",
   "footer.tagline": "Faíscas por toda parte, tudo num relance.",
   "footer.license": "MIT License",
-  "footer.copyright": "© 2026 VibeTerm contributors",
+  "footer.copyright": "© 2026–2027 VibeTerm contributors",
   "footer.madeWith": "Tauri · Rust · SolidJS",
   "footer.repo": "Código"
 }

@@ -120,7 +120,7 @@
   "download.build": "Or build it from source",
   "footer.tagline": "Sparks everywhere, clear at a glance.",
   "footer.license": "MIT License",
-  "footer.copyright": "© 2026 VibeTerm contributors",
+  "footer.copyright": "© 2026–2027 VibeTerm contributors",
   "footer.madeWith": "Tauri · Rust · SolidJS",
   "footer.repo": "Source"
 }
