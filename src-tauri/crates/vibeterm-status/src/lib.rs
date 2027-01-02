@@ -266,11 +266,22 @@ impl StatusDetector {
         self.bracketed_paste
     }
 
+    /// 跨任务桥接向空闲终端写入新一轮程序化输入前调用:清空历史 `ring` 残留文本,
+    /// 防止 TUI 回显本次粘贴文本时在 `MATCH_LOOKBACK` 回看窗口内误命中上一轮对话残留的授权字样而假闪黄灯中断回车提交。
+    pub fn prepare_programmatic_input(&mut self) {
+        if self.current != TaskStatus::WaitingInput {
+            self.ring.clear();
+            self.last_appended = 0;
+        }
+    }
+
     /// 跨任务桥接向本终端提交新一轮输入(`\r`)时调用:清除上一条命令残留的 `idle_finalized_by_osc`,
     /// 确保后续完成检测只认本次提交之后新到达的 `OSC 133;D` / 输出完成信号。
     pub fn notify_input_submitted(&mut self) {
         self.idle_finalized_by_osc = false;
         self.last_user_input_at = Some(Instant::now());
+        self.ring.clear();
+        self.last_appended = 0;
     }
 
     fn scan_terminal_modes(&mut self, chunk: &[u8]) {

@@ -700,13 +700,13 @@ export const TaskList: Component<TaskListProps> = (props) => {
                       onContextMenu={(e) => onCtxMenu(e, task())}
                       style={{
                         position: "relative",
-                        margin: "1px 6px",
-                        padding: isChild() ? "6px 8px 6px 20px" : "7px 8px",
+                        margin: "1px 5px",
+                        padding: isChild() ? "4px 7px 4px 18px" : "4.5px 7px",
                         "border-radius": "var(--r-sm, 6px)",
                         cursor: "pointer",
                         display: "flex",
-                        "align-items": "center",
-                        gap: "7px",
+                        "flex-direction": "column",
+                        gap: "2px",
                         animation:
                           flashingId() === task().id
                             ? "task-flash 0.7s ease-out"
@@ -776,8 +776,8 @@ export const TaskList: Component<TaskListProps> = (props) => {
                               style={{
                                 position: "absolute",
                                 left: "2px",
-                                top: "7px",
-                                bottom: "7px",
+                                top: "5px",
+                                bottom: "5px",
                                 width: "2.5px",
                                 background: agentColor(k()),
                                 "border-radius": "2px",
@@ -789,75 +789,77 @@ export const TaskList: Component<TaskListProps> = (props) => {
                         }}
                       </Show>
 
-                      {/* 父工头折叠/展开切换箭头 */}
-                      <Show when={childSummary()}>
-                        <button
-                          type="button"
-                          data-testid={`task-collapse-btn-${task().id}`}
-                          aria-expanded={!isCollapsed()}
-                          title={
-                            isCollapsed()
-                              ? t("sidebar.fleet.expand")
-                              : t("sidebar.fleet.collapse")
-                          }
-                          onPointerDown={(e) => e.stopPropagation()}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            toggleCollapse(task().id);
-                          }}
-                          style={{
-                            display: "inline-flex",
-                            "align-items": "center",
-                            "justify-content": "center",
-                            width: "14px",
-                            height: "14px",
-                            padding: "0",
-                            margin: "0 -2px 0 -4px",
-                            background: "transparent",
-                            border: "none",
-                            color: "var(--color-text-2)",
-                            cursor: "pointer",
-                            "flex-shrink": 0,
-                          }}
-                        >
-                          {isCollapsed() ? (
-                            <ChevronRight size={12} />
-                          ) : (
-                            <ChevronDown size={12} />
-                          )}
-                        </button>
-                      </Show>
-
-                      <span
-                        data-testid={`task-status-dot-${task().id}`}
+                      {/* 第一行:折叠箭头 + 状态点 + 任务名/状态徽章 + 右侧紧凑元数据(子Worker数 · 分支 · 快捷键) */}
+                      <div
                         style={{
-                          width: isChild() ? "7px" : "8px",
-                          height: isChild() ? "7px" : "8px",
-                          "border-radius": "50%",
-                          "flex-shrink": 0,
-                          "box-sizing": "border-box",
-                          ...dotStyle(),
+                          display: "flex",
+                          "align-items": "center",
+                          gap: "5px",
+                          "min-width": "0",
+                          "line-height": "1.25",
                         }}
-                      />
-
-                      <Show
-                        when={editingId() === task().id}
-                        fallback={
-                          <div
+                      >
+                        {/* 父工头折叠/展开切换箭头 */}
+                        <Show when={childSummary()}>
+                          <button
+                            type="button"
+                            data-testid={`task-collapse-btn-${task().id}`}
+                            aria-expanded={!isCollapsed()}
+                            title={
+                              isCollapsed()
+                                ? t("sidebar.fleet.expand")
+                                : t("sidebar.fleet.collapse")
+                            }
+                            onPointerDown={(e) => e.stopPropagation()}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggleCollapse(task().id);
+                            }}
                             style={{
-                              flex: "1",
-                              "min-width": "0",
-                              display: "flex",
-                              "flex-direction": "column",
-                              gap: "2px",
+                              display: "inline-flex",
+                              "align-items": "center",
+                              "justify-content": "center",
+                              width: "12px",
+                              height: "12px",
+                              padding: "0",
+                              margin: "0 -2px 0 -3px",
+                              background: "transparent",
+                              border: "none",
+                              color: "var(--color-text-2)",
+                              cursor: "pointer",
+                              "flex-shrink": 0,
                             }}
                           >
+                            {isCollapsed() ? (
+                              <ChevronRight size={11} />
+                            ) : (
+                              <ChevronDown size={11} />
+                            )}
+                          </button>
+                        </Show>
+
+                        <span
+                          data-testid={`task-status-dot-${task().id}`}
+                          style={{
+                            width: isChild() ? "6.5px" : "7px",
+                            height: isChild() ? "6.5px" : "7px",
+                            "border-radius": "50%",
+                            "flex-shrink": 0,
+                            "box-sizing": "border-box",
+                            ...dotStyle(),
+                          }}
+                        />
+
+                        <Show
+                          when={editingId() === task().id}
+                          fallback={
                             <div
                               style={{
+                                flex: "1",
+                                "min-width": "0",
                                 display: "flex",
                                 "align-items": "center",
-                                gap: "5px",
-                                "min-width": "0",
+                                gap: "4px",
                               }}
                             >
                               <span
@@ -865,7 +867,7 @@ export const TaskList: Component<TaskListProps> = (props) => {
                                   "white-space": "nowrap",
                                   overflow: "hidden",
                                   "text-overflow": "ellipsis",
-                                  "font-size": isChild() ? "12.5px" : "13px",
+                                  "font-size": isChild() ? "12px" : "12.5px",
                                   "font-weight": isActive() ? 500 : 400,
                                   color: isActive() ? "var(--color-text)" : undefined,
                                 }}
@@ -887,7 +889,7 @@ export const TaskList: Component<TaskListProps> = (props) => {
                                     data-verify-status={getVs()}
                                     title={`verify: ${getVs()}`}
                                     style={{
-                                      "font-size": "10.5px",
+                                      "font-size": "10px",
                                       "font-weight": 600,
                                       "flex-shrink": 0,
                                       color:
@@ -925,9 +927,9 @@ export const TaskList: Component<TaskListProps> = (props) => {
                                       display: "inline-flex",
                                       "align-items": "center",
                                       gap: "1px",
-                                      padding: "1px 5px",
-                                      "border-radius": "var(--r-xs, 4px)",
-                                      "font-size": "10.5px",
+                                      padding: "0 4px",
+                                      "border-radius": "3px",
+                                      "font-size": "9.5px",
                                       "font-weight": 500,
                                       "font-variant-numeric": "tabular-nums",
                                       background: "var(--vt-warn-bg, rgba(245, 158, 11, 0.15))",
@@ -940,223 +942,239 @@ export const TaskList: Component<TaskListProps> = (props) => {
                                 )}
                               </Show>
                             </div>
-
-                            {/* 第二行:status_pill 进度胶囊(去硬边框) + 最近一行输出预览 */}
-                            <Show when={task().status_pill || task().last_output}>
-                              <div
-                                style={{
-                                  display: "flex",
-                                  "align-items": "center",
-                                  gap: "5px",
-                                  "min-width": "0",
-                                }}
-                              >
-                                <Show when={task().status_pill}>
-                                  {(getPill) => (
-                                    <span
-                                      data-testid={`task-status-pill-${task().id}`}
-                                      title={getPill()}
-                                      style={{
-                                        "font-size": "10.5px",
-                                        padding: "1px 5px",
-                                        "border-radius": "var(--r-xs, 4px)",
-                                        background: "var(--vt-chip-bg, rgba(255,255,255,0.06))",
-                                        color: "var(--color-text-2)",
-                                        "white-space": "nowrap",
-                                        overflow: "hidden",
-                                        "text-overflow": "ellipsis",
-                                        "max-width": "126px",
-                                        "flex-shrink": 0,
-                                      }}
-                                    >
-                                      {getPill()}
-                                    </span>
-                                  )}
-                                </Show>
-                                <Show when={task().last_output}>
-                                  {(getLine) => (
-                                    <span
-                                      data-testid={`task-last-output-${task().id}`}
-                                      title={getLine()}
-                                      style={{
-                                        "font-size": "11px",
-                                        color: "var(--color-text-2)",
-                                        "white-space": "nowrap",
-                                        overflow: "hidden",
-                                        "text-overflow": "ellipsis",
-                                        "font-family": "var(--font-mono, monospace)",
-                                        opacity: 0.75,
-                                      }}
-                                    >
-                                      {getLine()}
-                                    </span>
-                                  )}
-                                </Show>
-                              </div>
-                            </Show>
-                          </div>
-                        }
-                      >
-                        <input
-                          data-testid="task-rename-input"
-                          ref={(el) =>
-                            queueMicrotask(() => {
-                              el.focus();
-                              el.select();
-                            })
                           }
-                          value={editingName()}
-                          onInput={(e) => setEditingName(e.currentTarget.value)}
-                          onBlur={commitEdit}
-                          onKeyDown={(e) => {
-                            // 🔴 红线4:IME 组合态下回车=确认候选、Esc=取消候选,不提交/取消重命名
-                            if (e.isComposing || e.keyCode === 229) return;
-                            if (e.key === "Enter") commitEdit();
-                            if (e.key === "Escape") cancelEdit();
-                          }}
-                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <input
+                            data-testid="task-rename-input"
+                            ref={(el) =>
+                              queueMicrotask(() => {
+                                el.focus();
+                                el.select();
+                              })
+                            }
+                            value={editingName()}
+                            onInput={(e) => setEditingName(e.currentTarget.value)}
+                            onBlur={commitEdit}
+                            onKeyDown={(e) => {
+                              // 🔴 红线4:IME 组合态下回车=确认候选、Esc=取消候选,不提交/取消重命名
+                              if (e.isComposing || e.keyCode === 229) return;
+                              if (e.key === "Enter") commitEdit();
+                              if (e.key === "Escape") cancelEdit();
+                            }}
+                            onClick={(e) => e.stopPropagation()}
+                            style={{
+                              flex: "1",
+                              "min-width": "0",
+                              background: "var(--color-bg)",
+                              color: "var(--color-text)",
+                              border: "1px solid var(--color-border)",
+                              padding: "1px 5px",
+                              "font-size": "12.5px",
+                            }}
+                          />
+                        </Show>
+
+                        {/* 第一行右侧紧凑尾标组:子 Worker 数 · 分支图标 · 快捷键(不遮挡第二行副标题) */}
+                        <div
                           style={{
-                            flex: "1",
-                            "min-width": "0",
-                            background: "var(--color-bg)",
-                            color: "var(--color-text)",
-                            border: "1px solid var(--color-border)",
-                            padding: "2px 6px",
-                            "font-size": "13px",
-                          }}
-                        />
-                      </Show>
-
-                      {/* 父工头旗下的军团聚合汇总标签(4px 圆角软底无硬框,避免 999px 误导成重按钮) */}
-                      <Show when={childSummary()}>
-                        {(getSum) => {
-                          const sum = getSum;
-                          return (
-                            <span
-                              data-testid={`task-fleet-summary-${task().id}`}
-                              onPointerDown={(e) => e.stopPropagation()}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                toggleCollapse(task().id);
-                              }}
-                              style={{
-                                display: "inline-flex",
-                                "align-items": "center",
-                                gap: "4px",
-                                padding: "2px 6px",
-                                "border-radius": "var(--r-xs, 4px)",
-                                "font-size": "10.5px",
-                                "font-variant-numeric": "tabular-nums",
-                                background:
-                                  sum().waiting > 0
-                                    ? "var(--vt-warn-bg, rgba(245, 158, 11, 0.16))"
-                                    : "var(--vt-chip-bg, rgba(255, 255, 255, 0.06))",
-                                color: "var(--color-text-2)",
-                                "flex-shrink": 0,
-                              }}
-                            >
-                              <Show when={sum().running > 0}>
-                                <span style={{ color: "var(--color-status-running)" }}>
-                                  ●{sum().running}
-                                </span>
-                              </Show>
-                              <Show when={sum().waiting > 0}>
-                                <span style={{ color: "var(--vt-warn-fg, var(--color-status-waiting))", "font-weight": 600 }}>
-                                  ⚠{sum().waiting}
-                                </span>
-                              </Show>
-                              <Show when={sum().failed > 0}>
-                                <span style={{ color: "var(--vt-bad-fg, #f87171)", "font-weight": 600 }}>
-                                  ✗{sum().failed}
-                                </span>
-                              </Show>
-                              <Show when={sum().done > 0}>
-                                <span style={{ color: "var(--vt-ok-fg, #34d399)" }}>✓{sum().done}</span>
-                              </Show>
-                              <Show
-                                when={
-                                  sum().running === 0 &&
-                                  sum().waiting === 0 &&
-                                  sum().failed === 0 &&
-                                  sum().done === 0
-                                }
-                              >
-                                <span>{sum().total}</span>
-                              </Show>
-                            </span>
-                          );
-                        }}
-                      </Show>
-
-                      <Show when={task().worktree}>
-                        {(getWt) => {
-                          const wt = getWt;
-                          return (
-                            <span
-                              data-testid={`task-wt-badge-${task().id}`}
-                              data-task-wt-branch={wt().branch ?? ""}
-                              class="task-wt-badge"
-                              title={`${wt().branch ?? "(detached)"} · ${wt().worktree_path}`}
-                              style={{
-                                display: "flex",
-                                "align-items": "center",
-                                gap: "3px",
-                                "font-size": "10px",
-                                "font-variant-numeric": "tabular-nums",
-                                color: "var(--color-text-2)",
-                                "flex-shrink": 0,
-                              }}
-                            >
-                              <GitBranch size={10} />
-                              <span
-                                class="task-wt-branch"
-                                style={{
-                                  "max-width": "0",
-                                  overflow: "hidden",
-                                  "text-overflow": "ellipsis",
-                                  "white-space": "nowrap",
-                                  transition: "max-width 200ms ease",
-                                }}
-                              >
-                                {wt().branch ?? "(detached)"}
-                              </span>
-                              <Show when={wt().is_dirty}>
-                                <span
-                                  data-testid={`task-wt-dirty-${task().id}`}
-                                  title="uncommitted changes"
-                                  style={{
-                                    width: "5px",
-                                    height: "5px",
-                                    "border-radius": "50%",
-                                    background: "var(--color-status-waiting)",
-                                  }}
-                                />
-                              </Show>
-                              <Show when={(wt().ahead ?? 0) > 0}>
-                                <span data-testid={`task-wt-ahead-${task().id}`}>↑{wt().ahead}</span>
-                              </Show>
-                              <Show when={(wt().behind ?? 0) > 0}>
-                                <span data-testid={`task-wt-behind-${task().id}`}>↓{wt().behind}</span>
-                              </Show>
-                            </span>
-                          );
-                        }}
-                      </Show>
-
-                      <Show when={orderNum() <= 9}>
-                        <span
-                          data-testid={`task-order-${task().id}`}
-                          title={isMacPlatform() ? `Cmd+${orderNum()}` : `Ctrl+Alt+${orderNum()}`}
-                          style={{
-                            "font-size": "10px",
-                            color: "var(--color-text-2)",
-                            "font-variant-numeric": "tabular-nums",
+                            display: "inline-flex",
+                            "align-items": "center",
+                            gap: "4px",
                             "flex-shrink": 0,
-                            opacity: 0.7,
+                            "margin-left": "auto",
                           }}
                         >
-                          #{orderNum()}
-                        </span>
+                          <Show when={childSummary()}>
+                            {(getSum) => {
+                              const sum = getSum;
+                              return (
+                                <span
+                                  data-testid={`task-fleet-summary-${task().id}`}
+                                  onPointerDown={(e) => e.stopPropagation()}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    toggleCollapse(task().id);
+                                  }}
+                                  style={{
+                                    display: "inline-flex",
+                                    "align-items": "center",
+                                    gap: "2.5px",
+                                    padding: "1px 4px",
+                                    "border-radius": "3px",
+                                    "font-size": "9.5px",
+                                    "line-height": "1.2",
+                                    "font-variant-numeric": "tabular-nums",
+                                    background:
+                                      sum().waiting > 0
+                                        ? "var(--vt-warn-bg, rgba(245, 158, 11, 0.16))"
+                                        : "var(--vt-chip-bg, rgba(255, 255, 255, 0.06))",
+                                    color: "var(--color-text-2)",
+                                    "flex-shrink": 0,
+                                  }}
+                                >
+                                  <Show when={sum().running > 0}>
+                                    <span style={{ color: "var(--color-status-running)" }}>
+                                      ●{sum().running}
+                                    </span>
+                                  </Show>
+                                  <Show when={sum().waiting > 0}>
+                                    <span style={{ color: "var(--vt-warn-fg, var(--color-status-waiting))", "font-weight": 600 }}>
+                                      ⚠{sum().waiting}
+                                    </span>
+                                  </Show>
+                                  <Show when={sum().failed > 0}>
+                                    <span style={{ color: "var(--vt-bad-fg, #f87171)", "font-weight": 600 }}>
+                                      ✗{sum().failed}
+                                    </span>
+                                  </Show>
+                                  <Show when={sum().done > 0}>
+                                    <span style={{ color: "var(--vt-ok-fg, #34d399)" }}>✓{sum().done}</span>
+                                  </Show>
+                                  <Show
+                                    when={
+                                      sum().running === 0 &&
+                                      sum().waiting === 0 &&
+                                      sum().failed === 0 &&
+                                      sum().done === 0
+                                    }
+                                  >
+                                    <span>{sum().total}</span>
+                                  </Show>
+                                </span>
+                              );
+                            }}
+                          </Show>
+
+                          <Show when={task().worktree}>
+                            {(getWt) => {
+                              const wt = getWt;
+                              return (
+                                <span
+                                  data-testid={`task-wt-badge-${task().id}`}
+                                  data-task-wt-branch={wt().branch ?? ""}
+                                  class="task-wt-badge"
+                                  title={`${wt().branch ?? "(detached)"} · ${wt().worktree_path}`}
+                                  style={{
+                                    display: "inline-flex",
+                                    "align-items": "center",
+                                    gap: "2px",
+                                    "font-size": "9.5px",
+                                    "line-height": "1.2",
+                                    "font-variant-numeric": "tabular-nums",
+                                    color: "var(--color-text-2)",
+                                    opacity: 0.85,
+                                    "flex-shrink": 0,
+                                  }}
+                                >
+                                  <GitBranch size={9.5} />
+                                  <span
+                                    class="task-wt-branch"
+                                    style={{
+                                      "max-width": "0",
+                                      overflow: "hidden",
+                                      "text-overflow": "ellipsis",
+                                      "white-space": "nowrap",
+                                      transition: "max-width 200ms ease",
+                                    }}
+                                  >
+                                    {wt().branch ?? "(detached)"}
+                                  </span>
+                                  <Show when={wt().is_dirty}>
+                                    <span
+                                      data-testid={`task-wt-dirty-${task().id}`}
+                                      title="uncommitted changes"
+                                      style={{
+                                        width: "4.5px",
+                                        height: "4.5px",
+                                        "border-radius": "50%",
+                                        background: "var(--color-status-waiting)",
+                                      }}
+                                    />
+                                  </Show>
+                                  <Show when={(wt().ahead ?? 0) > 0}>
+                                    <span data-testid={`task-wt-ahead-${task().id}`}>↑{wt().ahead}</span>
+                                  </Show>
+                                  <Show when={(wt().behind ?? 0) > 0}>
+                                    <span data-testid={`task-wt-behind-${task().id}`}>↓{wt().behind}</span>
+                                  </Show>
+                                </span>
+                              );
+                            }}
+                          </Show>
+
+                          <Show when={orderNum() <= 9}>
+                            <span
+                              data-testid={`task-order-${task().id}`}
+                              title={isMacPlatform() ? `Cmd+${orderNum()}` : `Ctrl+Alt+${orderNum()}`}
+                              style={{
+                                "font-size": "9.5px",
+                                "line-height": "1.2",
+                                color: "var(--color-text-2)",
+                                "font-variant-numeric": "tabular-nums",
+                                "flex-shrink": 0,
+                                opacity: 0.58,
+                              }}
+                            >
+                              #{orderNum()}
+                            </span>
+                          </Show>
+                        </div>
+                      </div>
+
+                      {/* 第二行:整行铺满不被右侧图标遮挡 —— status_pill 进度胶囊 + 最近一行输出预览 */}
+                      <Show when={editingId() !== task().id && (task().status_pill || task().last_output)}>
+                        <div
+                          style={{
+                            display: "flex",
+                            "align-items": "center",
+                            gap: "5px",
+                            "min-width": "0",
+                            "padding-left": childSummary() ? "21px" : "12px",
+                            "line-height": "1.25",
+                          }}
+                        >
+                          <Show when={task().status_pill}>
+                            {(getPill) => (
+                              <span
+                                data-testid={`task-status-pill-${task().id}`}
+                                title={getPill()}
+                                style={{
+                                  "font-size": "10px",
+                                  padding: "0.5px 4px",
+                                  "border-radius": "3px",
+                                  background: "var(--vt-chip-bg, rgba(255,255,255,0.06))",
+                                  color: "var(--color-text-2)",
+                                  "white-space": "nowrap",
+                                  overflow: "hidden",
+                                  "text-overflow": "ellipsis",
+                                  "max-width": "132px",
+                                  "flex-shrink": 0,
+                                }}
+                              >
+                                {getPill()}
+                              </span>
+                            )}
+                          </Show>
+                          <Show when={task().last_output}>
+                            {(getLine) => (
+                              <span
+                                data-testid={`task-last-output-${task().id}`}
+                                title={getLine()}
+                                style={{
+                                  "font-size": "10.5px",
+                                  color: "var(--color-text-2)",
+                                  "white-space": "nowrap",
+                                  overflow: "hidden",
+                                  "text-overflow": "ellipsis",
+                                  "font-family": "var(--font-mono, monospace)",
+                                  opacity: 0.75,
+                                }}
+                              >
+                                {getLine()}
+                              </span>
+                            )}
+                          </Show>
+                        </div>
                       </Show>
                     </div>
                   );

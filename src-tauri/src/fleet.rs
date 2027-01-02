@@ -26,8 +26,8 @@ use vibeterm_ipc::{TaskId, TaskStatus, TerminalId, WorktreeRef};
 
 use crate::bridge::{
     clean_terminal_lines, deliver_single_line_to_terminal, live_cwd_for_task, pick_target_terminal,
-    read_git_head_branch_fast, resolve_target_from_list, tick_and_sync_detector,
-    write_bridge_message_file, BridgeContext, BridgeTaskInfo,
+    read_git_head_branch_fast, resolve_target_from_list, tick_and_sync_detector, BridgeContext,
+    BridgeTaskInfo,
 };
 
 /// 单任务 Inbox 保留上限(FIFO 淘汰最旧消息)。
@@ -245,6 +245,7 @@ struct ManagedWorker {
     branch: Option<String>,
     agent: String,
     approval: ParentApprovalLevel,
+    inherit_agy_trust: bool,
     prompt: String,
     verify_cmd: Option<String>,
     max_verify_retries: u32,
@@ -258,6 +259,7 @@ struct ManagedWorker {
     turn_started_at: Option<Instant>,
     consecutive_waiting_ticks: u8,
     waiting_escalated: bool,
+    last_escalated_bytes: u64,
 }
 
 struct InboxRuntime {
@@ -597,6 +599,14 @@ impl FleetState {
         if let Some(path) = inbox_file_path(task_id) {
             let _ = std::fs::remove_file(path);
         }
+        if let Ok(base) = vibeterm_config::bridge_runtime_dir() {
+            let worker_dir = base.join("workers").join(format!("task-{task_id}"));
+            if worker_dir.exists()
+                && !crate::skill_sync::has_symlink_component_between(&base, &worker_dir)
+            {
+                let _ = std::fs::remove_dir_all(&worker_dir);
+            }
+        }
     }
 }
 
@@ -802,45 +812,210 @@ fn sanitize_double_quoted_arg(s: &str) -> String {
 
 /// 生成跨全平台 Shell 安全的子 Worker CLI 启动命令。
 /// `bootstrap_prompt` 为指向任务简报 `.md` 文件的单行纯文本(已替换 `\` 为 `/`)。
+#[cfg(test)]
 pub(crate) fn build_agent_cli_command(
     agent: &str,
     approval: ParentApprovalLevel,
     bootstrap_prompt: &str,
 ) -> Result<String, String> {
+    build_agent_cli_command_with_extra(agent, approval, &[], bootstrap_prompt)
+}
+
+pub(crate) fn build_agent_cli_command_with_extra(
+    agent: &str,
+    approval: ParentApprovalLevel,
+    extra_flags: &[String],
+    bootstrap_prompt: &str,
+) -> Result<String, String> {
     let safe_prompt = sanitize_double_quoted_arg(bootstrap_prompt);
+    let extra = if extra_flags.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", extra_flags.join(" "))
+    };
     match agent {
         "claude" => match approval {
-            ParentApprovalLevel::Supervised => Ok(format!("claude \"{safe_prompt}\"")),
+            ParentApprovalLevel::Supervised => Ok(format!("claude{extra} \"{safe_prompt}\"")),
             ParentApprovalLevel::AutoApproveWorkspace
             | ParentApprovalLevel::BypassAllAndSandbox => Ok(format!(
-                "claude --dangerously-skip-permissions \"{safe_prompt}\""
+                "claude --dangerously-skip-permissions{extra} \"{safe_prompt}\""
             )),
         },
         "codex" => match approval {
-            ParentApprovalLevel::Supervised => Ok(format!("codex \"{safe_prompt}\"")),
+            ParentApprovalLevel::Supervised => Ok(format!("codex{extra} \"{safe_prompt}\"")),
             ParentApprovalLevel::AutoApproveWorkspace => Ok(format!(
-                "codex -a never -s workspace-write \"{safe_prompt}\""
+                "codex -a never -s workspace-write{extra} \"{safe_prompt}\""
             )),
             ParentApprovalLevel::BypassAllAndSandbox => Ok(format!(
-                "codex --dangerously-bypass-approvals-and-sandbox \"{safe_prompt}\""
+                "codex --dangerously-bypass-approvals-and-sandbox{extra} \"{safe_prompt}\""
             )),
         },
         "agy" => match approval {
-            ParentApprovalLevel::Supervised => Ok(format!("agy -i \"{safe_prompt}\"")),
+            ParentApprovalLevel::Supervised => Ok(format!("agy{extra} -i \"{safe_prompt}\"")),
             ParentApprovalLevel::AutoApproveWorkspace
             | ParentApprovalLevel::BypassAllAndSandbox => Ok(format!(
-                "agy --dangerously-skip-permissions -i \"{safe_prompt}\""
+                "agy --dangerously-skip-permissions{extra} -i \"{safe_prompt}\""
             )),
         },
         "grok" => match approval {
-            ParentApprovalLevel::Supervised => Ok(format!("grok \"{safe_prompt}\"")),
+            ParentApprovalLevel::Supervised => Ok(format!("grok{extra} \"{safe_prompt}\"")),
             ParentApprovalLevel::AutoApproveWorkspace
             | ParentApprovalLevel::BypassAllAndSandbox => {
-                Ok(format!("grok --always-approve \"{safe_prompt}\""))
+                Ok(format!("grok --always-approve{extra} \"{safe_prompt}\""))
             }
         },
         other => Err(format!("unsupported conversational agent '{other}'")),
     }
+}
+
+const AGY_SETTINGS_MAX_BYTES: u64 = 1024 * 1024;
+
+#[derive(Deserialize)]
+struct AgyTrustedSettings {
+    #[serde(default)]
+    #[serde(rename = "trustedWorkspaces")]
+    trusted_workspaces: Vec<String>,
+}
+
+fn read_agy_trusted_workspaces_at(settings_path: &Path) -> Vec<String> {
+    let Ok(meta) = std::fs::symlink_metadata(settings_path) else {
+        return Vec::new();
+    };
+    if !meta.file_type().is_file() || meta.len() > AGY_SETTINGS_MAX_BYTES {
+        return Vec::new();
+    }
+    let Ok(bytes) = std::fs::read(settings_path) else {
+        return Vec::new();
+    };
+    serde_json::from_slice::<AgyTrustedSettings>(&bytes)
+        .map(|s| s.trusted_workspaces)
+        .unwrap_or_default()
+}
+
+fn read_user_agy_trusted_workspaces() -> Vec<String> {
+    let Some(root) = vibeterm_agent_watch::agy::agy_root() else {
+        return Vec::new();
+    };
+    read_agy_trusted_workspaces_at(&root.join("settings.json"))
+}
+
+/// 只读检查父工作区(或其所属 Git 主仓库根目录)是否已被用户在 Antigravity CLI 的 `trustedWorkspaces` 中授权信任。
+fn is_workspace_trusted_in_list(
+    trusted_workspaces: &[String],
+    base_cwd: &Path,
+    repo_root: Option<&Path>,
+) -> bool {
+    if trusted_workspaces.is_empty() {
+        return false;
+    }
+    let trusted_keys: std::collections::HashSet<String> = trusted_workspaces
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| normalize_path_map_key(Path::new(s)))
+        .collect();
+    if trusted_keys.contains(&normalize_path_map_key(base_cwd)) {
+        return true;
+    }
+    if let Some(root) = repo_root {
+        if trusted_keys.contains(&normalize_path_map_key(root)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_workspace_trusted_in_agy_settings(base_cwd: &Path, repo_root: Option<&Path>) -> bool {
+    let list = read_user_agy_trusted_workspaces();
+    is_workspace_trusted_in_list(&list, base_cwd, repo_root)
+}
+
+fn push_unique_str(out: &mut Vec<String>, candidate: String) {
+    if !candidate.is_empty() && !out.iter().any(|x| x == &candidate) {
+        out.push(candidate);
+    }
+}
+
+/// 构造会话级 `--settings` JSON(仅本会话内存生效,`agy` 官方保证绝不回写用户 `settings.json`):
+/// 在保留用户既有 `trustedWorkspaces` 基础上追加新建外部 Worktree 的等价路径形式,
+/// 消除 `agy` 因精确路径匹配对每个子 Worktree 重复弹出 `Do you trust the contents of this project?`。
+fn build_agy_trusted_overlay_json(
+    existing: &[String],
+    worker_cwd: &Path,
+) -> Result<Vec<u8>, String> {
+    let mut merged = Vec::with_capacity(existing.len() + 6);
+    for item in existing {
+        push_unique_str(&mut merged, item.clone());
+    }
+    let mut candidates = vec![worker_cwd.to_path_buf()];
+    if let Ok(canon) = vibeterm_config::canonicalize_clean(worker_cwd) {
+        candidates.push(canon);
+    }
+    for p in candidates {
+        let raw = vibeterm_config::strip_verbatim_drive(&p.to_string_lossy());
+        let trimmed = raw.trim_end_matches(['/', '\\']).to_string();
+        if !trimmed.is_empty() {
+            push_unique_str(&mut merged, trimmed.clone());
+            push_unique_str(&mut merged, format!("{trimmed}/"));
+            #[cfg(windows)]
+            {
+                push_unique_str(&mut merged, format!("{trimmed}\\"));
+                let slash = trimmed.replace('\\', "/");
+                push_unique_str(&mut merged, slash.clone());
+                push_unique_str(&mut merged, format!("{slash}/"));
+            }
+        }
+    }
+    serde_json::to_vec(&serde_json::json!({
+        "trustedWorkspaces": merged,
+    }))
+    .map_err(|e| format!("serialize agy session settings: {e}"))
+}
+
+fn quote_path_for_host_shell(path: &Path) -> String {
+    #[cfg(windows)]
+    {
+        let clean = vibeterm_config::strip_verbatim_drive(&path.to_string_lossy())
+            .replace('\\', "/")
+            .replace(['\r', '\n', '\0'], "");
+        let host_shell = crate::pty_ipc::resolve_server_shell();
+        if crate::pty_ipc::is_powershell(&host_shell) {
+            return format!("'{}'", clean.replace('\'', "''"));
+        }
+        return format!("\"{}\"", clean.replace(['"', '%'], ""));
+    }
+    #[cfg(not(windows))]
+    {
+        let clean = path.to_string_lossy().replace('\\', "/");
+        format!("'{}'", clean.replace('\'', "'\\''"))
+    }
+}
+
+fn ensure_isolated_worker_runtime_dir(task_id: TaskId) -> Result<PathBuf, String> {
+    let base =
+        vibeterm_config::bridge_runtime_dir().map_err(|e| format!("bridge_runtime_dir: {e}"))?;
+    std::fs::create_dir_all(&base).map_err(|e| format!("create bridge runtime dir: {e}"))?;
+    let dir = base.join("workers").join(format!("task-{task_id}"));
+    if !create_real_dir_all_within(&base, &dir) {
+        return Err("refused worker runtime dir with symlink component".into());
+    }
+    Ok(dir)
+}
+
+fn write_worker_runtime_markdown(
+    task_id: TaskId,
+    prefix: &str,
+    header: &str,
+    marker: &str,
+    body: &str,
+) -> Result<(PathBuf, PathBuf), String> {
+    let worker_rt_dir = ensure_isolated_worker_runtime_dir(task_id)?;
+    let safe_marker = safe_marker_token(marker);
+    let md_path = worker_rt_dir.join(format!("{prefix}-{safe_marker}.md"));
+    let formatted = format!("# {header}\n\n{body}\n");
+    vibeterm_config::atomic_write(&md_path, formatted.as_bytes())
+        .map_err(|e| format!("write worker {prefix}: {e}"))?;
+    Ok((worker_rt_dir, md_path))
 }
 
 fn inspect_parent_agent_and_approval(
@@ -1846,6 +2021,16 @@ pub(crate) async fn handle_spawn(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
+    // 仅当父任务本身已是受用户信任的 `agy` 工头,或父工作区/所属 Git 主仓库已在 `agy` 的 `trustedWorkspaces` 中登记时,
+    // 才通过会话级 `--settings`(绝不落盘修改 `~/.gemini`)把派生出的外部 Worktree 继承为受信任目录。
+    let repo_root_for_trust = worktree_ref.as_ref().map(|w| PathBuf::from(&w.repo_path));
+    let inherit_agy_trust = chosen_agent == "agy"
+        && (parent_agent.as_deref() == Some("agy")
+            || is_workspace_trusted_in_agy_settings(
+                &base_cwd_path,
+                repo_root_for_trust.as_deref(),
+            ));
+
     // 4) 在父工头任务下创建侧栏子任务条目
     let initial_verify = verify_cmd.as_ref().map(|_| "pending".to_string());
     let child_id = ctx
@@ -1868,6 +2053,7 @@ pub(crate) async fn handle_spawn(
         branch: effective_branch.clone(),
         agent: chosen_agent.clone(),
         approval: parent_approval,
+        inherit_agy_trust,
         prompt,
         verify_cmd: verify_cmd.clone(),
         max_verify_retries: max_retries,
@@ -1881,6 +2067,7 @@ pub(crate) async fn handle_spawn(
         turn_started_at: None,
         consecutive_waiting_ticks: 0,
         waiting_escalated: false,
+        last_escalated_bytes: 0,
     };
 
     {
@@ -2800,12 +2987,39 @@ fn prepare_worker_launch_command(worker: &ManagedWorker, marker: &str) -> Result
         "VibeTerm Worker Assignment for \"{}\" (#{}) [{}]",
         worker.name, worker.task_id, marker
     );
-    let brief_path = write_bridge_message_file(&header, marker, &body)?;
+    let (worker_rt_dir, brief_path) =
+        write_worker_runtime_markdown(worker.task_id, "brief", &header, marker, &body)?;
+
+    let mut extra_flags = Vec::new();
+    if worker.agent == "agy" {
+        if worker.inherit_agy_trust {
+            let existing_tw = read_user_agy_trusted_workspaces();
+            let overlay_bytes =
+                build_agy_trusted_overlay_json(&existing_tw, Path::new(&worker.cwd))?;
+            let overlay_path = worker_rt_dir.join("agy-settings.json");
+            vibeterm_config::atomic_write(&overlay_path, &overlay_bytes)
+                .map_err(|e| format!("write agy session settings: {e}"))?;
+            extra_flags.push(format!(
+                "--settings {}",
+                quote_path_for_host_shell(&overlay_path)
+            ));
+        }
+        extra_flags.push(format!(
+            "--add-dir {}",
+            quote_path_for_host_shell(&worker_rt_dir)
+        ));
+    } else if worker.agent == "claude" {
+        extra_flags.push(format!(
+            "--add-dir {}",
+            quote_path_for_host_shell(&worker_rt_dir)
+        ));
+    }
+
     let slash_path =
         vibeterm_config::strip_verbatim_drive(&brief_path.to_string_lossy()).replace('\\', "/");
     let bootstrap =
         format!("Read '{slash_path}' and complete the assigned VibeTerm worker task [{marker}]");
-    build_agent_cli_command(&worker.agent, worker.approval, &bootstrap)
+    build_agent_cli_command_with_extra(&worker.agent, worker.approval, &extra_flags, &bootstrap)
 }
 
 /// 启动后台每秒 1 次的军团生命周期巡检循环(完成检测、`--verify` 门禁调度、黄灯升级与空闲工头合并唤醒)。
@@ -2938,6 +3152,7 @@ async fn inspect_running_worker(ctx: &Arc<BridgeContext>, snap: ManagedWorker) {
                 w.consecutive_waiting_ticks = w.consecutive_waiting_ticks.saturating_add(1);
                 if w.consecutive_waiting_ticks >= 2 && !w.waiting_escalated {
                     w.waiting_escalated = true;
+                    w.last_escalated_bytes = cur_total;
                     true
                 } else {
                     false
@@ -2970,6 +3185,9 @@ async fn inspect_running_worker(ctx: &Arc<BridgeContext>, snap: ManagedWorker) {
         }
         return;
     } else if snap.waiting_escalated || snap.consecutive_waiting_ticks > 0 {
+        // 仅当终端产生实质新进展(输出增长 >= 1024B)后才解除 `waiting_escalated` 防重锁,
+        // 避免 TUI 底部计时器/窗口尺寸微重绘引发短暂脱离 `WaitingInput` 后重复刷出多条相同 `#id needs_human`。
+        let progressed = cur_total.saturating_sub(snap.last_escalated_bytes) >= 1024;
         let restored = {
             let mut workers = ctx
                 .bridge
@@ -2978,10 +3196,13 @@ async fn inspect_running_worker(ctx: &Arc<BridgeContext>, snap: ManagedWorker) {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             if let Some(w) = workers.get_mut(&snap.task_id) {
-                let was_esc = w.waiting_escalated;
-                w.waiting_escalated = false;
                 w.consecutive_waiting_ticks = 0;
-                was_esc
+                if w.waiting_escalated && progressed {
+                    w.waiting_escalated = false;
+                    true
+                } else {
+                    false
+                }
             } else {
                 false
             }
@@ -3328,7 +3549,9 @@ async fn run_worker_verify_and_transition(
             "Verification command `{verify_cmd}` failed (exit_code={:?}, timed_out={}).\n\n## Output\n```\n{}\n```\n\nFix the root cause in this worktree and finish your turn; VibeTerm will automatically re-run `{verify_cmd}`.",
             outcome.exit_code, outcome.timed_out, outcome.output
         );
-        if let Ok(fail_file) = write_bridge_message_file(&header, &repair_marker, &body) {
+        if let Ok((_, fail_file)) =
+            write_worker_runtime_markdown(snap.task_id, "repair", &header, &repair_marker, &body)
+        {
             let clean_path = vibeterm_config::strip_verbatim_drive(&fail_file.to_string_lossy())
                 .replace('\\', "/");
             // 注入行严禁包含反引号(`),双重防止极端竞态下退回裸 Shell 时触发命令替换
@@ -3463,12 +3686,18 @@ async fn maybe_nudge_idle_foremen(ctx: &BridgeContext) {
             if max_id <= prev_nudged {
                 continue;
             }
-            let brief: Vec<String> = unread
-                .iter()
-                .rev()
-                .take(4)
-                .map(|m| format!("#{} {}", m.from_task_id, m.kind.label()))
-                .collect();
+            let mut seen_pairs = Vec::new();
+            let mut brief = Vec::new();
+            for m in unread.iter().rev() {
+                let pair = (m.from_task_id, m.kind.label());
+                if !seen_pairs.contains(&pair) {
+                    seen_pairs.push(pair);
+                    brief.push(format!("#{} {}", pair.0, pair.1));
+                    if brief.len() >= 4 {
+                        break;
+                    }
+                }
+            }
             out.push((task_id, unread.len(), max_id, brief.join(", ")));
         }
         out
@@ -3518,14 +3747,12 @@ async fn maybe_nudge_idle_foremen(ctx: &BridgeContext) {
             continue;
         }
 
-        // 不含任何反引号,且仅在成功投递上屏后才提交 `last_nudged_max_id`
+        // 不含任何反引号;只要唤醒文本已上屏(Ok 或因临门黄灯返回 Err(3) 留在输入栏),均推进 `last_nudged_max_id` 防重复拼接
         let line = format!(
             "[VibeTerm Fleet]: {unread_count} unread inbox event(s) ({brief}). Run 'vibeterm inbox' to review."
         );
-        if deliver_single_line_to_terminal(ctx, term_id, &dto.name, &line, true)
-            .await
-            .is_ok()
-        {
+        let res = deliver_single_line_to_terminal(ctx, term_id, &dto.name, &line, true).await;
+        if matches!(res, Ok(_) | Err((3, _))) {
             let mut rt = ctx
                 .bridge
                 .fleet
@@ -3772,5 +3999,94 @@ mod tests {
         st.untracked = 3;
         st.untracked_files.push("src/new_code.rs".into());
         assert!(!fleet.is_status_clean_ignoring_hydrated(&wt, &st));
+    }
+
+    #[test]
+    fn agy_worktree_trust_overlay_inherits_only_for_trusted_parent_and_cleans_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let trusted_repo = tmp.path().join("VibeTerm");
+        let untrusted_repo = tmp.path().join("UntrustedProj");
+        let wt_dir = tmp.path().join("worktrees").join("wt-worker-1");
+        std::fs::create_dir_all(&trusted_repo).unwrap();
+        std::fs::create_dir_all(&untrusted_repo).unwrap();
+        std::fs::create_dir_all(&wt_dir).unwrap();
+
+        // 模拟用户 settings.json 中带末尾斜杠的历史信任记录
+        let fake_settings = tmp.path().join("settings.json");
+        let settings_raw = serde_json::to_vec(&serde_json::json!({
+            "model": "Gemini Neon (XHigh)",
+            "trustedWorkspaces": [format!("{}/", trusted_repo.display())],
+        }))
+        .unwrap();
+        std::fs::write(&fake_settings, &settings_raw).unwrap();
+
+        let loaded = read_agy_trusted_workspaces_at(&fake_settings);
+        assert_eq!(loaded.len(), 1);
+        assert!(is_workspace_trusted_in_list(&loaded, &trusted_repo, None));
+        assert!(is_workspace_trusted_in_list(
+            &loaded,
+            &wt_dir,
+            Some(&trusted_repo)
+        ));
+        assert!(!is_workspace_trusted_in_list(
+            &loaded,
+            &untrusted_repo,
+            None
+        ));
+
+        // 生成会话级 overlay JSON:保留既有项并追加新建外部 Worktree 变体,且原 settings.json 零改动
+        let overlay_bytes = build_agy_trusted_overlay_json(&loaded, &wt_dir).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&overlay_bytes).unwrap();
+        let arr: Vec<String> = parsed["trustedWorkspaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
+        assert!(arr.contains(&loaded[0]));
+        assert!(is_workspace_trusted_in_list(&arr, &wt_dir, None));
+        assert_eq!(std::fs::read(&fake_settings).unwrap(), settings_raw);
+
+        // 验证命令拼接:inherit_agy_trust=true 时带 --settings 与 --add-dir;false 时绝不注入 --settings
+        let mut worker = ManagedWorker {
+            task_id: 9001,
+            parent_task_id: 1,
+            name: "agy-slice-1".into(),
+            cwd: wt_dir.to_string_lossy().to_string(),
+            branch: Some("vt/agy-slice-1".into()),
+            agent: "agy".into(),
+            approval: ParentApprovalLevel::Supervised,
+            inherit_agy_trust: true,
+            prompt: "Implement feature X".into(),
+            verify_cmd: None,
+            max_verify_retries: 0,
+            retries_used: 0,
+            phase: WorkerPhase::Running,
+            term_id: None,
+            active_marker: None,
+            saw_turn_marker: false,
+            baseline_bytes: 0,
+            launch_sent: false,
+            turn_started_at: None,
+            consecutive_waiting_ticks: 0,
+            waiting_escalated: false,
+            last_escalated_bytes: 0,
+        };
+        let cmd_trusted = prepare_worker_launch_command(&worker, "VT-1").unwrap();
+        assert!(cmd_trusted.contains("--settings "));
+        assert!(cmd_trusted.contains("agy-settings.json"));
+        assert!(cmd_trusted.contains("--add-dir "));
+
+        worker.inherit_agy_trust = false;
+        let cmd_untrusted = prepare_worker_launch_command(&worker, "VT-2").unwrap();
+        assert!(!cmd_untrusted.contains("--settings "));
+        assert!(cmd_untrusted.contains("--add-dir "));
+
+        // 清理子任务运行时状态时同步删除隔离目录 workers/task-9001
+        let rt_dir = ensure_isolated_worker_runtime_dir(9001).unwrap();
+        assert!(rt_dir.is_dir());
+        let fleet = FleetState::new();
+        fleet.remove_task_runtime(9001);
+        assert!(!rt_dir.exists());
     }
 }

@@ -1555,7 +1555,12 @@ pub(crate) async fn deliver_single_line_to_terminal(
         .lock()
         .ok()
         .and_then(|m| m.get(&target_tid).cloned())
-        .and_then(|d| d.lock().ok().map(|g| g.bracketed_paste_enabled()))
+        .and_then(|d| {
+            d.lock().ok().map(|mut g| {
+                g.prepare_programmatic_input();
+                g.bracketed_paste_enabled()
+            })
+        })
         .unwrap_or(false);
 
     let line_char_len = line_to_inject.chars().count();
@@ -1574,6 +1579,10 @@ pub(crate) async fn deliver_single_line_to_terminal(
         .await
         .map_err(|e| (1, format!("pty write join error: {e}")))?
         .map_err(|e| (1, format!("pty write failed: {e}")))?;
+
+    // 文本字节已落入目标终端输入栏:立即登记为"存在未提交草稿"(submitted=false)。
+    // 若下方 submit 前因目标突发黄灯安全中止,该标记可确保后续空闲唤醒绝不会在未提交文本后重复拼接第二段。
+    ctx.bridge.record_bridge_input(target_tid, false);
 
     if submit {
         let delay_ms = submit_delay_ms(bracketed, line_char_len);
@@ -1601,8 +1610,8 @@ pub(crate) async fn deliver_single_line_to_terminal(
             .await
             .map_err(|e| (1, format!("pty submit join error: {e}")))?
             .map_err(|e| (1, format!("pty submit failed: {e}")))?;
+        ctx.bridge.record_bridge_input(target_tid, true);
     }
-    ctx.bridge.record_bridge_input(target_tid, submit);
 
     Ok((was_busy, baseline_bytes))
 }
@@ -1824,9 +1833,9 @@ async fn handle_wait(
 /// 避免紧随其后的 `\r` 被吞成换行符而不触发提交; 同时严禁补发第二次 `\r`(防误确认弹窗)。
 fn submit_delay_ms(bracketed: bool, line_chars: usize) -> u64 {
     if bracketed && line_chars <= 200 {
-        150
+        240
     } else {
-        220
+        300
     }
 }
 
@@ -3484,11 +3493,35 @@ mod tests {
 
     #[test]
     fn submit_delay_clears_tui_paste_burst_windows() {
-        assert_eq!(submit_delay_ms(true, 40), 150);
-        assert_eq!(submit_delay_ms(true, 200), 150);
-        assert_eq!(submit_delay_ms(true, 201), 220);
-        assert_eq!(submit_delay_ms(false, 20), 220);
-        assert_eq!(submit_delay_ms(false, 260), 220);
+        assert_eq!(submit_delay_ms(true, 40), 240);
+        assert_eq!(submit_delay_ms(true, 200), 240);
+        assert_eq!(submit_delay_ms(true, 201), 300);
+        assert_eq!(submit_delay_ms(false, 20), 300);
+        assert_eq!(submit_delay_ms(false, 260), 300);
+    }
+
+    #[test]
+    fn prepare_programmatic_input_prevents_stale_lookback_false_waiting() {
+        let mut det = vibeterm_status::StatusDetector::new("zsh");
+        det.set_agent_rules(Some("agy"));
+        // 模拟工头在上一轮输出/读取子任务日志时 ring 尾部残留了信任菜单字样,随后本轮已正常结束回到 Idle
+        let _ = det.feed(b"Child log: > Yes, I trust this folder\r\n");
+        let _ = det.mark_user_input();
+        let _ = det.feed(b"Foreman summary: quoted Yes, I trust this folder.\r\n");
+        // 标题 spinner 停止或用户已应答回到 Idle(用 set_agent_rules 重挂模拟当前处于 Idle 但 ring 若残留文本的场景)
+        let mut det2 = vibeterm_status::StatusDetector::new("zsh");
+        det2.set_agent_rules(Some("agy"));
+        let _ = det2.feed(b"\x1b]0;\xe2\xa0\x8b Working\x07");
+        let _ = det2.feed(b"Log excerpt: Yes, I trust this folder\r\n\x1b]0;Idle\x07");
+        let _ = det2.mark_user_input();
+        let _ = det2.feed(b"\x1b]0;\xe2\xa0\x8b Finishing\x07");
+        let _ = det2.feed(b"\x1b]0;Done\x07");
+        assert_eq!(det2.current(), TaskStatus::Idle);
+
+        // 注入唤醒文本前调用 prepare_programmatic_input 清空旧 ring:后续回显不得被 512B 回看窗口误判为黄灯
+        det2.prepare_programmatic_input();
+        let _ = det2.feed(b"[VibeTerm Fleet]: 4 unread inbox event(s). Run 'vibeterm inbox'.");
+        assert_ne!(det2.current(), TaskStatus::WaitingInput);
     }
 
     #[test]
