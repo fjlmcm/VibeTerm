@@ -371,6 +371,13 @@ function App() {
   });
 
   const scheduleFocusTaskTerminal = (expectedTaskId: number, termId: number) => {
+    // 非浮窗任务采用 visibility:visible 同步切层(无需等 display:none 重排),
+    // 先立即同步落焦实现 0ms 首键响应,再留一帧 rAF 兜底(覆盖模态关闭/焦点迁移瞬态)。
+    if (!disposed && activeTaskId() === expectedTaskId && !isActiveTaskInFloating()) {
+      if (canAutoFocusWorkspaceTerminal()) {
+        focusTerminal(termId);
+      }
+    }
     requestAnimationFrame(() => {
       if (disposed || activeTaskId() !== expectedTaskId || isActiveTaskInFloating()) return;
       if (!canAutoFocusWorkspaceTerminal()) return;
@@ -1616,7 +1623,14 @@ function App() {
                       style={{
                         position: "absolute",
                         inset: 0,
-                        display: visible() ? "block" : "none",
+                        // 浮窗化任务用 display:none 让出主窗 GPU 预算;主工作区任务常驻排版层
+                        // (visibility + z-index + contain:strict),消除 display:none 导致的 0×0 塌陷、
+                        // 滚动条归零与冷重建闪烁,切换任务如切浏览器标签般单帧到位。
+                        display: isFloating() ? "none" : "block",
+                        visibility: visible() ? "visible" : "hidden",
+                        "pointer-events": visible() ? "auto" : "none",
+                        "z-index": visible() ? 1 : 0,
+                        contain: "strict",
                       }}
                     >
                       <Show
@@ -1650,7 +1664,7 @@ function App() {
                           if (!cur) return;
                           writeSplitTree(taskId, setRatiosAt(cur, path, ratios));
                         }}
-                        renderLeaf={(slotId) => {
+                        renderLeaf={(slotId, isLeafVisible = true) => {
                           // activeSlot 按 task 区分 — slot_id 不同 task 间可能重复(默认都是 0)
                           const isActiveSlot = () => resolveActiveSlot(taskId) === slotId;
                           const isMultiSplit = () => collectSlots(tree()).length > 1;
@@ -1689,6 +1703,7 @@ function App() {
                             <Terminal
                               taskId={taskId}
                               slotId={slotId}
+                              visible={visible() && isLeafVisible}
                               theme={currentTheme() ?? undefined}
                               resolveInitialCwd={() => consumeInheritedCwd(taskId, slotId)}
                               onUnmount={() => {

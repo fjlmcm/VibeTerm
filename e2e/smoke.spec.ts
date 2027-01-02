@@ -882,7 +882,9 @@ test.describe("VibeTerm Web Smoke", () => {
     }
   });
 
-  test("WebGL 只挂在可见终端:切换任务时前者释放(含 loseContext)、后者挂载", async ({ page }) => {
+  test("WebGL 温热 LRU 池(上限 8):常规切任务保留画布零重建,超出上限驱逐最旧隐藏终端(含 loseContext)", async ({
+    page,
+  }) => {
     await page.addInitScript(() => {
       const w = window as MockWindow;
       w.__webglLoseContextCalls__ = 0;
@@ -915,7 +917,7 @@ test.describe("VibeTerm Web Smoke", () => {
       internals.invoke = (cmd: string, args?: Record<string, unknown>) => {
         if (cmd === "list_tasks") {
           return Promise.resolve(
-            [1, 2, 3].map((id) => ({
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((id) => ({
               id,
               name: `task-${id}`,
               cwd: null,
@@ -934,26 +936,42 @@ test.describe("VibeTerm Web Smoke", () => {
       };
     });
     await page.goto("/");
-    const canvasCounts = () =>
+    const paneStates = () =>
       page.evaluate(() =>
-        [...document.querySelectorAll<HTMLElement>("[data-terminal-id]")].map((h) => ({
-          visible: h.offsetParent !== null,
-          canvases: h.querySelectorAll("canvas").length,
+        [...document.querySelectorAll<HTMLElement>("[data-testid^='task-pane-']")].map((pane) => ({
+          id: pane.getAttribute("data-testid"),
+          active: pane.getAttribute("data-task-active") === "true",
+          cssVisible: getComputedStyle(pane).visibility === "visible",
+          canvases: pane.querySelectorAll("canvas").length,
         })),
       );
-    await expect.poll(canvasCounts, { timeout: 15000 }).toEqual([
-      { visible: true, canvases: expect.any(Number) },
-      { visible: false, canvases: 0 },
-      { visible: false, canvases: 0 },
-    ]);
-    expect((await canvasCounts())[0].canvases).toBeGreaterThan(0);
-    await page.locator(".task-row", { hasText: "task-3" }).click();
-    await expect.poll(canvasCounts, { timeout: 15000 }).toEqual([
-      { visible: false, canvases: 0 },
-      { visible: false, canvases: 0 },
-      { visible: true, canvases: expect.any(Number) },
-    ]);
-    expect((await canvasCounts())[2].canvases).toBeGreaterThan(0);
+    await expect(page.locator('[data-testid="task-pane-1"] [data-terminal-id]')).toBeVisible({
+      timeout: 15000,
+    });
+    // 1) 切到 task-3 再切回 task-1:两者均留在 8 槽温热池内,不触发 loseContext 冷销毁
+    await page.locator('[data-testid="task-item-3"]').click();
+    await expect(page.locator('[data-testid="task-pane-3"] [data-terminal-id]')).toBeVisible({
+      timeout: 10000,
+    });
+    await expect(page.locator('[data-testid="task-pane-1"]')).toBeHidden();
+    const after3 = await paneStates();
+    expect(after3.find((p) => p.id === "task-pane-1")?.canvases).toBeGreaterThan(0);
+    expect(after3.find((p) => p.id === "task-pane-3")?.canvases).toBeGreaterThan(0);
+    expect(
+      await page.evaluate(() => (window as MockWindow).__webglLoseContextCalls__ ?? 0),
+    ).toBe(0);
+
+    // 2) 依次访问超过 8 个任务(task-4..task-10):活跃画布总数受限于 <= 8,且最旧隐藏上下文经 loseContext 干净释放
+    for (const id of [4, 5, 6, 7, 8, 9, 10]) {
+      await page.locator(`[data-testid="task-item-${id}"]`).click();
+      await expect(page.locator(`[data-testid="task-pane-${id}"] [data-terminal-id]`)).toBeVisible(
+        { timeout: 10000 },
+      );
+    }
+    const after10 = await paneStates();
+    const warmCount = after10.filter((p) => p.canvases > 0).length;
+    expect(warmCount).toBeLessThanOrEqual(8);
+    expect(after10.find((p) => p.id === "task-pane-10")?.canvases).toBeGreaterThan(0);
     const loseCalls = await page.evaluate(
       () => (window as MockWindow).__webglLoseContextCalls__ ?? 0,
     );
@@ -2725,5 +2743,162 @@ test.describe("Windows UA 兼容与回归", () => {
     });
     // 从底部向上微滚不应超过 ~20 行,绝不能跳到最顶端(viewportY ≈ 0)
     expect(afterWheel.viewportY).toBeGreaterThan(afterWheel.baseY - 30);
+  });
+
+  test("切换任务如切换浏览器标签:复用同一 WebGL 画布、0 冗余 resize_pty、隐藏期暂停渲染且切回单帧贴底就绪", async ({
+    page,
+  }) => {
+    await installTauriMock(page);
+    await page.addInitScript(() => {
+      const w = window as MockWindow & { __resizePtyCount__?: number };
+      w.__resizePtyCount__ = 0;
+      const orig = w.__TAURI_INTERNALS__!.invoke;
+      let nextTermId = 1;
+      w.__TAURI_INTERNALS__!.invoke = (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === "list_tasks") {
+          return Promise.resolve([
+            {
+              id: 1,
+              name: "tab-alpha",
+              cwd: "/tmp/a",
+              status: "idle",
+              terminal_ids: [],
+              location: { kind: "MainWorkspace" },
+              split_tree: { kind: "leaf", slot_id: 0 },
+              notify_muted: false,
+            },
+            {
+              id: 2,
+              name: "tab-beta",
+              cwd: "/tmp/b",
+              status: "idle",
+              terminal_ids: [],
+              location: { kind: "MainWorkspace" },
+              split_tree: { kind: "leaf", slot_id: 0 },
+              notify_muted: false,
+            },
+          ]);
+        }
+        if (cmd === "get_active_task") return Promise.resolve(1);
+        if (cmd === "spawn_terminal_in_task") {
+          return Promise.resolve({ terminal_id: nextTermId++, sink_id: null, created: true });
+        }
+        if (cmd === "resize_pty") {
+          w.__resizePtyCount__ = (w.__resizePtyCount__ ?? 0) + 1;
+          return Promise.resolve(null);
+        }
+        return orig(cmd, args);
+      };
+    });
+
+    await page.goto("/");
+    const host1 = page.locator('[data-testid="task-pane-1"] [data-testid="terminal-host"]');
+    const host2 = page.locator('[data-testid="task-pane-2"] [data-testid="terminal-host"]');
+    await expect(host1).toBeVisible({ timeout: 10_000 });
+    await expect(host2).toBeAttached({ timeout: 10_000 });
+
+    // 1) 切到 tab-beta 写入初始输出并锁定其 WebGL <canvas> DOM 实例引用
+    await page.locator('[data-testid="task-item-2"]').click();
+    await expect(host2).toBeVisible({ timeout: 5000 });
+    await expect(host2.locator("canvas").first()).toBeVisible({ timeout: 5000 });
+    await page.evaluate(async () => {
+      const h2 = document.querySelector(
+        '[data-testid="task-pane-2"] [data-testid="terminal-host"]',
+      ) as HTMLElement & {
+        __vibeterm_term__: { write: (s: string, cb?: () => void) => void };
+      };
+      (window as unknown as { __betaCanvasRef__?: Element | null }).__betaCanvasRef__ =
+        h2.querySelector("canvas");
+      const init = Array.from({ length: 40 }, (_, i) => `beta-init-${i + 1}`).join("\r\n") + "\r\n";
+      await new Promise<void>((r) => h2.__vibeterm_term__.write(init, r));
+    });
+
+    // 2) 切回 tab-alpha:tab-beta 保留排版尺寸与温热 canvas,且 RenderService 进入暂停态(0 后台绘制)
+    await page.locator('[data-testid="task-item-1"]').click();
+    await expect(host1).toBeVisible({ timeout: 5000 });
+    await page.evaluate(async () => {
+      (window as unknown as { __resizePtyCount__?: number }).__resizePtyCount__ = 0;
+      const h2 = document.querySelector(
+        '[data-testid="task-pane-2"] [data-testid="terminal-host"]',
+      ) as HTMLElement & {
+        __vibeterm_term__: {
+          write: (s: string, cb?: () => void) => void;
+          _core: { _renderService: { _isPaused: boolean } };
+        };
+      };
+      // 隐藏期间写入 140 行同步输出
+      const burst =
+        Array.from({ length: 140 }, (_, i) => `bg-output-${i + 1}`).join("\r\n") + "\r\n";
+      await new Promise<void>((r) =>
+        h2.__vibeterm_term__.write(`\x1b[?2026h${burst}\x1b[?2026l`, r),
+      );
+    });
+
+    const hiddenCheck = await page.evaluate(() => {
+      const h2 = document.querySelector(
+        '[data-testid="task-pane-2"] [data-testid="terminal-host"]',
+      ) as HTMLElement & {
+        __vibeterm_term__: { _core: { _renderService: { _isPaused: boolean } } };
+      };
+      return {
+        paused: h2.__vibeterm_term__._core._renderService._isPaused,
+        sameCanvas:
+          h2.querySelector("canvas") ===
+          (window as unknown as { __betaCanvasRef__?: Element | null }).__betaCanvasRef__,
+        widthPx: h2.offsetWidth,
+      };
+    });
+    expect(hiddenCheck.paused).toBe(true);
+    expect(hiddenCheck.sameCanvas).toBe(true);
+    expect(hiddenCheck.widthPx).toBeGreaterThan(200);
+
+    // 3) 切回 tab-beta:无需额外等待,同一 WebGL canvas 直接复用、0 次多余 resize_pty、滚动条首帧贴底、焦点已落入终端
+    await page.locator('[data-testid="task-item-2"]').click();
+    const instantState = await page.evaluate(() => {
+      const pane2 = document.querySelector('[data-testid="task-pane-2"]') as HTMLElement;
+      const h2 = pane2.querySelector('[data-testid="terminal-host"]') as HTMLElement & {
+        __vibeterm_term__: {
+          buffer: { active: { baseY: number; viewportY: number } };
+          _core: {
+            _renderService: { _isPaused: boolean };
+            _viewport: {
+              _scrollableElement: {
+                getScrollPosition: () => { scrollTop: number };
+                getScrollDimensions: () => { height: number; scrollHeight: number };
+              };
+            };
+          };
+        };
+      };
+      const t2 = h2.__vibeterm_term__;
+      const se = t2._core._viewport._scrollableElement;
+      const slider = h2.querySelector(".xterm-vertical .xterm-slider") as HTMLElement | null;
+      return {
+        visible: getComputedStyle(pane2).visibility === "visible",
+        sameCanvas:
+          h2.querySelector("canvas") ===
+          (window as unknown as { __betaCanvasRef__?: Element | null }).__betaCanvasRef__,
+        paused: t2._core._renderService._isPaused,
+        baseY: t2.buffer.active.baseY,
+        viewportY: t2.buffer.active.viewportY,
+        scrollTop: se.getScrollPosition().scrollTop,
+        maxTop: Math.max(0, se.getScrollDimensions().scrollHeight - se.getScrollDimensions().height),
+        sliderTopPx: slider ? parseFloat(slider.style.top || "0") : -1,
+        focusedInPane2: Boolean(
+          document.activeElement?.classList.contains("xterm-helper-textarea") &&
+            pane2.contains(document.activeElement),
+        ),
+        resizePtyCount: (window as unknown as { __resizePtyCount__?: number }).__resizePtyCount__,
+      };
+    });
+    expect(instantState.visible).toBe(true);
+    expect(instantState.sameCanvas).toBe(true);
+    expect(instantState.paused).toBe(false);
+    expect(instantState.baseY).toBeGreaterThan(100);
+    expect(instantState.viewportY).toBe(instantState.baseY);
+    expect(instantState.sliderTopPx).toBeGreaterThan(100);
+    expect(Math.abs(instantState.scrollTop - instantState.maxTop)).toBeLessThan(30);
+    expect(instantState.focusedInPane2).toBe(true);
+    expect(instantState.resizePtyCount).toBe(0);
   });
 });

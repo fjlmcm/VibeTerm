@@ -80,6 +80,50 @@ import {
 
 // 复用 TextEncoder 单例 — onData/drag-drop/粘贴热路径每次构造产生无谓 GC 压力
 const ENCODER = new TextEncoder();
+// 页面冷启动时刻:仅在应用冷启动前 50ms 等待 Tauri Channel bridge 预热,
+// 后续切任务/新建分屏/查看子 Worker 无需白等 50ms。
+const APP_BOOT_AT = typeof performance !== "undefined" ? performance.now() : 0;
+
+// 温热 WebGL 上下文 LRU 池:
+//   - WebKit (WKWebView) 与 Chromium (WebView2) 单文档活动 WebGL 上下文硬上限均为 16;
+//   - 过去每次切走任务都立即 disposeRenderer() + loseContext(),切回时重新创建 WebGL2 上下文、
+//     重编着色器并重栅格化整屏中文字形,导致每次切任务都有明显的「重新加载/闪屏」感;
+//   - 现改为保留最近活跃的最多 8 个终端的温热 WebGL 上下文与字形图集(距硬上限 2× 安全余量),
+//     隐藏期间仅暂停 RenderService(0% 后台 GPU 绘制开销),切回时同步直出一帧即刻可见;
+//     超过 8 个时精准驱逐最久未访问的隐藏终端(调用 dispose → WEBGL_lose_context)。
+const MAX_WARM_WEBGL_CONTEXTS = 8;
+interface WebglPoolEntry {
+  isVisible: () => boolean;
+  dispose: () => void;
+}
+const webglPool = new Map<symbol, WebglPoolEntry>();
+
+function touchWebglPool(token: symbol, entry: WebglPoolEntry) {
+  if (webglPool.has(token)) webglPool.delete(token);
+  webglPool.set(token, entry);
+}
+
+function evictWebglPoolIfNeeded(exceptToken: symbol) {
+  while (webglPool.size >= MAX_WARM_WEBGL_CONTEXTS) {
+    let evicted = false;
+    for (const [k, entry] of webglPool) {
+      if (k === exceptToken || entry.isVisible()) continue;
+      webglPool.delete(k);
+      entry.dispose();
+      evicted = true;
+      break;
+    }
+    if (!evicted) break;
+  }
+}
+
+function removeFromWebglPool(token: symbol) {
+  webglPool.delete(token);
+}
+
+// 错峰空闲预热队列:启动时后台常驻任务在首屏就绪后温和预热 WebGL 与字形图集(不挤占上限),
+// 让首次切到后台任务也能 0ms 瞬切无冷启动感。
+let prewarmSeq = 0;
 
 // 字号配置(全局共享 + localStorage 持久化)
 // 范围 8-32,默认 13;Cmd+ / Cmd- / Cmd+0 跨所有终端实例一致改
@@ -305,6 +349,8 @@ export interface TerminalProps {
   /** (task, slot) 幂等键:后端按它判断 spawn vs attach,前端无需自己判断
    *  主窗和浮窗传同一 slotId,后端保证只 spawn 一个 PTY,另一次自动 attach */
   slotId?: number;
+  /** 本终端当前是否处于激活可见态(默认 true;主工作区切换任务时由上层精准驱动,配合 visibility:hidden 单帧瞬切) */
+  visible?: boolean;
   /** 主题(改变时立即重新 apply xterm.options.theme) */
   theme?: Theme;
   /** 新建分屏时可选传入父分屏的实时工作目录(返回 null 则回退任务默认 cwd) */
@@ -320,10 +366,23 @@ export function Terminal(props: TerminalProps) {
   let hostEl!: HTMLDivElement;
   let term: XTerm | null = null;
   let renderer: WebglAddon | null = null;
+  const webglToken = Symbol("vibeterm-webgl");
+  let prewarmTimer: ReturnType<typeof setTimeout> | null = null;
   // GPU 渲染层不可用(初始化失败 / WebGL context loss)→ 永久回 DOM 渲染器,repair 不再重试
   let gpuDisabled = false;
-  // 由 IntersectionObserver 维护的可见态(配合 offsetParent 兜底),用于 WebGL context loss 后重建
+  // 真实可见态 = props.visible(默认 true) && DOM 处于布局流(非 display:none 浮窗隐藏);
+  // 初始值由 onMount 与下方 createEffect 同步写入。
+  const propVisible = () => props.visible ?? true;
+  let domIntersecting = false;
   let isVisible = false;
+  // 隐藏期间窗口/侧栏尺寸变动过标记:避免拖动窗口时后台终端抢跑 fit / 抢写浮窗共享 PTY,
+  // 切回可见时在浏览器合成前同步补 fit 一次。
+  let dirtySizeWhileHidden = false;
+  // 浮窗弹出时主窗进入 display:none,回主窗后才需做浮窗污染对账
+  let wasDisplayNone = false;
+  // 最近一次主工作区瞬切完成时刻:刚在 onBecameVisible 完成尺寸对账的 100ms 内,
+  // 自动回焦触发的 focusin 跳过无意义的冗余 resize_pty IPC。
+  let lastCleanRevealAt = 0;
   // tryFit 度量异常重试上限 + timer 句柄(onCleanup 清理,防无限重试)
   let fitRetries = 0;
   const MAX_FIT_RETRIES = 5;
@@ -517,6 +576,10 @@ export function Terminal(props: TerminalProps) {
       return;
     }
     fitRetries = 0;
+    // 尺寸未变快速通道:跳过无意义的 fit.fit() 与二次滚动排队,避免切任务时产生无谓重排与抖动。
+    if (dims.cols === term.cols && dims.rows === term.rows) {
+      return false;
+    }
     // follow-bottom 守门:fit 触发的 resize 会按行数增减扰动 xterm 视口(ydisp/ybase),
     // 用户正向上看历史时会被冲走。记录 fit 前是否贴底:仅当原本在底部才跟随到底,
     // 否则不打断用户正在看的历史(agent 提问/界面变动引起的频繁 resize 不再冲乱滚动)。
@@ -535,8 +598,9 @@ export function Terminal(props: TerminalProps) {
     // xterm 6.1 `bufferService.onResize` 会排队一个 rAF `Viewport.queueSync()`，其内部误把陈旧
     // `_latestYDisp` 传给 `_sync()` 导致 reflow 后滚动条停在旧位置；在下一帧补对齐一次。
     requestAnimationFrame(() => {
-      if (!disposed && term) syncViewportScroll(0.5);
+      if (!disposed && term && isVisible) syncViewportScroll(0.5);
     });
+    return true;
   };
 
   type XtermViewportInternal = {
@@ -554,6 +618,15 @@ export function Terminal(props: TerminalProps) {
   type XtermCoreInternal = {
     _viewport?: XtermViewportInternal;
     _renderService?: {
+      _isPaused?: boolean;
+      _needsFullRefresh?: boolean;
+      _pausedResizeTask?: { flush?: () => void };
+      _renderer?: {
+        value?: {
+          handleViewportVisibilityChange?: (visible: boolean) => void;
+        };
+      };
+      refreshRows?: (start: number, end: number, isSync?: boolean, redrawOnly?: boolean) => void;
       dimensions?: {
         css?: {
           canvas?: { height: number };
@@ -719,6 +792,7 @@ export function Terminal(props: TerminalProps) {
 
   const syncPtySize = () => {
     if (suppressAutoPtySync || disposed || terminalId === null || !term) return;
+    if (!isVisible) return;
     if (!hostEl || hostEl.offsetWidth <= 0 || hostEl.offsetHeight <= 0) return;
     if (term.cols < 20) {
       console.warn("[terminal] narrow PTY resize", {
@@ -735,8 +809,9 @@ export function Terminal(props: TerminalProps) {
   // 兜住浮窗切换或 IPC 乱序导致 PTY 尺寸过期的情况,把恢复动作从「手工开关分屏」变成
   // 交互瞬间自动完成。仲裁语义:谁被聚焦谁拥有 PTY 尺寸。幂等:尺寸未变时全程 no-op。
   const reconcileSize = () => {
-    if (disposed || terminalId === null) return;
-    tryFit();
+    if (disposed || terminalId === null || !isVisible) return;
+    const resized = tryFit() === true;
+    if (!resized && performance.now() - lastCleanRevealAt < 100) return;
     syncPtySize();
   };
   const onWinFocus = () => {
@@ -745,12 +820,42 @@ export function Terminal(props: TerminalProps) {
     // 度量守卫再兜一层。
     setTimeout(() => {
       // 仅本实例可见时对账;隐藏实例变可见时另有 onBecameVisible 全套处理
-      if (!disposed && hostEl && hostEl.offsetParent !== null) reconcileSize();
+      if (!disposed && isVisible && hostEl && hostEl.offsetParent !== null) reconcileSize();
     }, 250);
+  };
+
+  // 控制 xterm RenderService 暂停/恢复:
+  //   - 隐藏态置 _isPaused = true 并通知 renderer 停掉光标闪烁,后台 8 个并发 Agent 刷屏时 0% GPU 绘制开销;
+  //   - 恢复可见时置 _isPaused = false 并同步执行 refreshRows(0, rows-1, true),在浏览器首帧合成前把最新画面
+  //     直接画进已预热的 WebGL canvas,彻底消除白屏/DOM 闪回/延迟滚动感。
+  const setXtermRenderPaused = (paused: boolean, syncFlushOnResume = true) => {
+    const xt = term;
+    if (!xt) return;
+    const rs = (xt as unknown as { _core?: XtermCoreInternal })._core?._renderService;
+    if (!rs) return;
+    if (paused) {
+      rs._isPaused = true;
+      rs._renderer?.value?.handleViewportVisibilityChange?.(false);
+      return;
+    }
+    rs._isPaused = false;
+    rs._renderer?.value?.handleViewportVisibilityChange?.(true);
+    if (rs._needsFullRefresh) {
+      rs._pausedResizeTask?.flush?.();
+      rs._needsFullRefresh = false;
+    }
+    if (syncFlushOnResume && xt.rows > 0) {
+      try {
+        rs.refreshRows?.(0, xt.rows - 1, true);
+      } catch {
+        /* 渲染器尚未完全就绪时忽略,后续 rAF 会补刷 */
+      }
+    }
   };
 
   // 释放 WebGL 渲染层(@xterm/addon-webgl 0.20+ 已内置 WEBGL_lose_context.loseContext())
   const disposeRenderer = () => {
+    removeFromWebglPool(webglToken);
     const r = renderer;
     renderer = null;
     if (!r) return;
@@ -761,71 +866,120 @@ export function Terminal(props: TerminalProps) {
     }
   };
 
-  // 挂载 WebGL 渲染层。只在本实例可见时持有(见 IntersectionObserver):WebKit 对活动
-  // WebGL 上下文有数量上限(约 16),超出即驱逐最早的;隐藏终端不占上下文,可见数远小于上限。
-  // 环境不支持(addon 抛)才永久回 DOM;上下文被驱逐不是硬件故障,下次变可见时重挂。
-  const attachRenderer = () => {
-    if (!term || gpuDisabled) return;
+  const webglPoolEntry: WebglPoolEntry = {
+    isVisible: () => isVisible && !disposed,
+    dispose: () => {
+      disposeRenderer();
+    },
+  };
+
+  // 挂载 WebGL 渲染层并纳入全局 8 槽位 LRU 池:
+  //   - 池满时仅驱逐最久未访问的隐藏终端(调用 dispose → WEBGL_lose_context),留足 WebKit/WebView2 16 上限的 2× 余量;
+  //   - preserveDrawingBuffer: true 保障即使切回瞬间恰好撞上 TUI DEC 2026 同步输出窗口,画布仍保留完整上一帧而非白闪;
+  //   - 环境不支持(addon 抛)才永久回 DOM;上下文被驱逐不是硬件故障,下次变可见时重挂。
+  const attachRenderer = (forPrewarm = false): boolean => {
+    if (!term || gpuDisabled || disposed) return false;
+    if (renderer) {
+      touchWebglPool(webglToken, webglPoolEntry);
+      return true;
+    }
+    if (forPrewarm && webglPool.size >= MAX_WARM_WEBGL_CONTEXTS) {
+      return false;
+    }
+    evictWebglPoolIfNeeded(webglToken);
     try {
-      const webgl = new WebglAddon();
+      const webgl = new WebglAddon({ preserveDrawingBuffer: true });
       webgl.onContextLoss(() => {
         console.warn("[terminal] WebGL context lost — DOM until next visible");
         if (renderer === webgl) disposeRenderer();
       });
       renderer = webgl;
       term.loadAddon(webgl);
+      touchWebglPool(webglToken, webglPoolEntry);
+      return true;
     } catch (e) {
       console.warn("[terminal] GPU renderer addon unavailable", e);
       gpuDisabled = true;
       renderer = null;
+      return false;
     }
   };
 
   // 整层重建:dispose 旧 addon(旧 context/纹理一并释放)→ 全新挂载。
-  // 即使此前 WebGL context loss 导致 renderer===null,只要本实例当前可见且未禁用 GPU 也重新挂回 WebGL;
-  // 隐藏实例不占上下文,变可见时由 onBecameVisible 挂载。
+  // 仅重建当前可见终端;隐藏终端若仍持有温热上下文则释放(下次切入时用全新 context 干净挂载,避免残留坏图集)。
   const rebuildRenderer = () => {
     if (disposed || !term || gpuDisabled) return;
-    const visible = isVisible || (!!hostEl && hostEl.offsetParent !== null);
-    if (!visible) return;
+    if (!isVisible) {
+      disposeRenderer();
+      return;
+    }
     disposeRenderer();
     attachRenderer();
+    setXtermRenderPaused(false, true);
     resyncScroll();
     requestAnimationFrame(() => {
-      if (!disposed) resyncScroll();
+      if (!disposed && isVisible) resyncScroll();
     });
   };
 
-  // 视图从 display:none → 可见时的重排 + 反污染处理。
-  //
-  // 根因:一个 PTY 多 sink(主窗 + 浮窗)共享同一字节流,但各自是独立、可不同尺寸的 xterm。
-  // 浮窗调尺寸会把共享 PTY 改成浮窗宽度,Claude Code 等全屏 TUI 据此发出「光标上移 N 行 +
-  // 清行 + 重绘」序列;这些序列也写进隐藏的本主窗模拟器,而它 grid 还停在主窗宽度 → 行数
-  // 计算错位,把 banner 等内容重叠进 buffer。返回可见时 fit 是 no-op、app 又按浮窗宽度残留 →
-  // 主窗顶部出现重复 banner。
-  //
-  // 修法(不碰 reflow —— 用户确认拉伸窗口本身重排是正确的):变可见时先静默 fit 本视图尺寸
-  // (suppressAutoPtySync 暂停 onResize 自动下发,避免抢在 terminalSize 读取前改写后端尺寸),
-  // 再比对后端 PTY 当前尺寸与本视图【隐藏期间持有的旧尺寸 preRows/preCols】:
-  //   - 仅当 `ptyRows !== preRows || ptyCols !== preCols` 时,才说明隐藏期有另一视图(如浮窗)改过共享 PTY 尺寸导致 buffer 错位,
-  //     此时才发 ESC[2J + 光标归位并在 syncPtySize 触发 SIGWINCH 后干净重绘;
-  //   - 若 `ptyCols === preCols`(普通切任务,包括后台期间用户拉宽/拉窄过主窗口或侧栏),本 buffer 隐藏期与 PTY 列宽始终严格一致,
-  //     fit.fit() 已在同帧内无损完成重排,绝不发 ESC[2J 清屏避免黑屏闪烁与等待重绘!
+  // 视图进入隐藏态(切到其他任务 / 放大其它分屏):
+  //   - 保留温热 WebGL 上下文与字形图集(纳入 8 槽 LRU 池),绝不冷销毁;
+  //   - 暂停 xterm RenderService,后台零 GPU 重绘;
+  //   - 若是浮窗弹出导致的 display:none(fromDisplayNone=true),则立即让出主窗 WebGL 槽位。
+  const onBecameHidden = (fromDisplayNone = false) => {
+    if (disposed) return;
+    dismissLinkHint();
+    closeCtxMenu();
+    if (focusInHost()) {
+      term?.blur();
+    }
+    setXtermRenderPaused(true, false);
+    if (fromDisplayNone) {
+      wasDisplayNone = true;
+      disposeRenderer();
+    }
+  };
+
+  // 视图从隐藏态(visibility:hidden / display:none)切回可见时的同步首帧直出 + 浮窗反污染对账:
+  //   1. 同步命中温热 WebGL 池(0ms,不重编着色器/不重栅格化中文字形);
+  //   2. 仅当隐藏期间窗口/侧栏尺寸真的变化过时才同步 fit(普通切任务 0 reflow);
+  //   3. 同步解除 RenderService 暂停并直出一帧到 WebGL canvas,紧接着同步对齐滚动条滑块位置——
+  //      全部在浏览器 Paint 之前完成,切过去那一帧画面和滚动条就已在正确位置;
+  //   4. 后台异步复核 PTY 尺寸:仅当浮窗改过共享 PTY 尺寸(contaminated)或本地刚 resize 时才发清屏/syncPtySize。
   const onBecameVisible = async () => {
     if (disposed || !isVisible) return;
     const xt = term;
     if (!xt) return;
-    if (!renderer) attachRenderer();
+    if (!renderer) {
+      attachRenderer(false);
+    } else {
+      touchWebglPool(webglToken, webglPoolEntry);
+    }
     const preRows = xt.rows;
     const preCols = xt.cols;
-    suppressAutoPtySync = true;
-    try {
-      tryFit();
-    } finally {
-      suppressAutoPtySync = false;
+    let didResize = false;
+    const needFit = dirtySizeWhileHidden || wasDisplayNone;
+    dirtySizeWhileHidden = false;
+    if (needFit || (hostEl && hostEl.offsetWidth > 0 && hostEl.offsetHeight > 0)) {
+      suppressAutoPtySync = true;
+      try {
+        didResize = tryFit() === true;
+      } finally {
+        suppressAutoPtySync = false;
+      }
     }
+    // 浏览器首帧 Paint 前同步刷出最新终端帧 + 对齐滚动条位置(0ms 瞬切、无滚动跳动)
+    setXtermRenderPaused(false, true);
     resyncScroll();
+
+    const checkFloatingContamination = wasDisplayNone;
+    wasDisplayNone = false;
     if (terminalId === null) return;
+    if (!didResize && !checkFloatingContamination) {
+      // 普通主工作区切任务且窗口未变尺寸:PTY 与 xterm 始终同尺寸,无需冗余 IPC 或重排。
+      lastCleanRevealAt = performance.now();
+      return;
+    }
     try {
       const [ptyRows, ptyCols] = await terminalSize(terminalId);
       if (disposed || !isVisible || term !== xt) return;
@@ -837,15 +991,17 @@ export function Terminal(props: TerminalProps) {
         // 清可见屏 + 光标归位;不动 scrollback、不 reset 模式
         xt.write("\x1b[2J\x1b[H");
       }
+      if (contaminated || didResize || ptyRows !== xt.rows || ptyCols !== xt.cols) {
+        syncPtySize();
+      }
     } catch (e) {
       console.warn("[terminal] visible-resync size check failed", e);
+      if (!disposed && isVisible && term === xt && didResize) {
+        syncPtySize();
+      }
     }
     if (disposed || !isVisible || term !== xt) return;
-    syncPtySize();
     resyncScroll();
-    requestAnimationFrame(() => {
-      if (!disposed && isVisible) resyncScroll();
-    });
   };
 
   const findNext = () => {
@@ -1643,7 +1799,7 @@ export function Terminal(props: TerminalProps) {
 
   // 注册到全局窗口级动作路由:仅在可见时响应 macOS Edit → Copy / Select All / Find
   const isVisibleTarget = (requireFocus: boolean) => {
-    if (disposed || !hostEl || hostEl.offsetParent === null || !term) return false;
+    if (disposed || !isVisible || !hostEl || hostEl.offsetParent === null || !term) return false;
     if (requireFocus && !focusInHost()) return false;
     return true;
   };
@@ -1930,7 +2086,12 @@ export function Terminal(props: TerminalProps) {
     onScrollDispose = term.onScroll(onTermScroll);
     onWriteParsedDispose = term.onWriteParsed(() => {
       syncScrollState();
-      if (isVisible) syncViewportScroll(1.5);
+      if (isVisible) {
+        syncViewportScroll(1.5);
+      } else {
+        // 若 xterm 内部 IO 因 visibility:hidden 曾把 _isPaused 翻回 false,顺手兜底压回暂停态
+        setXtermRenderPaused(true, false);
+      }
     });
     onSelectionDispose = term.onSelectionChange(() => {
       if (!terminalCopyOnSelect() || !term) return;
@@ -1940,6 +2101,19 @@ export function Terminal(props: TerminalProps) {
       }
     });
 
+    // 首帧按当前可见态初始化渲染器:
+    //   - 可见终端立即挂载 WebGL(无延迟);
+    //   - 后台常驻终端先暂停 RenderService,待首屏稳定后再错峰静默预热 WebGL,保证首次切过去也 0ms 瞬切。
+    if (hostEl && hostEl.offsetParent === null) {
+      wasDisplayNone = true;
+    }
+    isVisible = propVisible() && !wasDisplayNone;
+    if (isVisible) {
+      attachRenderer(false);
+    } else {
+      setXtermRenderPaused(true, false);
+    }
+
     requestAnimationFrame(async () => {
       if (disposed) return;
       try {
@@ -1947,13 +2121,16 @@ export function Terminal(props: TerminalProps) {
       } catch (e) {
         console.warn("[terminal] initial tryFit failed", e);
       }
-      // 修 race:首次 mount 时 Tauri Channel bridge 可能未完全就绪,
-      // shell 启动写 prompt 时 channel.send 静默丢弃。让 microtask 跑一轮再 spawn。
-      await new Promise((r) => setTimeout(r, 50));
-      // 50ms 窗口内组件可能已卸载;此刻 onCleanup 已执行(terminalId 仍为 null,
+      // 修 race:仅在应用冷启动前 50ms 等待 Tauri Channel bridge 预热,
+      // 后续新建/切任务挂载直接进入 spawn,不再平白多等 50ms。
+      const bootWait = Math.max(0, 50 - (performance.now() - APP_BOOT_AT));
+      if (bootWait > 0) {
+        await new Promise((r) => setTimeout(r, bootWait));
+      }
+      // 等待窗口内组件可能已卸载;此刻 onCleanup 已执行(terminalId 仍为 null,
       // 它清理不到尚未分配的 PTY),直接退出,避免注册永不释放的资源。
       if (disposed || !term) return;
-      // 50ms 等待期间 WebGL 挂载与父容器 flex/grid 可能刚稳定,spawn 前再 fit 一次确保首帧尺寸准确。
+      // 等待期间 WebGL 挂载与父容器 flex/grid 可能刚稳定,spawn 前再 fit 一次确保首帧尺寸准确。
       try {
         tryFit();
       } catch (e) {
@@ -2065,13 +2242,31 @@ export function Terminal(props: TerminalProps) {
         if (sinkId !== null || xterm.rows !== opts.rows || xterm.cols !== opts.cols) {
           syncPtySize();
         }
+        if (isVisible) {
+          resyncScroll();
+        } else {
+          // 后台任务首帧就绪后温和错峰预热 WebGL(池未满时才预热,不抢占活跃任务槽位):
+          // 预热后立即画一帧并恢复暂停态,之后首次切入该任务即可 0ms 浏览器标签式直出。
+          const delayMs = 260 + (prewarmSeq++ % 8) * 90;
+          prewarmTimer = setTimeout(() => {
+            prewarmTimer = null;
+            if (disposed || isVisible || !term || renderer || !hostEl || hostEl.offsetParent === null) {
+              return;
+            }
+            if (attachRenderer(true)) {
+              setXtermRenderPaused(false, true);
+              syncViewportScroll(0.5);
+              setXtermRenderPaused(true, false);
+            }
+          }, delayMs);
+        }
 
         // Tauri 2 native drag-drop — 仅处理 drop 事件;事件全 webview 广播,
-        // 按 hostEl 的 viewport 矩形过滤,确保多终端布局下命中正确实例
+        // 按可见态与 hostEl 的 viewport 矩形过滤,确保多终端布局下命中正确实例
         try {
           dragDropUnlisten = await getCurrentWebview().onDragDropEvent((event) => {
             if (event.payload.type !== "drop") return;
-            if (disposed || !term || terminalId === null) return;
+            if (disposed || !isVisible || !term || terminalId === null) return;
             // 顶层打开了模态对话框(新建任务/设置/关闭确认等)时不向底层被遮挡终端粘贴路径
             if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
             const paths = event.payload.paths ?? [];
@@ -2118,16 +2313,24 @@ export function Terminal(props: TerminalProps) {
     });
 
     resizeObserver = new ResizeObserver(() => {
+      if (!isVisible) {
+        // 隐藏任务绝不在窗口拖动时批量抢跑 fit / 写共享 PTY,记脏后在切回可见首帧前同步补 fit
+        dirtySizeWhileHidden = true;
+        return;
+      }
       scheduleResizeFit();
     });
     resizeObserver.observe(hostEl);
 
-    // 兜底:多次延迟 fit,覆盖
-    //   - 首帧 hostEl 还是 0 高度(被 display:none 父级遮)
-    //   - parent layout 在后续 frame 才 settle(grid + flex 链)
-    //   - 切换任务从 display:none → block 后 ResizeObserver 偶有不触发
-    for (const ms of [0, 50, 200, 600, 1500]) {
-      setTimeout(() => requestAnimationFrame(tryFit), ms);
+    // 兜底:启动首屏延迟 fit(覆盖 grid+flex 首次 settle;tryFit 在尺寸未变时零开销直接跳过)
+    for (const ms of [0, 50, 200, 600]) {
+      setTimeout(() => {
+        if (!disposed && (isVisible || terminalId === null)) {
+          requestAnimationFrame(() => {
+            if (!disposed) tryFit();
+          });
+        }
+      }, ms);
     }
 
     // 聚焦对账(挂载即注册,spawn 前 reconcileSize 有 terminalId 守卫自然 no-op):
@@ -2135,35 +2338,66 @@ export function Terminal(props: TerminalProps) {
     hostEl.addEventListener("focusin", reconcileSize);
     window.addEventListener("focus", onWinFocus);
 
-    // 父级 display:none ↔ block 切换时,IntersectionObserver 触发 fit
-    // (ResizeObserver 对该转换不可靠)。初始回调即决定首次 WebGL 挂载;
-    // 隐藏时释放 WebGL(退 DOM),避免占用 WebKit 的上下文配额。
+    // IntersectionObserver 负责捕捉真正的 display:none 切入/切出(如弹出/收回浮窗),
+    // 同时在 xterm 内置 IO 触发后紧随其后压回隐藏任务的 RenderService 暂停态。
     const io = new IntersectionObserver(
       (entries) => {
         for (const e of entries) {
+          domIntersecting = e.isIntersecting;
           if (!e.isIntersecting) {
-            isVisible = false;
-            disposeRenderer();
+            if (isVisible) {
+              isVisible = false;
+              onBecameHidden(true);
+            } else if (hostEl && hostEl.offsetParent === null) {
+              // 已被浮窗化进入 display:none:立即让出主窗 WebGL 槽位
+              wasDisplayNone = true;
+              disposeRenderer();
+            }
             continue;
           }
-          isVisible = true;
-          // IntersectionObserver 在浏览器 Style & Layout 之后、Paint 之前触发:
-          // 同步立即挂载 WebGL + fit + 校准滚动,避免延后一帧 rAF 先画出慢速 DOM 回退层再二次重绘闪烁。
-          void onBecameVisible();
-          // 下一帧(xterm RenderService 解除暂停并完成首帧刷新后)与 120ms 各兜底对齐一次滚动条。
-          requestAnimationFrame(() => {
-            if (!disposed && isVisible) resyncScroll();
-          });
-          setTimeout(() => {
-            if (disposed || !isVisible) return;
-            requestAnimationFrame(resyncScroll);
-          }, 120);
+          if (!propVisible()) {
+            // visibility:hidden 仍与视口相交,xterm 内部 IO 刚把 _isPaused 翻成 false,立即压回暂停态
+            setXtermRenderPaused(true, false);
+            continue;
+          }
+          if (!isVisible) {
+            isVisible = true;
+            void onBecameVisible();
+          }
         }
       },
       { threshold: 0 },
     );
     io.observe(hostEl);
     intersectionObserver = io;
+  });
+
+  // 显式可见态切换驱动(核心单帧瞬切路径):
+  // Solid 在更新 DOM `visibility: visible/hidden` 后的同一同步 JS 拍内执行本 effect(早于浏览器 Paint),
+  // 使目标终端在首帧合成前即完成温热 WebGL 同步直出 + 滚动条对齐,实现类似浏览器切标签的零延迟观感。
+  createEffect(() => {
+    const nextPropVis = propVisible();
+    if (!term || disposed) {
+      isVisible = nextPropVis;
+      return;
+    }
+    const inLayout = domIntersecting || (!!hostEl && hostEl.offsetParent !== null);
+    const nextVisible = nextPropVis && inLayout;
+    if (nextVisible === isVisible) {
+      if (!nextVisible) setXtermRenderPaused(true, false);
+      return;
+    }
+    isVisible = nextVisible;
+    if (nextVisible) {
+      if (prewarmTimer !== null) {
+        clearTimeout(prewarmTimer);
+        prewarmTimer = null;
+      }
+      void onBecameVisible();
+    } else {
+      const hiddenByDisplayNone = !!hostEl && hostEl.offsetParent === null;
+      onBecameHidden(hiddenByDisplayNone);
+    }
   });
 
   // 主题变化时立即应用到 xterm
@@ -2181,8 +2415,14 @@ export function Terminal(props: TerminalProps) {
     const px = fontSize();
     if (!term) return;
     term.options.fontSize = Math.max(4, Math.round(px));
+    if (!isVisible) {
+      dirtySizeWhileHidden = true;
+      return;
+    }
     for (const ms of [0, 50, 200]) {
-      setTimeout(() => requestAnimationFrame(tryFit), ms);
+      setTimeout(() => {
+        if (!disposed && isVisible) requestAnimationFrame(tryFit);
+      }, ms);
     }
   });
 
@@ -2193,8 +2433,14 @@ export function Terminal(props: TerminalProps) {
     if (!term) return;
     term.options.fontFamily = family;
     term.options.lineHeight = lh;
+    if (!isVisible) {
+      dirtySizeWhileHidden = true;
+      return;
+    }
     for (const ms of [0, 50, 200]) {
-      setTimeout(() => requestAnimationFrame(tryFit), ms);
+      setTimeout(() => {
+        if (!disposed && isVisible) requestAnimationFrame(tryFit);
+      }, ms);
     }
   });
 
@@ -2241,6 +2487,10 @@ export function Terminal(props: TerminalProps) {
     if (fitRetryTimer !== null) {
       clearTimeout(fitRetryTimer);
       fitRetryTimer = null;
+    }
+    if (prewarmTimer !== null) {
+      clearTimeout(prewarmTimer);
+      prewarmTimer = null;
     }
     if (resizeFitTimer !== null) {
       clearTimeout(resizeFitTimer);

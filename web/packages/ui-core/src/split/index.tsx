@@ -298,7 +298,7 @@ export function findNeighborSlot(
 // ---- 渲染 ----
 export interface SplitViewProps {
   node: SplitNode;
-  renderLeaf: (slotId: number) => JSX.Element;
+  renderLeaf: (slotId: number, isLeafVisible?: boolean) => JSX.Element;
   /** 拖动或双击 splitter 时回调,父组件用 setRatiosAt 写回 splitTrees 信号 */
   onRatiosChange?: (path: number[], ratios: number[]) => void;
   /** 临时放大到占满工作区的 slotId(Ghostty toggle_split_zoom 同款,不卸载其它终端) */
@@ -422,13 +422,14 @@ export const SplitView: Component<SplitViewProps> = (props) => {
                     top: isZoomed() ? "0%" : `${rect().y}%`,
                     width: isZoomed() ? "100%" : `${rect().w}%`,
                     height: isZoomed() ? "100%" : `${rect().h}%`,
-                    display: isHiddenByZoom() ? "none" : "block",
-                    "z-index": isZoomed() ? 4 : "auto",
+                    visibility: isHiddenByZoom() ? "hidden" : "visible",
+                    "pointer-events": isHiddenByZoom() ? "none" : "auto",
+                    "z-index": isZoomed() ? 4 : isHiddenByZoom() ? 0 : "auto",
                     "min-width": 0,
                     "min-height": 0,
                   }}
                 >
-                  {props.renderLeaf(slotId)}
+                  {props.renderLeaf(slotId, !isHiddenByZoom())}
                 </div>
               );
             }}
