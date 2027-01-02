@@ -11,7 +11,7 @@
 //!    - 目标处于黄灯 `WaitingInput` 权限确认框时严禁代敲回车(返回退出码 3 提示人工确认);
 //!    - 同一对任务在无人工键入介入下连续自动发送上限 `MAX_AUTONOMOUS_ROUNDS = 8` 轮,防两个 AI 乒乓死循环烧干额度。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -146,6 +146,22 @@ enum BridgeOp {
         verify_cmd: Option<String>,
         #[serde(default = "default_max_verify_retries")]
         max_retries: u32,
+        #[serde(default)]
+        after: Vec<TaskId>,
+    },
+    Watch {
+        #[serde(default)]
+        targets: Vec<String>,
+        #[serde(default)]
+        all: bool,
+        #[serde(default)]
+        types: Vec<String>,
+        #[serde(default)]
+        once: bool,
+        #[serde(default)]
+        until_idle: bool,
+        #[serde(default)]
+        timeout_secs: u64,
     },
     Inbox {
         #[serde(default)]
@@ -231,8 +247,18 @@ pub(crate) struct BridgeTaskInfo {
     pub verify_status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_phase: Option<crate::fleet::WorkerPhase>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<TaskId>,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub unread_inbox: usize,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WatchStreamFrame {
+    Event(crate::fleet::BridgeWatchEvent),
+    Heartbeat,
+    End { exit_code: i32, reason: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -663,7 +689,12 @@ async fn handle_connection(
         Ok(Ok(())) if raw_line.is_empty() => return Ok(()),
         Ok(Ok(())) => match serde_json::from_slice::<BridgeRequest>(&raw_line) {
             Err(e) => BridgeResponse::err(2, format!("invalid bridge request JSON: {e}")),
-            Ok(req) => dispatch_request(req, &ctx).await,
+            Ok(req) => {
+                if matches!(req.op, BridgeOp::Watch { .. }) {
+                    return handle_watch_stream(req, &ctx, &mut wr).await;
+                }
+                dispatch_request(req, &ctx).await
+            }
         },
     };
 
@@ -673,6 +704,411 @@ async fn handle_connection(
         let _ = wr.flush().await;
     }
     Ok(())
+}
+
+async fn write_json_line<T: Serialize>(
+    wr: &mut tokio::net::tcp::OwnedWriteHalf,
+    value: &T,
+) -> std::io::Result<()> {
+    let mut out = serde_json::to_vec(value)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    out.push(b'\n');
+    wr.write_all(&out).await?;
+    wr.flush().await
+}
+
+fn watch_event_matches_scope(
+    ev: &crate::fleet::BridgeWatchEvent,
+    parent_filter: Option<TaskId>,
+    target_ids: Option<&HashSet<TaskId>>,
+) -> bool {
+    if let Some(tids) = target_ids {
+        tids.contains(&ev.task_id)
+    } else if let Some(pid) = parent_filter {
+        ev.parent_task_id == Some(pid) || ev.task_id == pid
+    } else {
+        true
+    }
+}
+
+fn watch_event_matches_types(ev: &crate::fleet::BridgeWatchEvent, types: &[String]) -> bool {
+    if types.is_empty() {
+        return true;
+    }
+    for raw in types {
+        let f = raw.trim().to_ascii_lowercase();
+        if f.is_empty() {
+            continue;
+        }
+        if ev.event.eq_ignore_ascii_case(&f) {
+            return true;
+        }
+        let alias_hit = match f.as_str() {
+            "done" => {
+                ev.event == "worker_done"
+                    || (ev.event == "task_status" && ev.status == Some(TaskStatus::Done))
+            }
+            "waiting_input" | "waiting" | "needs_human" => {
+                ev.event == "needs_human"
+                    || (ev.event == "task_status" && ev.status == Some(TaskStatus::WaitingInput))
+            }
+            "verify_passed" => {
+                ev.event == "worker_done" && ev.verify_status.as_deref() == Some("passed")
+            }
+            "verify_failed" => ev.event == "verify_failed",
+            "conflict" => ev.event == "task_conflict",
+            "dep_failed" => ev.event == "worker_dep_failed",
+            "unblocked" => ev.event == "worker_unblocked",
+            "status" => ev.event == "task_status",
+            _ => false,
+        };
+        if alias_hit {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_watch_scope_idle(
+    ctx: &BridgeContext,
+    infos: &[BridgeTaskInfo],
+    parent_filter: Option<TaskId>,
+    target_ids: Option<&HashSet<TaskId>>,
+) -> bool {
+    if ctx
+        .bridge
+        .fleet
+        .has_active_workers(parent_filter, target_ids)
+    {
+        return false;
+    }
+    if let Some(tids) = target_ids {
+        !infos
+            .iter()
+            .any(|t| tids.contains(&t.id) && t.status == TaskStatus::Running)
+    } else if let Some(pid) = parent_filter {
+        !infos
+            .iter()
+            .any(|t| t.parent_task_id == Some(pid) && t.status == TaskStatus::Running)
+    } else {
+        !infos.iter().any(|t| t.status == TaskStatus::Running)
+    }
+}
+
+async fn handle_watch_stream(
+    req: BridgeRequest,
+    ctx: &Arc<BridgeContext>,
+    wr: &mut tokio::net::tcp::OwnedWriteHalf,
+) -> std::io::Result<()> {
+    let BridgeOp::Watch {
+        targets,
+        all,
+        types,
+        once,
+        until_idle,
+        timeout_secs,
+    } = req.op
+    else {
+        return Ok(());
+    };
+
+    let Some((scoped_task_id, scoped_slot_id)) = ctx.bridge.verify_scoped_token(&req.token) else {
+        let _ = write_json_line(
+            wr,
+            &BridgeResponse::err(1, "unauthorized: invalid VibeTerm bridge token"),
+        )
+        .await;
+        return Ok(());
+    };
+    if !agent_bridge_enabled() {
+        let _ = write_json_line(
+            wr,
+            &BridgeResponse::err(
+                1,
+                "Cross-Task AI Bridge is currently disabled in VibeTerm Settings → Terminal.",
+            ),
+        )
+        .await;
+        return Ok(());
+    }
+
+    let _ = (req.caller_task_id, req.caller_slot_id);
+    let caller_task_id = resolve_caller_task_id(ctx, scoped_task_id, scoped_slot_id);
+
+    // 先订阅广播通道再采集初始快照,避免订阅与快照之间的空窗遗漏事件
+    let mut watch_rx = ctx.bridge.fleet.subscribe_watch();
+    let initial_infos = collect_task_infos(ctx, caller_task_id).await;
+
+    let (parent_filter, target_ids): (Option<TaskId>, Option<HashSet<TaskId>>) =
+        if !targets.is_empty() {
+            let mut set = HashSet::with_capacity(targets.len());
+            for q in &targets {
+                match resolve_target_from_list(&initial_infos, q, caller_task_id) {
+                    Ok(t) => {
+                        set.insert(t.id);
+                    }
+                    Err(e) => {
+                        let _ = write_json_line(wr, &BridgeResponse::err(1, e)).await;
+                        return Ok(());
+                    }
+                }
+            }
+            (None, Some(set))
+        } else if all || caller_task_id.is_none() {
+            (None, None)
+        } else {
+            (caller_task_id, None)
+        };
+
+    write_json_line(
+        wr,
+        &BridgeResponse::ok(serde_json::json!({ "streaming": true })),
+    )
+    .await?;
+
+    let task_in_scope = |t: &BridgeTaskInfo| -> bool {
+        if let Some(ref tids) = target_ids {
+            tids.contains(&t.id)
+        } else if let Some(pid) = parent_filter {
+            t.parent_task_id == Some(pid) || t.id == pid
+        } else {
+            true
+        }
+    };
+
+    let mut prev_tasks: HashMap<TaskId, (String, Option<TaskId>, TaskStatus, bool)> =
+        HashMap::new();
+    for t in &initial_infos {
+        if task_in_scope(t) {
+            let conflict = t
+                .cwd
+                .as_deref()
+                .and_then(crate::safe_cwd)
+                .map(|p| has_git_conflict_fast(&p))
+                .unwrap_or(false);
+            prev_tasks.insert(t.id, (t.name.clone(), t.parent_task_id, t.status, conflict));
+        }
+    }
+
+    if until_idle && is_watch_scope_idle(ctx, &initial_infos, parent_filter, target_ids.as_ref()) {
+        while let Ok(ev) = watch_rx.try_recv() {
+            if watch_event_matches_scope(&ev, parent_filter, target_ids.as_ref())
+                && watch_event_matches_types(&ev, &types)
+            {
+                write_json_line(wr, &WatchStreamFrame::Event(ev)).await?;
+                if once {
+                    let _ = write_json_line(
+                        wr,
+                        &WatchStreamFrame::End {
+                            exit_code: 0,
+                            reason: "once".into(),
+                        },
+                    )
+                    .await;
+                    return Ok(());
+                }
+            }
+        }
+        let _ = write_json_line(
+            wr,
+            &WatchStreamFrame::End {
+                exit_code: 0,
+                reason: "idle".into(),
+            },
+        )
+        .await;
+        return Ok(());
+    }
+
+    let deadline = if timeout_secs > 0 {
+        Some(Instant::now() + Duration::from_secs(timeout_secs.min(MAX_WAIT_TIMEOUT_SECS * 4)))
+    } else {
+        None
+    };
+    let mut last_sent_at = Instant::now();
+    let mut poll_interval = tokio::time::interval(Duration::from_millis(500));
+    poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    poll_interval.tick().await; // 跳过首个立即 tick
+
+    loop {
+        let timeout_fut = async {
+            if let Some(dl) = deadline {
+                tokio::time::sleep_until(tokio::time::Instant::from_std(dl)).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+
+        tokio::select! {
+            biased;
+            _ = timeout_fut => {
+                let _ = write_json_line(
+                    wr,
+                    &WatchStreamFrame::End {
+                        exit_code: 124,
+                        reason: format!("timed out after {timeout_secs}s"),
+                    },
+                ).await;
+                return Ok(());
+            }
+            recv_res = watch_rx.recv() => {
+                match recv_res {
+                    Ok(ev) => {
+                        if watch_event_matches_scope(&ev, parent_filter, target_ids.as_ref())
+                            && watch_event_matches_types(&ev, &types)
+                        {
+                            write_json_line(wr, &WatchStreamFrame::Event(ev)).await?;
+                            last_sent_at = Instant::now();
+                            if once {
+                                let _ = write_json_line(
+                                    wr,
+                                    &WatchStreamFrame::End {
+                                        exit_code: 0,
+                                        reason: "once".into(),
+                                    },
+                                ).await;
+                                return Ok(());
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        let _ = write_json_line(
+                            wr,
+                            &WatchStreamFrame::End {
+                                exit_code: 0,
+                                reason: "bridge closed".into(),
+                            },
+                        ).await;
+                        return Ok(());
+                    }
+                }
+            }
+            _ = poll_interval.tick() => {
+                let infos = collect_task_infos(ctx, caller_task_id).await;
+                let mut next_tasks: HashMap<TaskId, (String, Option<TaskId>, TaskStatus, bool)> =
+                    HashMap::new();
+                let mut snapshot_events: Vec<crate::fleet::BridgeWatchEvent> = Vec::new();
+
+                for t in &infos {
+                    if !task_in_scope(t) {
+                        continue;
+                    }
+                    let conflict = t
+                        .cwd
+                        .as_deref()
+                        .and_then(crate::safe_cwd)
+                        .map(|p| has_git_conflict_fast(&p))
+                        .unwrap_or(false);
+                    if let Some((_, _, old_status, old_conflict)) = prev_tasks.get(&t.id) {
+                        if t.status != *old_status {
+                            snapshot_events.push(crate::fleet::BridgeWatchEvent {
+                                seq: ctx.bridge.fleet.next_watch_seq(),
+                                ts_ms: crate::now_ms(),
+                                event: "task_status".into(),
+                                task_id: t.id,
+                                task_name: t.name.clone(),
+                                parent_task_id: t.parent_task_id,
+                                status: Some(t.status),
+                                prev_status: Some(*old_status),
+                                worker_phase: t.worker_phase,
+                                status_pill: t.status_pill.clone(),
+                                branch: t.branch.clone(),
+                                verify_status: t.verify_status.clone(),
+                                depends_on: t.depends_on.clone(),
+                                summary: None,
+                            });
+                        }
+                        if conflict && !*old_conflict {
+                            snapshot_events.push(crate::fleet::BridgeWatchEvent {
+                                seq: ctx.bridge.fleet.next_watch_seq(),
+                                ts_ms: crate::now_ms(),
+                                event: "task_conflict".into(),
+                                task_id: t.id,
+                                task_name: t.name.clone(),
+                                parent_task_id: t.parent_task_id,
+                                status: Some(t.status),
+                                prev_status: None,
+                                worker_phase: t.worker_phase,
+                                status_pill: t.status_pill.clone(),
+                                branch: t.branch.clone(),
+                                verify_status: t.verify_status.clone(),
+                                depends_on: t.depends_on.clone(),
+                                summary: Some("Git merge/rebase conflict state detected in worktree".into()),
+                            });
+                        }
+                    }
+                    next_tasks.insert(t.id, (t.name.clone(), t.parent_task_id, t.status, conflict));
+                }
+
+                for (&old_id, (old_name, old_parent, old_status, _)) in &prev_tasks {
+                    if !next_tasks.contains_key(&old_id) {
+                        snapshot_events.push(crate::fleet::BridgeWatchEvent {
+                            seq: ctx.bridge.fleet.next_watch_seq(),
+                            ts_ms: crate::now_ms(),
+                            event: "task_closed".into(),
+                            task_id: old_id,
+                            task_name: old_name.clone(),
+                            parent_task_id: *old_parent,
+                            status: None,
+                            prev_status: Some(*old_status),
+                            worker_phase: None,
+                            status_pill: None,
+                            branch: None,
+                            verify_status: None,
+                            depends_on: Vec::new(),
+                            summary: None,
+                        });
+                    }
+                }
+                prev_tasks = next_tasks;
+
+                for ev in snapshot_events {
+                    if watch_event_matches_types(&ev, &types) {
+                        write_json_line(wr, &WatchStreamFrame::Event(ev)).await?;
+                        last_sent_at = Instant::now();
+                        if once {
+                            let _ = write_json_line(
+                                wr,
+                                &WatchStreamFrame::End {
+                                    exit_code: 0,
+                                    reason: "once".into(),
+                                },
+                            ).await;
+                            return Ok(());
+                        }
+                    }
+                }
+
+                if until_idle && is_watch_scope_idle(ctx, &infos, parent_filter, target_ids.as_ref()) {
+                    // 先把通道内刚落地的尾部事件刷完再结束流
+                    while let Ok(ev) = watch_rx.try_recv() {
+                        if watch_event_matches_scope(&ev, parent_filter, target_ids.as_ref())
+                            && watch_event_matches_types(&ev, &types)
+                        {
+                            write_json_line(wr, &WatchStreamFrame::Event(ev)).await?;
+                            if once {
+                                break;
+                            }
+                        }
+                    }
+                    let _ = write_json_line(
+                        wr,
+                        &WatchStreamFrame::End {
+                            exit_code: 0,
+                            reason: "idle".into(),
+                        },
+                    ).await;
+                    return Ok(());
+                }
+
+                if last_sent_at.elapsed() >= Duration::from_secs(15) {
+                    write_json_line(wr, &WatchStreamFrame::Heartbeat).await?;
+                    last_sent_at = Instant::now();
+                }
+            }
+        }
+    }
 }
 
 // ============================
@@ -762,6 +1198,7 @@ async fn dispatch_request(req: BridgeRequest, ctx: &Arc<BridgeContext>) -> Bridg
             cwd,
             verify_cmd,
             max_retries,
+            after,
         } => {
             let spec = crate::fleet::SpawnSpec {
                 name,
@@ -773,12 +1210,14 @@ async fn dispatch_request(req: BridgeRequest, ctx: &Arc<BridgeContext>) -> Bridg
                 cwd,
                 verify_cmd,
                 max_retries,
+                after,
             };
             match crate::fleet::handle_spawn(ctx, caller_task_id, scoped_slot_id, spec).await {
                 Ok(payload) => BridgeResponse::ok(payload),
                 Err((code, msg)) => BridgeResponse::err(code, msg),
             }
         }
+        BridgeOp::Watch { .. } => BridgeResponse::err(1, "watch requires streaming connection"),
         BridgeOp::Inbox {
             all,
             peek,
@@ -970,46 +1409,64 @@ pub(crate) fn live_terminal_status(
     tick_and_sync_detector(ctx, tid, fallback).0
 }
 
-/// 纯 Rust 零子进程读取 `dir` 所属 Git 工作树的当前分支名(支持常规 `.git/HEAD` 与 linked worktree `.git` gitdir 文件)。
-/// 消除 `collect_task_infos` 在 100 并发任务下每次 CLI 请求串行拉起 100 次 `git status` 子进程的秒级延迟。
-pub(crate) fn read_git_head_branch_fast(dir: &Path) -> Option<String> {
+/// 纯 Rust 零子进程定位 `dir` 所属 Git 工作树的 `.git` 元数据目录(兼容常规仓库与 linked worktree `gitdir:` 文件)。
+fn resolve_git_dir_fast(dir: &Path) -> Option<PathBuf> {
     for anc in dir.ancestors().take(12) {
         let dot_git = anc.join(".git");
         let Ok(meta) = std::fs::symlink_metadata(&dot_git) else {
             continue;
         };
-        let head_path = if meta.file_type().is_dir() {
-            dot_git.join("HEAD")
-        } else if meta.file_type().is_file() && meta.len() <= 2048 {
+        if meta.file_type().is_dir() {
+            return Some(dot_git);
+        }
+        if meta.file_type().is_file() && meta.len() <= 2048 {
             let raw = std::fs::read_to_string(&dot_git).ok()?;
             let gitdir_str = raw
                 .lines()
                 .find_map(|l| l.trim().strip_prefix("gitdir:"))?
                 .trim();
             let gitdir_path = Path::new(gitdir_str);
-            let resolved = if gitdir_path.is_absolute() {
+            return Some(if gitdir_path.is_absolute() {
                 gitdir_path.to_path_buf()
             } else {
                 anc.join(gitdir_path)
-            };
-            resolved.join("HEAD")
-        } else {
-            return None;
-        };
-        let Ok(hmeta) = std::fs::symlink_metadata(&head_path) else {
-            return None;
-        };
-        if !hmeta.file_type().is_file() || hmeta.len() > 1024 {
-            return None;
+            });
         }
-        let head_raw = std::fs::read_to_string(&head_path).ok()?;
-        let first = head_raw.lines().next()?.trim();
-        return first
-            .strip_prefix("ref: refs/heads/")
-            .map(|b| b.trim().to_string())
-            .filter(|b| !b.is_empty());
+        return None;
     }
     None
+}
+
+/// 纯 Rust 零子进程检测 `dir` 所属 Git 工作树是否处于 merge/rebase/cherry-pick 冲突态。
+fn has_git_conflict_fast(dir: &Path) -> bool {
+    let Some(gitdir) = resolve_git_dir_fast(dir) else {
+        return false;
+    };
+    [
+        "MERGE_HEAD",
+        "REBASE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "rebase-merge",
+        "rebase-apply",
+    ]
+    .iter()
+    .any(|marker| gitdir.join(marker).exists())
+}
+
+/// 纯 Rust 零子进程读取 `dir` 所属 Git 工作树的当前分支名(支持常规 `.git/HEAD` 与 linked worktree `.git` gitdir 文件)。
+/// 消除 `collect_task_infos` 在 100 并发任务下每次 CLI 请求串行拉起 100 次 `git status` 子进程的秒级延迟。
+pub(crate) fn read_git_head_branch_fast(dir: &Path) -> Option<String> {
+    let head_path = resolve_git_dir_fast(dir)?.join("HEAD");
+    let hmeta = std::fs::symlink_metadata(&head_path).ok()?;
+    if !hmeta.file_type().is_file() || hmeta.len() > 1024 {
+        return None;
+    }
+    let head_raw = std::fs::read_to_string(&head_path).ok()?;
+    let first = head_raw.lines().next()?.trim();
+    first
+        .strip_prefix("ref: refs/heads/")
+        .map(|b| b.trim().to_string())
+        .filter(|b| !b.is_empty())
 }
 
 pub(crate) async fn collect_task_infos(
@@ -1073,6 +1530,7 @@ pub(crate) async fn collect_task_infos(
                 ctx_clone.terminals.most_recent_tail(&dto.terminal_ids)
             };
             let worker_phase = ctx_clone.bridge.fleet.worker_phase(dto.id);
+            let depends_on = ctx_clone.bridge.fleet.worker_depends_on(dto.id);
             let unread_inbox = ctx_clone.bridge.fleet.unread_inbox_count(dto.id);
             out.push(BridgeTaskInfo {
                 id: dto.id,
@@ -1087,6 +1545,7 @@ pub(crate) async fn collect_task_infos(
                 status_pill: dto.status_pill,
                 verify_status: dto.verify_status,
                 worker_phase,
+                depends_on,
                 unread_inbox,
             });
         }
@@ -2111,10 +2570,18 @@ USAGE:
 FOREMAN LEGION COMMANDS:
   vibeterm spawn --name <title> --prompt <spec> [--agent claude|codex|agy|grok|shell]
                  [--worktree [<branch>] | --no-worktree] [--base <ref>] [--cwd <dir>]
-                 [--verify <cmd>] [--max-retries <n>] [--json]
+                 [--after <id[,id...]>] [--verify <cmd>] [--max-retries <n>] [--json]
       Spawn an isolated child worker task under the current Foreman task.
       Automatically creates an external git worktree under ~/.vibeterm/worktrees/,
-      hydrates .env* files, inherits your CLI approval mode, and enforces --verify gates.
+      hydrates .env* files, inherits your CLI approval mode, supports --after DAG
+      dependencies (auto-unblocks on completion, cascade-cancels on failure), and
+      enforces --verify gates.
+
+  vibeterm watch [--target <target> | --all] [--types <csv>] [--once | --until-idle]
+                 [--timeout <secs>] [--json]
+      Stream real-time task & fleet lifecycle events (JSONL with --json).
+      Defaults to watching the current Foreman's child workers; use --until-idle
+      to block until all watched workers settle, or --once for the next event.
 
   vibeterm inbox [--all] [--peek] [--ack [<id> | --all]] [--json]
       Read structured completion, verification-failure, or human-approval events.
@@ -2131,6 +2598,44 @@ FOREMAN LEGION COMMANDS:
 
   vibeterm cleanup [<target> | --done] [--delete-branch] [--force] [--json]
       Close finished child worker tasks and prune their external git worktrees.
+
+  vibeterm help --agent
+      Print a compact, self-contained Markdown protocol manual for AI agents.
+";
+
+const CLI_AGENT_HELP: &str = "\
+# VibeTerm CLI Agent Protocol
+
+Local authenticated control plane for cross-task collaboration and multi-agent worker fleets.
+
+## Activation & Environment
+- Active when `VIBETERM_BRIDGE_ADDR` (127.0.0.1 loopback) and `VIBETERM_BRIDGE_TOKEN` are set.
+- Caller identity is cryptographically bound to `VIBETERM_BRIDGE_TOKEN` (`VIBETERM_TASK_ID` / `VIBETERM_SLOT_ID` are informational).
+- Targets match by sidebar title, `#id` / numeric id, unique title substring, or repository folder name.
+
+## Commands (prefer `--json` for structured parsing)
+- `vibeterm whoami [--json]` — Inspect your own task ID, title, parent_task_id, agent, cwd.
+- `vibeterm list [--json]` — List all tasks (`id`, `name`, `is_self`, `parent_task_id`, `status`, `agent`, `cwd`, `branch`, `status_pill`, `verify_status`, `worker_phase`, `depends_on`, `unread_inbox`).
+- `vibeterm ask <target> <message> [--timeout 300] [--json]` — Send to `<target>`, auto-submit, wait for clean reply (never ask `<target>` to call `vibeterm` back).
+- `vibeterm send <target> <message> [--wait] [--no-enter] [--timeout 300] [--json]` — Deliver asynchronously (or insert without submit).
+- `vibeterm read <target> [--lines 80] [--raw] [--json]` — Read latest clean AI reply or raw terminal tail.
+- `vibeterm wait <target> [--timeout 300] [--json]` — Wait for `<target>` to finish running and read its latest output.
+- `vibeterm diff <target> [--staged | --base [<ref>]] [--json]` — Inspect git status counts and unified diff.
+- `vibeterm spawn --name <title> (--prompt <spec> | --prompt-file <path>) [--agent claude|codex|agy|grok|shell] [--worktree [<branch>] | --no-worktree] [--base <ref>] [--cwd <dir>] [--after <id[,id...]>] [--verify <cmd>] [--max-retries 3] [--json]` — Spawn an isolated child worker (`max_depth = 1`). Worktrees live outside business repos (`~/.vibeterm/worktrees/`). `--after` queues the worker without consuming a concurrency slot until all listed prerequisites complete (and cascade-cancels if any prerequisite fails or exits).
+- `vibeterm watch [--target <t> | --all] [--types <csv>] [--once | --until-idle] [--timeout <secs>] [--json]` — Stream real-time newline-delimited JSON events (`worker_spawned`, `worker_started`, `worker_unblocked`, `worker_verifying`, `worker_done`, `verify_failed`, `needs_human`, `worker_report`, `worker_exited`, `worker_dep_failed`, `worker_cleaned`, `task_status`, `task_conflict`, `task_closed`). `--types` also accepts aliases `done`, `waiting_input`, `verify_passed`, `conflict`, `unblocked`, `dep_failed`.
+- `vibeterm inbox [--all] [--peek] [--ack [<id> | --all]] [--json]` — Read structured fleet completion/failure/approval events.
+- `vibeterm report <summary> [--to <target>] [--status <pill>] [--json]` — Post a structured report to parent Foreman (or `<target>`).
+- `vibeterm verify [<target>] --cmd <command> [--timeout 300] [--json]` — Run out-of-band verification command in `<target>`'s cwd.
+- `vibeterm set-status (<text> | --clear) [--json]` — Update your live sidebar status pill.
+- `vibeterm cleanup (<target> | --done) [--delete-branch] [--force] [--json]` — Close finished child workers and remove clean external worktrees.
+
+## Exit Codes
+- `0`: Success (`verify` passed / `watch` ended via `--once` or `--until-idle`).
+- `1`: Runtime, connectivity, authorization, or target resolution error.
+- `2`: Invalid CLI arguments, `max_depth = 1` violation, or invalid/failed `--after` dependency.
+- `3`: Safety gate — target is at a human confirmation prompt (`waiting_input`) or hit autonomous loop limit (`MAX_AUTONOMOUS_ROUNDS = 8`). Escalate to user.
+- `4`: Verification command failed (`vibeterm verify`).
+- `124`: `vibeterm watch --timeout <secs>` expired before termination condition.
 ";
 
 /// Windows GUI 子系统二进制从无管道的交互式 cmd/pwsh 直接运行时附加父控制台,
@@ -2159,8 +2664,8 @@ pub(crate) fn try_run_cli_from_env_args() -> Option<i32> {
         Some(CLI_SENTINEL_FLAG) => &args[2..],
         Some(
             "list" | "ls" | "peers" | "tasks" | "whoami" | "self" | "ask" | "send" | "read"
-            | "wait" | "diff" | "spawn" | "inbox" | "report" | "verify" | "set-status" | "cleanup"
-            | "help" | "--help" | "-h" | "--version" | "-V",
+            | "wait" | "diff" | "spawn" | "watch" | "inbox" | "report" | "verify" | "set-status"
+            | "cleanup" | "help" | "--help" | "-h" | "--agent-help" | "--version" | "-V",
         ) => &args[1..],
         _ => return None,
     };
@@ -2180,8 +2685,23 @@ pub(crate) fn run_cli_with_io(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> i32 {
-    if args.is_empty() || matches!(args[0].as_str(), "help" | "--help" | "-h") {
+    if args.is_empty() || matches!(args[0].as_str(), "--help" | "-h") {
         let _ = stdout.write_all(CLI_HELP.as_bytes());
+        return 0;
+    }
+    if args[0] == "--agent-help" || args.iter().any(|a| a == "--agent-help") {
+        let _ = stdout.write_all(CLI_AGENT_HELP.as_bytes());
+        return 0;
+    }
+    if args[0] == "help" {
+        if args
+            .get(1)
+            .is_some_and(|a| matches!(a.as_str(), "--agent" | "agent" | "--machine"))
+        {
+            let _ = stdout.write_all(CLI_AGENT_HELP.as_bytes());
+        } else {
+            let _ = stdout.write_all(CLI_HELP.as_bytes());
+        }
         return 0;
     }
     if matches!(args[0].as_str(), "--version" | "-V") {
@@ -2226,6 +2746,7 @@ pub(crate) fn run_cli_with_io(
 
     let caller_task_id = env_lookup("VIBETERM_TASK_ID").and_then(|s| s.trim().parse().ok());
     let caller_slot_id = env_lookup("VIBETERM_SLOT_ID").and_then(|s| s.trim().parse().ok());
+    let is_watch = matches!(op, BridgeOp::Watch { .. });
 
     let req = BridgeRequest {
         token,
@@ -2242,9 +2763,14 @@ pub(crate) fn run_cli_with_io(
         }
     };
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(
-        client_timeout_secs.saturating_add(15),
-    )));
+    if is_watch {
+        // 服务端每 15s 发送 Heartbeat,45s 读超时既可支持无限期流式监听,又能在宿主异常退出时快速收尾
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(45)));
+    } else {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(
+            client_timeout_secs.saturating_add(15),
+        )));
+    }
 
     let Ok(mut payload) = serde_json::to_vec(&req) else {
         let _ = writeln!(stderr, "error: failed to encode request");
@@ -2269,6 +2795,61 @@ pub(crate) fn run_cli_with_io(
         let _ = writeln!(stderr, "error: malformed response from VibeTerm bridge");
         return 1;
     };
+
+    if is_watch {
+        if !resp.ok {
+            if json_out {
+                let rendered =
+                    serde_json::to_string(&resp).unwrap_or_else(|_| line.trim().to_string());
+                let _ = writeln!(stdout, "{rendered}");
+            } else {
+                let _ = writeln!(
+                    stderr,
+                    "error: {}",
+                    resp.error.as_deref().unwrap_or("watch handshake failed")
+                );
+            }
+            return resp.exit_code.max(1);
+        }
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => return 0,
+                Ok(_) => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let Ok(frame) = serde_json::from_str::<WatchStreamFrame>(trimmed) else {
+                        continue;
+                    };
+                    match frame {
+                        WatchStreamFrame::Heartbeat => {}
+                        WatchStreamFrame::Event(ev) => {
+                            if json_out {
+                                if let Ok(s) = serde_json::to_string(&ev) {
+                                    let _ = writeln!(stdout, "{s}");
+                                }
+                            } else {
+                                format_watch_event_human(&ev, stdout);
+                            }
+                            let _ = stdout.flush();
+                        }
+                        WatchStreamFrame::End { exit_code, reason } => {
+                            if exit_code != 0 && !json_out {
+                                let _ = writeln!(stderr, "watch ended: {reason}");
+                            }
+                            return exit_code;
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = writeln!(stderr, "error: watch stream interrupted: {e}");
+                    return 1;
+                }
+            }
+        }
+    }
 
     if json_out {
         let rendered = if let Some(ref d) = resp.data {
@@ -2526,6 +3107,7 @@ fn parse_cli_args(args: &[String]) -> Result<Option<(BridgeOp, bool, u64)>, Stri
             let mut cwd: Option<String> = None;
             let mut verify_cmd: Option<String> = None;
             let mut max_retries: u32 = crate::fleet::DEFAULT_MAX_VERIFY_RETRIES;
+            let mut after: Vec<TaskId> = Vec::new();
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
@@ -2603,6 +3185,30 @@ fn parse_cli_args(args: &[String]) -> Result<Option<(BridgeOp, bool, u64)>, Stri
                             .parse::<u32>()
                             .map_err(|_| format!("invalid --max-retries value '{v}'"))?;
                     }
+                    "--after" | "--depends-on" => {
+                        i += 1;
+                        let v = rest.get(i).ok_or_else(|| {
+                            "--after requires a task ID list (e.g. 12 or #12,#13)".to_string()
+                        })?;
+                        let mut parsed_any = false;
+                        for part in v.split(',') {
+                            let tok = part.trim().trim_start_matches('#');
+                            if tok.is_empty() {
+                                continue;
+                            }
+                            let id = tok
+                                .parse::<TaskId>()
+                                .map_err(|_| format!("invalid --after task id '{part}'"))?;
+                            if id == 0 {
+                                return Err("invalid --after task id '0'".into());
+                            }
+                            after.push(id);
+                            parsed_any = true;
+                        }
+                        if !parsed_any {
+                            return Err("--after requires at least one valid task ID".into());
+                        }
+                    }
                     s if s.starts_with('-') => {
                         return Err(format!("unknown flag '{s}' for 'spawn'"));
                     }
@@ -2639,9 +3245,75 @@ fn parse_cli_args(args: &[String]) -> Result<Option<(BridgeOp, bool, u64)>, Stri
                     cwd,
                     verify_cmd,
                     max_retries,
+                    after,
                 },
                 json_out,
                 30,
+            )))
+        }
+        "watch" => {
+            let mut targets: Vec<String> = Vec::new();
+            let mut all = false;
+            let mut types: Vec<String> = Vec::new();
+            let mut once = false;
+            let mut until_idle = false;
+            let mut timeout_secs: u64 = 0;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--json" | "--jsonl" => json_out = true,
+                    "--all" | "-a" => all = true,
+                    "--once" => once = true,
+                    "--until-idle" => until_idle = true,
+                    "--target" | "-t" => {
+                        i += 1;
+                        let v = rest
+                            .get(i)
+                            .ok_or_else(|| "--target requires a task title or #id".to_string())?;
+                        targets.push(v.clone());
+                    }
+                    "--types" | "--events" => {
+                        i += 1;
+                        let v = rest.get(i).ok_or_else(|| {
+                            "--types requires a comma-separated event list".to_string()
+                        })?;
+                        for part in v.split(',') {
+                            let tok = part.trim();
+                            if !tok.is_empty() {
+                                types.push(tok.to_string());
+                            }
+                        }
+                    }
+                    "--timeout" => {
+                        i += 1;
+                        let v = rest
+                            .get(i)
+                            .ok_or_else(|| "--timeout requires seconds".to_string())?;
+                        timeout_secs = v
+                            .parse::<u64>()
+                            .map_err(|_| format!("invalid --timeout value '{v}'"))?;
+                    }
+                    s if s.starts_with('-') => {
+                        return Err(format!("unknown flag '{s}' for 'watch'"));
+                    }
+                    s => targets.push(s.to_string()),
+                }
+                i += 1;
+            }
+            if all && !targets.is_empty() {
+                return Err("cannot combine --all with explicit --target".into());
+            }
+            Ok(Some((
+                BridgeOp::Watch {
+                    targets,
+                    all,
+                    types,
+                    once,
+                    until_idle,
+                    timeout_secs,
+                },
+                json_out,
+                timeout_secs,
             )))
         }
         "inbox" => {
@@ -2857,6 +3529,50 @@ fn parse_cli_args(args: &[String]) -> Result<Option<(BridgeOp, bool, u64)>, Stri
     }
 }
 
+fn format_watch_event_human(ev: &crate::fleet::BridgeWatchEvent, out: &mut dyn Write) {
+    let mut meta = Vec::new();
+    if let Some(prev) = ev.prev_status {
+        if let Some(cur) = ev.status {
+            meta.push(format!("{prev:?}->{cur:?}"));
+        }
+    } else if let Some(cur) = ev.status {
+        meta.push(format!("status={cur:?}"));
+    }
+    if let Some(ph) = ev.worker_phase {
+        meta.push(format!("phase={ph:?}"));
+    }
+    if let Some(ref vf) = ev.verify_status {
+        meta.push(format!("verify={vf}"));
+    }
+    if !ev.depends_on.is_empty() {
+        meta.push(format!(
+            "after={}",
+            crate::fleet::format_dep_ids(&ev.depends_on)
+        ));
+    }
+    let meta_str = if meta.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", meta.join(", "))
+    };
+    let summary_str = ev
+        .summary
+        .as_deref()
+        .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
+        .map(|s| format!(" — {}", s.trim()))
+        .unwrap_or_default();
+    let _ = writeln!(
+        out,
+        "[#{seq}] {event} #{tid} \"{name}\"{meta}{summary}",
+        seq = ev.seq,
+        event = ev.event,
+        tid = ev.task_id,
+        name = ev.task_name,
+        meta = meta_str,
+        summary = summary_str
+    );
+}
+
 fn format_human_output(op: &BridgeOp, data: serde_json::Value, out: &mut dyn Write) {
     match op {
         BridgeOp::List => {
@@ -2879,6 +3595,11 @@ fn format_human_output(op: &BridgeOp, data: serde_json::Value, out: &mut dyn Wri
                         .as_deref()
                         .map(|p| format!(" ({p})"))
                         .unwrap_or_default();
+                    let deps_mark = if !t.depends_on.is_empty() {
+                        format!(" after={}", crate::fleet::format_dep_ids(&t.depends_on))
+                    } else {
+                        String::new()
+                    };
                     let inbox_mark = if t.unread_inbox > 0 {
                         format!(" [inbox: {} unread]", t.unread_inbox)
                     } else {
@@ -2886,12 +3607,13 @@ fn format_human_output(op: &BridgeOp, data: serde_json::Value, out: &mut dyn Wri
                     };
                     let _ = writeln!(
                         out,
-                        "#{} \"{}\"{} — status={:?}{} agent={} cwd={}{}{}{}",
+                        "#{} \"{}\"{} — status={:?}{}{} agent={} cwd={}{}{}{}",
                         t.id,
                         t.name,
                         parent_mark,
                         t.status,
                         pill,
+                        deps_mark,
                         agent,
                         cwd,
                         branch,
@@ -2993,7 +3715,13 @@ fn format_human_output(op: &BridgeOp, data: serde_json::Value, out: &mut dyn Wri
         }
         BridgeOp::Spawn { .. } => {
             if let Ok(p) = serde_json::from_value::<crate::fleet::BridgeSpawnPayload>(data) {
-                let state_desc = if p.queue_position > 0 {
+                let state_desc = if !p.waiting_on.is_empty() {
+                    format!(
+                        "{:?} (waiting on {})",
+                        p.state,
+                        crate::fleet::format_dep_ids(&p.waiting_on)
+                    )
+                } else if p.queue_position > 0 {
                     format!("{:?} (queue #{})", p.state, p.queue_position)
                 } else {
                     format!("{:?}", p.state)
@@ -3012,11 +3740,19 @@ fn format_human_output(op: &BridgeOp, data: serde_json::Value, out: &mut dyn Wri
                         .map(|b| format!(" [{b}]"))
                         .unwrap_or_default()
                 );
+                if !p.depends_on.is_empty() {
+                    let _ = writeln!(
+                        out,
+                        "  depends_on: {}",
+                        crate::fleet::format_dep_ids(&p.depends_on)
+                    );
+                }
                 if let Some(v) = p.verify_cmd {
                     let _ = writeln!(out, "  verify gate: `{v}` (max_retries={})", p.max_retries);
                 }
             }
         }
+        BridgeOp::Watch { .. } => {}
         BridgeOp::Inbox { .. } => {
             if let Ok(p) = serde_json::from_value::<crate::fleet::BridgeInboxPayload>(data) {
                 if p.messages.is_empty() {
@@ -3132,19 +3868,19 @@ fn format_human_output(op: &BridgeOp, data: serde_json::Value, out: &mut dyn Wri
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    static CFG_ENV_LOCK: Mutex<()> = Mutex::new(());
+    pub(crate) static CFG_ENV_LOCK: Mutex<()> = Mutex::new(());
 
-    struct IsolatedBridgeEnv {
+    pub(crate) struct IsolatedBridgeEnv {
         _guard: std::sync::MutexGuard<'static, ()>,
         _dir: tempfile::TempDir,
         prev: Option<String>,
     }
 
     impl IsolatedBridgeEnv {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let guard = CFG_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
             let dir = tempfile::tempdir().expect("tempdir");
             let prev = std::env::var("VIBETERM_CONFIG_DIR").ok();
@@ -3183,6 +3919,7 @@ mod tests {
                 status_pill: None,
                 verify_status: None,
                 worker_phase: None,
+                depends_on: Vec::new(),
                 unread_inbox: 0,
             },
             BridgeTaskInfo {
@@ -3198,6 +3935,7 @@ mod tests {
                 status_pill: None,
                 verify_status: None,
                 worker_phase: None,
+                depends_on: Vec::new(),
                 unread_inbox: 0,
             },
             BridgeTaskInfo {
@@ -3213,6 +3951,7 @@ mod tests {
                 status_pill: None,
                 verify_status: None,
                 worker_phase: None,
+                depends_on: Vec::new(),
                 unread_inbox: 0,
             },
         ]
@@ -3894,6 +4633,636 @@ mod tests {
             "external worktree directory must be removed"
         );
         assert!(tasks.task_dto(child_id).unwrap().is_none());
+
+        monitor_task.abort();
+        server_task.abort();
+        terminals.close_all();
+    }
+
+    #[test]
+    fn cli_agent_help_and_after_watch_arg_parsing() {
+        let env_none = |_: &str| None;
+        for argv in [
+            vec!["help".to_string(), "--agent".to_string()],
+            vec!["--agent-help".to_string()],
+        ] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run_cli_with_io(&argv, &env_none, &mut out, &mut err);
+            assert_eq!(code, 0);
+            assert!(err.is_empty());
+            let s = String::from_utf8_lossy(&out);
+            assert!(s.contains("# VibeTerm CLI Agent Protocol"), "out={s}");
+            assert!(s.contains("--after"), "out={s}");
+            assert!(s.contains("vibeterm watch"), "out={s}");
+            assert!(s.contains("124"), "out={s}");
+        }
+
+        // `--after` / `--depends-on` 逗号列表 + 可重复 + 剥离 `#`
+        let parsed = parse_cli_args(&[
+            "spawn".into(),
+            "--name".into(),
+            "step-2".into(),
+            "--prompt".into(),
+            "run step 2".into(),
+            "--after".into(),
+            "#12,13".into(),
+            "--depends-on".into(),
+            "14".into(),
+            "--json".into(),
+        ])
+        .unwrap()
+        .unwrap();
+        match parsed.0 {
+            BridgeOp::Spawn { after, .. } => assert_eq!(after, vec![12, 13, 14]),
+            other => panic!("expected Spawn, got {other:?}"),
+        }
+        assert!(parsed.1);
+
+        assert!(parse_cli_args(&[
+            "spawn".into(),
+            "--name".into(),
+            "bad".into(),
+            "--prompt".into(),
+            "x".into(),
+            "--after".into(),
+            "0".into(),
+        ])
+        .is_err());
+
+        // `watch` 参数组合校验
+        let w_parsed = parse_cli_args(&[
+            "watch".into(),
+            "--target".into(),
+            "#7".into(),
+            "--types".into(),
+            "done,conflict".into(),
+            "--once".into(),
+            "--timeout".into(),
+            "5".into(),
+            "--json".into(),
+        ])
+        .unwrap()
+        .unwrap();
+        match w_parsed.0 {
+            BridgeOp::Watch {
+                targets,
+                all,
+                types,
+                once,
+                until_idle,
+                timeout_secs,
+            } => {
+                assert_eq!(targets, vec!["#7"]);
+                assert!(!all);
+                assert_eq!(types, vec!["done", "conflict"]);
+                assert!(once);
+                assert!(!until_idle);
+                assert_eq!(timeout_secs, 5);
+            }
+            other => panic!("expected Watch, got {other:?}"),
+        }
+        assert!(parse_cli_args(&[
+            "watch".into(),
+            "--all".into(),
+            "--target".into(),
+            "#1".into()
+        ])
+        .is_err());
+
+        // 别名过滤校验
+        let ev_done = crate::fleet::BridgeWatchEvent {
+            seq: 1,
+            ts_ms: 1,
+            event: "worker_done".into(),
+            task_id: 2,
+            task_name: "w".into(),
+            parent_task_id: Some(1),
+            status: Some(TaskStatus::Done),
+            prev_status: None,
+            worker_phase: Some(crate::fleet::WorkerPhase::Completed),
+            status_pill: None,
+            branch: None,
+            verify_status: Some("passed".into()),
+            depends_on: vec![],
+            summary: None,
+        };
+        assert!(watch_event_matches_types(&ev_done, &["done".into()]));
+        assert!(watch_event_matches_types(
+            &ev_done,
+            &["verify_passed".into()]
+        ));
+        assert!(!watch_event_matches_types(&ev_done, &["conflict".into()]));
+
+        // Git conflict 零子进程检测(主仓库 + linked worktree)
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        assert!(!has_git_conflict_fast(&repo));
+        std::fs::write(repo.join(".git/MERGE_HEAD"), "deadbeef\n").unwrap();
+        assert!(has_git_conflict_fast(&repo));
+    }
+
+    /// 跨平台流式 `vibeterm watch` 端到端测试(不依赖交互式 ConPTY):
+    /// 覆盖 `--once --types done --json` 零延迟事件推送、`--timeout 1` 返回 124、`--until-idle` 空闲秒退。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bridge_watch_streaming_once_timeout_and_idle() {
+        let _iso = IsolatedBridgeEnv::new();
+        let terminals = Arc::new(TerminalRegistry::new());
+        let tasks = Arc::new(TaskRegistry::new());
+        let detectors: DetectorMap = Arc::new(Mutex::new(HashMap::new()));
+
+        let cwd = std::env::current_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| ".".into());
+        let foreman_id = tasks
+            .create("工头W".into(), Some(cwd.clone()), None)
+            .unwrap();
+        let child_id = tasks
+            .create_child(foreman_id, "子任务W".into(), Some(cwd), None, None, None)
+            .unwrap();
+
+        let (bridge, listener) = BridgeHandle::bind_local().expect("bind bridge");
+        let addr_str = bridge.addr().to_string();
+        let token_str = bridge.token_for_scope(Some(foreman_id), Some(0));
+        let ctx = Arc::new(BridgeContext {
+            terminals,
+            tasks,
+            status_detectors: detectors,
+            bridge: bridge.clone(),
+            app_handle: None,
+            on_tasks_dirty: None,
+            spawn_task_pty: None,
+        });
+        let server_task = start_bridge_server(listener, ctx).expect("start server");
+
+        // 1) `--until-idle` 在无活跃 Worker 时应立即返回 0
+        {
+            let addr_c = addr_str.clone();
+            let tok_c = token_str.clone();
+            let f_s = foreman_id.to_string();
+            let code = std::thread::spawn(move || {
+                let env_fn = |k: &str| match k {
+                    "VIBETERM_BRIDGE_ADDR" => Some(addr_c.clone()),
+                    "VIBETERM_BRIDGE_TOKEN" => Some(tok_c.clone()),
+                    "VIBETERM_TASK_ID" => Some(f_s.clone()),
+                    _ => None,
+                };
+                let mut out = Vec::new();
+                let mut err = Vec::new();
+                run_cli_with_io(
+                    &["watch".into(), "--until-idle".into(), "--json".into()],
+                    &env_fn,
+                    &mut out,
+                    &mut err,
+                )
+            })
+            .join()
+            .unwrap();
+            assert_eq!(code, 0);
+        }
+
+        // 2) `--timeout 1` 无事件到达时应返回 POSIX 124
+        {
+            let addr_c = addr_str.clone();
+            let tok_c = token_str.clone();
+            let f_s = foreman_id.to_string();
+            let code = std::thread::spawn(move || {
+                let env_fn = |k: &str| match k {
+                    "VIBETERM_BRIDGE_ADDR" => Some(addr_c.clone()),
+                    "VIBETERM_BRIDGE_TOKEN" => Some(tok_c.clone()),
+                    "VIBETERM_TASK_ID" => Some(f_s.clone()),
+                    _ => None,
+                };
+                let mut out = Vec::new();
+                let mut err = Vec::new();
+                run_cli_with_io(
+                    &[
+                        "watch".into(),
+                        "--once".into(),
+                        "--timeout".into(),
+                        "1".into(),
+                        "--json".into(),
+                    ],
+                    &env_fn,
+                    &mut out,
+                    &mut err,
+                )
+            })
+            .join()
+            .unwrap();
+            assert_eq!(code, 124);
+        }
+
+        // 3) `--once --types done --json` 应过滤掉 `worker_report`,精准接住随后的 `worker_done` JSONL
+        let addr_c = addr_str.clone();
+        let tok_c = token_str.clone();
+        let f_s = foreman_id.to_string();
+        let watcher = std::thread::spawn(move || {
+            let env_fn = |k: &str| match k {
+                "VIBETERM_BRIDGE_ADDR" => Some(addr_c.clone()),
+                "VIBETERM_BRIDGE_TOKEN" => Some(tok_c.clone()),
+                "VIBETERM_TASK_ID" => Some(f_s.clone()),
+                _ => None,
+            };
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run_cli_with_io(
+                &[
+                    "watch".into(),
+                    "--once".into(),
+                    "--types".into(),
+                    "done".into(),
+                    "--timeout".into(),
+                    "5".into(),
+                    "--json".into(),
+                ],
+                &env_fn,
+                &mut out,
+                &mut err,
+            );
+            (
+                code,
+                String::from_utf8_lossy(&out).into_owned(),
+                String::from_utf8_lossy(&err).into_owned(),
+            )
+        });
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        // 先推一条不匹配的 worker_report,不应触发退出
+        bridge.fleet.post_inbox_event(
+            foreman_id,
+            crate::fleet::InboxEventKind::WorkerReport,
+            child_id,
+            "子任务W".into(),
+            None,
+            None,
+            "checkpoint".into(),
+            None,
+            None,
+        );
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        // 再推匹配的 worker_done
+        bridge.fleet.post_inbox_event(
+            foreman_id,
+            crate::fleet::InboxEventKind::WorkerDone,
+            child_id,
+            "子任务W".into(),
+            Some("vt/w".into()),
+            None,
+            "all checks passed".into(),
+            None,
+            Some("passed".into()),
+        );
+
+        let (code, out, err) = watcher.join().unwrap();
+        assert_eq!(code, 0, "err={err} out={out}");
+        let lines: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(lines.len(), 1, "expected 1 JSONL event, got: {out}");
+        let ev: crate::fleet::BridgeWatchEvent =
+            serde_json::from_str(lines[0]).expect("parse watch JSONL");
+        assert_eq!(ev.event, "worker_done");
+        assert_eq!(ev.task_id, child_id);
+        assert_eq!(ev.verify_status.as_deref(), Some("passed"));
+
+        server_task.abort();
+    }
+
+    /// 端到端 DAG 编排与流式监听测试:
+    /// 1) Worker B `--after #A` 初始进入 `Queued` (`⏳ after #A`),绝不阻塞排在其后的独立 Worker C(无队头阻塞);
+    /// 2) `vibeterm watch --until-idle --json` 全程实时接收 `worker_unblocked` 与 `worker_done` 并在三者收敛后退出 0;
+    /// 3) Worker D 验证失败时,`E (--after #D)` 与 `F (--after #E)` 级联熔断取消(`worker_dep_failed`),后续 `--after #D` 快速拒单(退出码 2)。
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fleet_e2e_after_dag_unblock_no_hol_and_cascade_cancel() {
+        let _iso = IsolatedBridgeEnv::new();
+        let work_tmp = tempfile::tempdir().unwrap();
+        let work_cwd = work_tmp.path().to_string_lossy().into_owned();
+
+        let terminals = Arc::new(TerminalRegistry::new());
+        let tasks = Arc::new(TaskRegistry::new());
+        let detectors: DetectorMap = Arc::new(Mutex::new(HashMap::new()));
+
+        let foreman_id = tasks
+            .create("DAG工头".into(), Some(work_cwd.clone()), None)
+            .unwrap();
+
+        struct DagSink {
+            det: Arc<Mutex<StatusDetector>>,
+        }
+        impl vibeterm_pty::ChunkSink for DagSink {
+            fn push(&self, chunk: Vec<u8>) {
+                if let Ok(mut g) = self.det.lock() {
+                    let _ = g.feed(&chunk);
+                }
+            }
+        }
+
+        let terms_s = terminals.clone();
+        let tasks_s = tasks.clone();
+        let dets_s = detectors.clone();
+        let spawner: PtySpawnFn = Arc::new(move |task_id, cwd| {
+            let det = Arc::new(Mutex::new(StatusDetector::new("sh")));
+            let tid = terms_s
+                .spawn(
+                    vibeterm_pty::SpawnOpts {
+                        rows: 24,
+                        cols: 120,
+                        cwd: cwd.unwrap_or_else(|| ".".into()),
+                        command: "/bin/sh".into(),
+                        args: vec![],
+                        env: vec![],
+                    },
+                    DagSink { det: det.clone() },
+                )
+                .map_err(|e| e.to_string())?;
+            dets_s.lock().unwrap().insert(tid, det);
+            tasks_s
+                .attach_terminal(task_id, tid)
+                .map_err(|e| e.to_string())?;
+            tasks_s
+                .bind_slot(task_id, 0, tid)
+                .map_err(|e| e.to_string())?;
+            Ok(tid)
+        });
+
+        let (bridge, listener) = BridgeHandle::bind_local().expect("bind bridge");
+        let addr_str = bridge.addr().to_string();
+        let ctx = Arc::new(BridgeContext {
+            terminals: terminals.clone(),
+            tasks: tasks.clone(),
+            status_detectors: detectors.clone(),
+            bridge: bridge.clone(),
+            app_handle: None,
+            on_tasks_dirty: None,
+            spawn_task_pty: Some(spawner),
+        });
+        let monitor_task = crate::fleet::start_fleet_monitor(ctx.clone());
+        let server_task = start_bridge_server(listener, ctx.clone()).expect("start server");
+
+        let call_cli = |caller: TaskId, cli_args: Vec<String>| -> (i32, String, String) {
+            let addr_c = addr_str.clone();
+            let tok_c = bridge.token_for_scope(Some(caller), Some(0));
+            let caller_s = caller.to_string();
+            std::thread::spawn(move || {
+                let env_fn = |k: &str| match k {
+                    "VIBETERM_BRIDGE_ADDR" => Some(addr_c.clone()),
+                    "VIBETERM_BRIDGE_TOKEN" => Some(tok_c.clone()),
+                    "VIBETERM_TASK_ID" => Some(caller_s.clone()),
+                    _ => None,
+                };
+                let mut out = Vec::new();
+                let mut err = Vec::new();
+                let code = run_cli_with_io(&cli_args, &env_fn, &mut out, &mut err);
+                (
+                    code,
+                    String::from_utf8_lossy(&out).into_owned(),
+                    String::from_utf8_lossy(&err).into_owned(),
+                )
+            })
+            .join()
+            .unwrap()
+        };
+
+        // 1) 启动慢前置 Worker A(约 1.2s)
+        let (c_a, out_a, err_a) = call_cli(
+            foreman_id,
+            vec![
+                "spawn".into(),
+                "--name".into(),
+                "step-a".into(),
+                "--agent".into(),
+                "shell".into(),
+                "--no-worktree".into(),
+                "--prompt".into(),
+                "sleep 1.2 && printf A_READY > step_a.flag".into(),
+                "--json".into(),
+            ],
+        );
+        assert_eq!(c_a, 0, "spawn A failed: {err_a}");
+        let p_a: crate::fleet::BridgeSpawnPayload = serde_json::from_str(&out_a).unwrap();
+        let id_a = p_a.task.id;
+        assert_eq!(p_a.state, crate::fleet::WorkerPhase::Running);
+
+        // 2) 派发依赖 B(`--after #A`):必须停在 Queued 且不占 PTY,胶囊显示 `⏳ after #A`
+        let (c_b, out_b, err_b) = call_cli(
+            foreman_id,
+            vec![
+                "spawn".into(),
+                "--name".into(),
+                "step-b".into(),
+                "--agent".into(),
+                "shell".into(),
+                "--no-worktree".into(),
+                "--after".into(),
+                format!("#{id_a}"),
+                "--prompt".into(),
+                "grep -q A_READY step_a.flag && printf B_OK > step_b.flag".into(),
+                "--verify".into(),
+                "grep -q B_OK step_b.flag".into(),
+                "--json".into(),
+            ],
+        );
+        assert_eq!(c_b, 0, "spawn B failed: {err_b}");
+        let p_b: crate::fleet::BridgeSpawnPayload = serde_json::from_str(&out_b).unwrap();
+        let id_b = p_b.task.id;
+        assert_eq!(p_b.state, crate::fleet::WorkerPhase::Queued);
+        assert_eq!(p_b.depends_on, vec![id_a]);
+        assert_eq!(p_b.waiting_on, vec![id_a]);
+        assert_eq!(
+            p_b.task.status_pill.as_deref(),
+            Some(format!("⏳ after #{id_a}").as_str())
+        );
+
+        // 3) 派发独立 Worker C(无依赖):必须绕过排队中的 B 立即进入 Running(无队头阻塞)
+        let (c_c, out_c, err_c) = call_cli(
+            foreman_id,
+            vec![
+                "spawn".into(),
+                "--name".into(),
+                "step-c".into(),
+                "--agent".into(),
+                "shell".into(),
+                "--no-worktree".into(),
+                "--prompt".into(),
+                "printf C_FAST > step_c.flag".into(),
+                "--json".into(),
+            ],
+        );
+        assert_eq!(c_c, 0, "spawn C failed: {err_c}");
+        let p_c: crate::fleet::BridgeSpawnPayload = serde_json::from_str(&out_c).unwrap();
+        let id_c = p_c.task.id;
+        assert_eq!(
+            p_c.state,
+            crate::fleet::WorkerPhase::Running,
+            "independent worker C must not be HOL-blocked by waiting worker B"
+        );
+
+        // 4) 使用 `vibeterm watch --until-idle --json` 全程订阅直到 A -> B 与 C 全部收敛
+        let (w_code, w_out, w_err) = call_cli(
+            foreman_id,
+            vec![
+                "watch".into(),
+                "--until-idle".into(),
+                "--timeout".into(),
+                "15".into(),
+                "--json".into(),
+            ],
+        );
+        assert_eq!(w_code, 0, "watch failed: err={w_err} out={w_out}");
+        let events: Vec<crate::fleet::BridgeWatchEvent> = w_out
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).expect("valid watch jsonl"))
+            .collect();
+        let pos_a_done = events
+            .iter()
+            .position(|e| e.event == "worker_done" && e.task_id == id_a);
+        let pos_b_unblocked = events
+            .iter()
+            .position(|e| e.event == "worker_unblocked" && e.task_id == id_b);
+        let pos_b_done = events.iter().position(|e| {
+            e.event == "worker_done"
+                && e.task_id == id_b
+                && e.verify_status.as_deref() == Some("passed")
+        });
+        assert!(
+            pos_a_done.is_some() && pos_b_unblocked.is_some() && pos_b_done.is_some(),
+            "missing expected DAG lifecycle events: {w_out}"
+        );
+        assert!(
+            pos_a_done.unwrap() < pos_b_unblocked.unwrap()
+                && pos_b_unblocked.unwrap() < pos_b_done.unwrap(),
+            "B must unblock only after A finishes: {w_out}"
+        );
+        assert!(work_tmp.path().join("step_b.flag").is_file());
+        assert!(work_tmp.path().join("step_c.flag").is_file());
+        let _ = id_c;
+
+        // 5) 级联失败熔断:D 验证失败 -> E(`--after #D`) 与 F(`--after #E`) 全部自动取消并推送 `worker_dep_failed`
+        let (c_d, out_d, err_d) = call_cli(
+            foreman_id,
+            vec![
+                "spawn".into(),
+                "--name".into(),
+                "step-d-fail".into(),
+                "--agent".into(),
+                "shell".into(),
+                "--no-worktree".into(),
+                "--prompt".into(),
+                "sleep 0.6 && echo D_RAN".into(),
+                "--verify".into(),
+                "exit 1".into(),
+                "--max-retries".into(),
+                "0".into(),
+                "--json".into(),
+            ],
+        );
+        assert_eq!(c_d, 0, "spawn D failed: {err_d}");
+        let id_d = serde_json::from_str::<crate::fleet::BridgeSpawnPayload>(&out_d)
+            .unwrap()
+            .task
+            .id;
+
+        let (c_e, out_e, err_e) = call_cli(
+            foreman_id,
+            vec![
+                "spawn".into(),
+                "--name".into(),
+                "step-e".into(),
+                "--agent".into(),
+                "shell".into(),
+                "--no-worktree".into(),
+                "--after".into(),
+                format!("#{id_d}"),
+                "--prompt".into(),
+                "echo SHOULD_NEVER_RUN_E".into(),
+                "--json".into(),
+            ],
+        );
+        assert_eq!(c_e, 0, "spawn E failed: {err_e}");
+        let id_e = serde_json::from_str::<crate::fleet::BridgeSpawnPayload>(&out_e)
+            .unwrap()
+            .task
+            .id;
+
+        let (c_f, out_f, err_f) = call_cli(
+            foreman_id,
+            vec![
+                "spawn".into(),
+                "--name".into(),
+                "step-f".into(),
+                "--agent".into(),
+                "shell".into(),
+                "--no-worktree".into(),
+                "--after".into(),
+                format!("#{id_e}"),
+                "--prompt".into(),
+                "echo SHOULD_NEVER_RUN_F".into(),
+                "--json".into(),
+            ],
+        );
+        assert_eq!(c_f, 0, "spawn F failed: {err_f}");
+        let id_f = serde_json::from_str::<crate::fleet::BridgeSpawnPayload>(&out_f)
+            .unwrap()
+            .task
+            .id;
+
+        let (w2_code, w2_out, w2_err) = call_cli(
+            foreman_id,
+            vec![
+                "watch".into(),
+                "--until-idle".into(),
+                "--timeout".into(),
+                "12".into(),
+                "--json".into(),
+            ],
+        );
+        assert_eq!(
+            w2_code, 0,
+            "watch cascade failed: err={w2_err} out={w2_out}"
+        );
+        let ev2: Vec<crate::fleet::BridgeWatchEvent> = w2_out
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).expect("valid watch jsonl"))
+            .collect();
+        assert!(
+            ev2.iter()
+                .any(|e| e.event == "worker_dep_failed" && e.task_id == id_e),
+            "expected E worker_dep_failed: {w2_out}"
+        );
+        assert!(
+            ev2.iter()
+                .any(|e| e.event == "worker_dep_failed" && e.task_id == id_f),
+            "expected F transitive worker_dep_failed: {w2_out}"
+        );
+        assert_eq!(
+            bridge.fleet.worker_phase(id_e),
+            Some(crate::fleet::WorkerPhase::Exited)
+        );
+        assert_eq!(
+            bridge.fleet.worker_phase(id_f),
+            Some(crate::fleet::WorkerPhase::Exited)
+        );
+
+        // 对已失败的前置任务再派 `--after #D` 必须在入队前快速失败(退出码 2)
+        let (c_late, _, err_late) = call_cli(
+            foreman_id,
+            vec![
+                "spawn".into(),
+                "--name".into(),
+                "late-child".into(),
+                "--agent".into(),
+                "shell".into(),
+                "--no-worktree".into(),
+                "--after".into(),
+                format!("#{id_d}"),
+                "--prompt".into(),
+                "echo nope".into(),
+            ],
+        );
+        assert_eq!(c_late, 2, "expected fail-fast exit 2, err={err_late}");
 
         monitor_task.abort();
         server_task.abort();

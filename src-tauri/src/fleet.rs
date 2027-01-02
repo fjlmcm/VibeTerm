@@ -11,9 +11,10 @@
 //! 4. **带外确定性门禁(`--verify`)与异步结构化 `Inbox`**:在 VibeTerm 宿主侧独立执行测试/构建校验,
 //!    失败自动将尾部报错喂回子 Worker 自愈(最多 `max_retries` 次),收敛后写入持久化 `Inbox` 并合并唤醒空闲工头。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -51,6 +52,10 @@ const FOREMAN_NUDGE_COALESCE: Duration = Duration::from_millis(1500);
 const FOREMAN_IDLE_SETTLE_MS: u128 = 3500;
 /// 宿主同时执行带外验证子进程(`--verify`)的最大并发度。
 const MAX_CONCURRENT_VERIFIERS: usize = 16;
+/// `vibeterm watch` 实时广播事件缓冲上限(单个慢消费者 lagging 自动跳过旧事件并继续流式输出)。
+const WATCH_CHANNEL_CAP: usize = 512;
+/// 已完成 Worker ID 记忆集合上限(确保已完成并被 `cleanup` 回收的前置依赖仍满足后续 `--after` 任务)。
+const MAX_COMPLETED_WORKERS: usize = 512;
 
 // ============================
 // Wire & Domain Types
@@ -138,6 +143,33 @@ impl ParentApprovalLevel {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct BridgeWatchEvent {
+    pub seq: u64,
+    pub ts_ms: u64,
+    pub event: String,
+    pub task_id: TaskId,
+    pub task_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_task_id: Option<TaskId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<TaskStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_status: Option<TaskStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_phase: Option<WorkerPhase>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_pill: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<TaskId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct SpawnSpec {
     pub name: String,
@@ -152,6 +184,7 @@ pub(crate) struct SpawnSpec {
     pub cwd: Option<String>,
     pub verify_cmd: Option<String>,
     pub max_retries: u32,
+    pub after: Vec<TaskId>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -168,6 +201,10 @@ pub(crate) struct BridgeSpawnPayload {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verify_cmd: Option<String>,
     pub max_retries: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<TaskId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting_on: Vec<TaskId>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -250,6 +287,7 @@ struct ManagedWorker {
     verify_cmd: Option<String>,
     max_verify_retries: u32,
     retries_used: u32,
+    depends_on: Vec<TaskId>,
     phase: WorkerPhase,
     term_id: Option<TerminalId>,
     active_marker: Option<String>,
@@ -276,11 +314,16 @@ pub(crate) struct FleetState {
     hydrated_hashes: Mutex<HashMap<String, HashMap<String, String>>>,
     verify_sem: Arc<tokio::sync::Semaphore>,
     active_verifiers: Mutex<HashMap<u64, (Option<TaskId>, u32)>>,
-    verifier_seq: std::sync::atomic::AtomicU64,
+    verifier_seq: AtomicU64,
     workers: Mutex<HashMap<TaskId, ManagedWorker>>,
     queue: Mutex<VecDeque<TaskId>>,
+    /// 已成功到达 `WorkerPhase::Completed` 的子任务 ID(即使后续被 `cleanup` 回收也不丢失完成态,
+    /// 保障依赖它的 `--after` 排队任务仍可解锁)。锁顺序严格位于 `workers` / `queue` 之后。
+    completed_workers: Mutex<HashSet<TaskId>>,
     inbox: Mutex<InboxRuntime>,
-    spawn_seq: std::sync::atomic::AtomicU64,
+    spawn_seq: AtomicU64,
+    watch_tx: tokio::sync::broadcast::Sender<BridgeWatchEvent>,
+    watch_seq: AtomicU64,
 }
 
 fn normalize_path_map_key(p: &Path) -> String {
@@ -307,22 +350,112 @@ impl Default for FleetState {
 
 impl FleetState {
     pub(crate) fn new() -> Self {
+        let (watch_tx, _) = tokio::sync::broadcast::channel(WATCH_CHANNEL_CAP);
         Self {
             repo_locks: Mutex::new(HashMap::new()),
             hydrated_hashes: Mutex::new(HashMap::new()),
             verify_sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_VERIFIERS)),
             active_verifiers: Mutex::new(HashMap::new()),
-            verifier_seq: std::sync::atomic::AtomicU64::new(1),
+            verifier_seq: AtomicU64::new(1),
             workers: Mutex::new(HashMap::new()),
             queue: Mutex::new(VecDeque::new()),
+            completed_workers: Mutex::new(HashSet::new()),
             inbox: Mutex::new(InboxRuntime {
                 loaded: HashMap::new(),
                 next_msg_id: 1,
                 last_arrival: HashMap::new(),
                 last_nudged_max_id: HashMap::new(),
             }),
-            spawn_seq: std::sync::atomic::AtomicU64::new(1),
+            spawn_seq: AtomicU64::new(1),
+            watch_tx,
+            watch_seq: AtomicU64::new(1),
         }
+    }
+
+    pub(crate) fn subscribe_watch(&self) -> tokio::sync::broadcast::Receiver<BridgeWatchEvent> {
+        self.watch_tx.subscribe()
+    }
+
+    pub(crate) fn next_watch_seq(&self) -> u64 {
+        self.watch_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn emit_watch_event(
+        &self,
+        event: impl Into<String>,
+        task_id: TaskId,
+        task_name: String,
+        parent_task_id: Option<TaskId>,
+        status: Option<TaskStatus>,
+        prev_status: Option<TaskStatus>,
+        worker_phase: Option<WorkerPhase>,
+        status_pill: Option<String>,
+        branch: Option<String>,
+        verify_status: Option<String>,
+        depends_on: Vec<TaskId>,
+        summary: Option<String>,
+    ) {
+        let ev = BridgeWatchEvent {
+            seq: self.next_watch_seq(),
+            ts_ms: crate::now_ms(),
+            event: event.into(),
+            task_id,
+            task_name,
+            parent_task_id,
+            status,
+            prev_status,
+            worker_phase,
+            status_pill,
+            branch,
+            verify_status,
+            depends_on,
+            summary,
+        };
+        let _ = self.watch_tx.send(ev);
+    }
+
+    pub(crate) fn record_completed_worker(&self, task_id: TaskId) {
+        let mut set = self
+            .completed_workers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if set.len() >= MAX_COMPLETED_WORKERS && !set.contains(&task_id) {
+            if let Some(&oldest) = set.iter().min() {
+                set.remove(&oldest);
+            }
+        }
+        set.insert(task_id);
+    }
+
+    pub(crate) fn worker_depends_on(&self, task_id: TaskId) -> Vec<TaskId> {
+        let map = self.workers.lock().unwrap_or_else(|p| p.into_inner());
+        map.get(&task_id)
+            .map(|w| w.depends_on.clone())
+            .unwrap_or_default()
+    }
+
+    /// 检查作用域内是否仍有处于 `Queued | Running | Verifying` 的托管子 Worker(供 `vibeterm watch --until-idle` 使用)。
+    pub(crate) fn has_active_workers(
+        &self,
+        parent_filter: Option<TaskId>,
+        target_filter: Option<&HashSet<TaskId>>,
+    ) -> bool {
+        let map = self.workers.lock().unwrap_or_else(|p| p.into_inner());
+        map.values().any(|w| {
+            let in_scope = if let Some(targets) = target_filter {
+                targets.contains(&w.task_id)
+            } else if let Some(pid) = parent_filter {
+                w.parent_task_id == pid || w.task_id == pid
+            } else {
+                true
+            };
+            in_scope
+                && matches!(
+                    w.phase,
+                    WorkerPhase::Queued | WorkerPhase::Running | WorkerPhase::Verifying
+                )
+        })
     }
 
     pub(crate) fn repo_lock(&self, canonical_repo: &Path) -> Arc<tokio::sync::Mutex<()>> {
@@ -468,10 +601,42 @@ impl FleetState {
         diff_stat: Option<String>,
         verify_status: Option<String>,
     ) -> u64 {
+        self.post_inbox_event_with_watch_override(
+            recipient_id,
+            kind,
+            from_task_id,
+            from_task_name,
+            branch,
+            cwd,
+            summary,
+            diff_stat,
+            verify_status,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn post_inbox_event_with_watch_override(
+        &self,
+        recipient_id: TaskId,
+        kind: InboxEventKind,
+        from_task_id: TaskId,
+        from_task_name: String,
+        branch: Option<String>,
+        cwd: Option<String>,
+        summary: String,
+        diff_stat: Option<String>,
+        verify_status: Option<String>,
+        watch_event_override: Option<&str>,
+    ) -> u64 {
         let mut rt = self.inbox.lock().unwrap_or_else(|p| p.into_inner());
         ensure_inbox_loaded(&mut rt, recipient_id);
         let id = rt.next_msg_id;
         rt.next_msg_id = rt.next_msg_id.saturating_add(1);
+        let watch_name = from_task_name.clone();
+        let watch_branch = branch.clone();
+        let watch_summary = summary.clone();
+        let watch_verify = verify_status.clone();
         let msg = InboxMessage {
             id,
             kind,
@@ -495,6 +660,35 @@ impl FleetState {
         rt.last_arrival.insert(recipient_id, Instant::now());
         drop(rt);
         persist_inbox_file(recipient_id, &snapshot);
+
+        let (phase_opt, deps) = {
+            let workers = self.workers.lock().unwrap_or_else(|p| p.into_inner());
+            match workers.get(&from_task_id) {
+                Some(w) => (Some(w.phase), w.depends_on.clone()),
+                None => (None, Vec::new()),
+            }
+        };
+        let status_opt = match kind {
+            InboxEventKind::WorkerDone => Some(TaskStatus::Done),
+            InboxEventKind::NeedsHuman => Some(TaskStatus::WaitingInput),
+            InboxEventKind::VerifyFailed | InboxEventKind::WorkerExited => Some(TaskStatus::Idle),
+            InboxEventKind::WorkerReport => None,
+        };
+        let event_name = watch_event_override.unwrap_or_else(|| kind.label());
+        self.emit_watch_event(
+            event_name,
+            from_task_id,
+            watch_name,
+            Some(recipient_id),
+            status_opt,
+            None,
+            phase_opt,
+            None,
+            watch_branch,
+            watch_verify,
+            deps,
+            Some(watch_summary),
+        );
         id
     }
 
@@ -563,13 +757,17 @@ impl FleetState {
     }
 
     pub(crate) fn remove_task_runtime(&self, task_id: TaskId) {
+        let was_completed = {
+            let mut w = self.workers.lock().unwrap_or_else(|p| p.into_inner());
+            w.remove(&task_id)
+                .is_some_and(|removed| removed.phase == WorkerPhase::Completed)
+        };
+        if was_completed {
+            self.record_completed_worker(task_id);
+        }
         {
             let mut q = self.queue.lock().unwrap_or_else(|p| p.into_inner());
             q.retain(|&id| id != task_id);
-        }
-        {
-            let mut w = self.workers.lock().unwrap_or_else(|p| p.into_inner());
-            w.remove(&task_id);
         }
         let pids_to_kill: Vec<u32> = {
             let mut av = self
@@ -1848,6 +2046,126 @@ async fn summarize_git_diff_stat(cwd_str: &str) -> Option<String> {
 // Fleet Operations (`spawn`, `inbox`, `report`, `verify`, `set-status`, `cleanup`)
 // ============================
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DepState {
+    Ready,
+    Waiting(Vec<TaskId>),
+    Failed(TaskId, String),
+}
+
+pub(crate) fn format_dep_ids(ids: &[TaskId]) -> String {
+    ids.iter()
+        .map(|id| format!("#{id}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// 评估某子 Worker 的 `--after` 依赖是否全部满足、仍在等待、或已有前置依赖失败/退出/被关闭。
+fn evaluate_worker_dependencies<F>(
+    depends_on: &[TaskId],
+    workers: &HashMap<TaskId, ManagedWorker>,
+    completed_workers: &HashSet<TaskId>,
+    mut task_dto_lookup: F,
+) -> DepState
+where
+    F: FnMut(TaskId) -> Option<vibeterm_ipc::TaskDto>,
+{
+    if depends_on.is_empty() {
+        return DepState::Ready;
+    }
+    let mut waiting = Vec::new();
+    for &dep_id in depends_on {
+        if completed_workers.contains(&dep_id) {
+            continue;
+        }
+        if let Some(dep_w) = workers.get(&dep_id) {
+            match dep_w.phase {
+                WorkerPhase::Completed => {}
+                WorkerPhase::VerifyFailed => {
+                    return DepState::Failed(
+                        dep_id,
+                        format!(
+                            "dependency worker #{dep_id} \"{}\" failed verification",
+                            dep_w.name
+                        ),
+                    );
+                }
+                WorkerPhase::Exited => {
+                    return DepState::Failed(
+                        dep_id,
+                        format!(
+                            "dependency worker #{dep_id} \"{}\" exited before completing",
+                            dep_w.name
+                        ),
+                    );
+                }
+                WorkerPhase::Queued | WorkerPhase::Running | WorkerPhase::Verifying => {
+                    if task_dto_lookup(dep_id).is_none() {
+                        return DepState::Failed(
+                            dep_id,
+                            format!(
+                                "dependency worker #{dep_id} \"{}\" was closed before completing",
+                                dep_w.name
+                            ),
+                        );
+                    }
+                    waiting.push(dep_id);
+                }
+            }
+            continue;
+        }
+        match task_dto_lookup(dep_id) {
+            None => {
+                return DepState::Failed(
+                    dep_id,
+                    format!("dependency task #{dep_id} was closed before completing"),
+                );
+            }
+            Some(dto) => {
+                if dto.verify_status.as_deref() == Some("failed") {
+                    return DepState::Failed(
+                        dep_id,
+                        format!(
+                            "dependency task #{dep_id} \"{}\" failed verification",
+                            dto.name
+                        ),
+                    );
+                }
+                if !matches!(dto.status, TaskStatus::Done | TaskStatus::Idle) {
+                    waiting.push(dep_id);
+                }
+            }
+        }
+    }
+    if waiting.is_empty() {
+        DepState::Ready
+    } else {
+        DepState::Waiting(waiting)
+    }
+}
+
+/// 检测给 `node_id` 添加 `new_deps` 依赖边后是否会在已有 DAG 中形成环路。
+fn has_dependency_cycle(
+    node_id: TaskId,
+    new_deps: &[TaskId],
+    workers: &HashMap<TaskId, ManagedWorker>,
+) -> bool {
+    let mut stack: Vec<TaskId> = new_deps.to_vec();
+    let mut visited: HashSet<TaskId> = HashSet::new();
+    while let Some(cur) = stack.pop() {
+        if cur == node_id {
+            return true;
+        }
+        if !visited.insert(cur) {
+            continue;
+        }
+        if let Some(w) = workers.get(&cur) {
+            stack.extend_from_slice(&w.depends_on);
+        }
+    }
+    false
+}
+
 pub(crate) async fn handle_spawn(
     ctx: &Arc<BridgeContext>,
     caller_task_id: Option<TaskId>,
@@ -1896,6 +2214,82 @@ pub(crate) async fn handle_spawn(
         .ok()
         .flatten()
         .ok_or_else(|| (1, format!("parent task #{parent_id} not found")))?;
+
+    // 0) 去重并前置校验 `--after` 依赖 DAG(在供应外部 Worktree 之前快速失败,避免留垃圾工作树)
+    let mut depends_on: Vec<TaskId> = Vec::new();
+    for dep_id in spec.after {
+        if !depends_on.contains(&dep_id) {
+            depends_on.push(dep_id);
+        }
+    }
+    if !depends_on.is_empty() {
+        let workers = ctx
+            .bridge
+            .fleet
+            .workers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let completed = ctx
+            .bridge
+            .fleet
+            .completed_workers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        for &dep_id in &depends_on {
+            if dep_id == parent_id {
+                return Err((
+                    2,
+                    format!(
+                        "--after #{dep_id} cannot depend on its own parent Foreman task #{parent_id}"
+                    ),
+                ));
+            }
+            if completed.contains(&dep_id) {
+                continue;
+            }
+            if let Some(dep_w) = workers.get(&dep_id) {
+                if dep_w.parent_task_id != parent_id {
+                    return Err((
+                        2,
+                        format!(
+                            "--after #{dep_id} belongs to another Foreman (#{}); dependencies must belong to Foreman #{parent_id}",
+                            dep_w.parent_task_id
+                        ),
+                    ));
+                }
+                if matches!(dep_w.phase, WorkerPhase::VerifyFailed | WorkerPhase::Exited) {
+                    return Err((
+                        2,
+                        format!(
+                            "--after #{dep_id} \"{}\" already terminated with phase {:?}; cannot schedule dependent worker",
+                            dep_w.name, dep_w.phase
+                        ),
+                    ));
+                }
+            } else if let Some(dto) = ctx.tasks.task_dto(dep_id).ok().flatten() {
+                if dto.parent_task_id.is_some() && dto.parent_task_id != Some(parent_id) {
+                    return Err((
+                        2,
+                        format!(
+                            "--after #{dep_id} \"{}\" belongs to another Foreman",
+                            dto.name
+                        ),
+                    ));
+                }
+                if dto.verify_status.as_deref() == Some("failed") {
+                    return Err((
+                        2,
+                        format!(
+                            "--after #{dep_id} \"{}\" already failed verification",
+                            dto.name
+                        ),
+                    ));
+                }
+            } else {
+                return Err((2, format!("--after dependency task #{dep_id} not found")));
+            }
+        }
+    }
 
     // 1) 解析父任务 CWD 与指定 `--cwd`
     let picked_parent_term = pick_target_terminal(ctx, &parent_dto, None).map(|(tid, _)| tid);
@@ -2033,6 +2427,11 @@ pub(crate) async fn handle_spawn(
 
     // 4) 在父工头任务下创建侧栏子任务条目
     let initial_verify = verify_cmd.as_ref().map(|_| "pending".to_string());
+    let initial_pill = if depends_on.is_empty() {
+        "queued".to_string()
+    } else {
+        format!("⏳ after {}", format_dep_ids(&depends_on))
+    };
     let child_id = ctx
         .tasks
         .create_child(
@@ -2040,7 +2439,7 @@ pub(crate) async fn handle_spawn(
             name.clone(),
             Some(effective_cwd.clone()),
             worktree_ref.clone(),
-            Some("queued".into()),
+            Some(initial_pill.clone()),
             initial_verify.clone(),
         )
         .map_err(|e| (1, format!("create child task failed: {e}")))?;
@@ -2058,6 +2457,7 @@ pub(crate) async fn handle_spawn(
         verify_cmd: verify_cmd.clone(),
         max_verify_retries: max_retries,
         retries_used: 0,
+        depends_on: depends_on.clone(),
         phase: WorkerPhase::Queued,
         term_id: None,
         active_marker: None,
@@ -2077,6 +2477,13 @@ pub(crate) async fn handle_spawn(
             .workers
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        if !depends_on.is_empty() && has_dependency_cycle(child_id, &depends_on, &workers) {
+            let _ = ctx.tasks.close(child_id);
+            return Err((
+                2,
+                format!("--after dependency cycle detected for task #{child_id}"),
+            ));
+        }
         workers.insert(child_id, managed);
     }
     {
@@ -2089,42 +2496,90 @@ pub(crate) async fn handle_spawn(
         q.push_back(child_id);
     }
 
-    // 5) 立即驱动并发池队列:槽位未满则当场分配无头 PTY 并启动 Worker
+    ctx.bridge.fleet.emit_watch_event(
+        "worker_spawned",
+        child_id,
+        name.clone(),
+        Some(parent_id),
+        Some(TaskStatus::Idle),
+        None,
+        Some(WorkerPhase::Queued),
+        Some(initial_pill),
+        effective_branch.clone(),
+        initial_verify.clone(),
+        depends_on.clone(),
+        None,
+    );
+
+    // 5) 立即驱动并发池队列:依赖已满足且槽位未满则当场分配无头 PTY 并启动 Worker
     pump_worker_queue(ctx).await;
 
-    let (phase, queue_pos) = {
+    let (phase, queue_pos, waiting_on) = {
         let workers = ctx
             .bridge
             .fleet
             .workers
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        let q = ctx
+            .bridge
+            .fleet
+            .queue
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let completed = ctx
+            .bridge
+            .fleet
+            .completed_workers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let ph = workers
             .get(&child_id)
             .map(|w| w.phase)
             .unwrap_or(WorkerPhase::Queued);
-        let pos = if ph == WorkerPhase::Queued {
-            let q = ctx
-                .bridge
-                .fleet
-                .queue
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            q.iter()
-                .position(|&id| id == child_id)
-                .map(|idx| idx + 1)
-                .unwrap_or(1)
+        if ph == WorkerPhase::Queued {
+            let dep_st = workers
+                .get(&child_id)
+                .map(|w| {
+                    evaluate_worker_dependencies(&w.depends_on, &workers, &completed, |id| {
+                        ctx.tasks.task_dto(id).ok().flatten()
+                    })
+                })
+                .unwrap_or(DepState::Ready);
+            match dep_st {
+                DepState::Waiting(missing) => (ph, 0, missing),
+                DepState::Ready | DepState::Failed(_, _) => {
+                    let mut ready_pos = 0usize;
+                    let mut found_pos = 0usize;
+                    for &qid in q.iter() {
+                        let is_ready = workers.get(&qid).is_some_and(|w| {
+                            w.phase == WorkerPhase::Queued
+                                && matches!(
+                                    evaluate_worker_dependencies(
+                                        &w.depends_on,
+                                        &workers,
+                                        &completed,
+                                        |id| ctx.tasks.task_dto(id).ok().flatten()
+                                    ),
+                                    DepState::Ready
+                                )
+                        });
+                        if is_ready {
+                            ready_pos += 1;
+                            if qid == child_id {
+                                found_pos = ready_pos;
+                                break;
+                            }
+                        }
+                    }
+                    (ph, found_pos, Vec::new())
+                }
+            }
         } else {
-            0
-        };
-        (ph, pos)
+            (ph, 0, Vec::new())
+        }
     };
 
-    if phase == WorkerPhase::Queued && queue_pos > 0 {
-        let _ = ctx
-            .tasks
-            .set_status_pill(child_id, Some(format!("queued (#{queue_pos})")));
-    }
     if let Some(cb) = &ctx.on_tasks_dirty {
         cb();
     }
@@ -2155,6 +2610,7 @@ pub(crate) async fn handle_spawn(
             .and_then(|d| d.status_pill),
         verify_status: initial_verify,
         worker_phase: Some(phase),
+        depends_on: depends_on.clone(),
         unread_inbox: 0,
     };
 
@@ -2168,6 +2624,8 @@ pub(crate) async fn handle_spawn(
         branch: effective_branch,
         verify_cmd,
         max_retries,
+        depends_on,
+        waiting_on,
     })
 }
 
@@ -2583,6 +3041,21 @@ pub(crate) async fn handle_cleanup(
             }
         }
 
+        ctx.bridge.fleet.emit_watch_event(
+            "worker_cleaned",
+            child.id,
+            child.name.clone(),
+            Some(me),
+            None,
+            None,
+            None,
+            None,
+            branch_name.clone(),
+            None,
+            Vec::new(),
+            note.clone(),
+        );
+
         cleaned.push(CleanedWorkerItem {
             task_id: child.id,
             name: child.name,
@@ -2699,8 +3172,101 @@ pub(crate) async fn cleanup_finished_workers_from_ui(
 // Queue Scheduler & 1s Background Fleet Monitor
 // ============================
 
+/// 扫描并级联取消前置 `--after` 依赖已失败/退出/被关闭的排队子 Worker,返回是否产生变更。
+fn cancel_failed_dep_workers(ctx: &BridgeContext) -> bool {
+    let cancelled: Vec<(ManagedWorker, TaskId, String)> = {
+        let mut workers = ctx
+            .bridge
+            .fleet
+            .workers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut q = ctx
+            .bridge
+            .fleet
+            .queue
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let completed = ctx
+            .bridge
+            .fleet
+            .completed_workers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+
+        let mut out = Vec::new();
+        loop {
+            let mut changed = false;
+            let mut idx = 0;
+            while idx < q.len() {
+                let cand_id = q[idx];
+                if ctx.tasks.task_dto(cand_id).ok().flatten().is_none() {
+                    q.remove(idx);
+                    workers.remove(&cand_id);
+                    changed = true;
+                    continue;
+                }
+                let dep_state = match workers.get(&cand_id) {
+                    Some(w) if w.phase == WorkerPhase::Queued => {
+                        evaluate_worker_dependencies(&w.depends_on, &workers, &completed, |id| {
+                            ctx.tasks.task_dto(id).ok().flatten()
+                        })
+                    }
+                    _ => {
+                        q.remove(idx);
+                        changed = true;
+                        continue;
+                    }
+                };
+                if let DepState::Failed(failed_dep, reason) = dep_state {
+                    q.remove(idx);
+                    if let Some(w) = workers.get_mut(&cand_id) {
+                        w.phase = WorkerPhase::Exited;
+                        out.push((w.clone(), failed_dep, reason));
+                    }
+                    changed = true;
+                } else {
+                    idx += 1;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        out
+    };
+
+    if cancelled.is_empty() {
+        return false;
+    }
+    for (worker, failed_dep, reason) in cancelled {
+        let pill = format!("⚠ dep #{failed_dep} failed");
+        let _ = ctx.tasks.set_status_pill(worker.task_id, Some(pill));
+        ctx.bridge.fleet.post_inbox_event_with_watch_override(
+            worker.parent_task_id,
+            InboxEventKind::WorkerExited,
+            worker.task_id,
+            worker.name,
+            worker.branch,
+            Some(worker.cwd),
+            format!("Cancelled queued worker: {reason}"),
+            None,
+            None,
+            Some("worker_dep_failed"),
+        );
+    }
+    true
+}
+
 pub(crate) async fn pump_worker_queue(ctx: &Arc<BridgeContext>) {
+    let mut dirty = cancel_failed_dep_workers(ctx);
+
     let Some(ref spawner) = ctx.spawn_task_pty else {
+        if dirty {
+            if let Some(cb) = &ctx.on_tasks_dirty {
+                cb();
+            }
+        }
         return;
     };
     let max_concurrent = Config::load()
@@ -2728,17 +3294,43 @@ pub(crate) async fn pump_worker_queue(ctx: &Arc<BridgeContext>) {
                 .queue
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
+            let completed = ctx
+                .bridge
+                .fleet
+                .completed_workers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             let mut found = None;
-            while let Some(cand_id) = q.pop_front() {
+            let mut idx = 0;
+            while idx < q.len() {
+                let cand_id = q[idx];
                 if ctx.tasks.task_dto(cand_id).ok().flatten().is_none() {
+                    q.remove(idx);
                     workers.remove(&cand_id);
                     continue;
                 }
-                if let Some(w) = workers.get_mut(&cand_id) {
-                    if w.phase == WorkerPhase::Queued {
-                        w.phase = WorkerPhase::Running;
-                        found = Some(w.clone());
+                let Some(w) = workers.get(&cand_id) else {
+                    q.remove(idx);
+                    continue;
+                };
+                if w.phase != WorkerPhase::Queued {
+                    q.remove(idx);
+                    continue;
+                }
+                match evaluate_worker_dependencies(&w.depends_on, &workers, &completed, |id| {
+                    ctx.tasks.task_dto(id).ok().flatten()
+                }) {
+                    DepState::Ready => {
+                        q.remove(idx);
+                        if let Some(w_mut) = workers.get_mut(&cand_id) {
+                            w_mut.phase = WorkerPhase::Running;
+                            found = Some(w_mut.clone());
+                        }
                         break;
+                    }
+                    // 跳过仍在等待前置依赖的 Worker,绝不阻塞排在其后已就绪的独立任务(无队头阻塞)
+                    DepState::Waiting(_) | DepState::Failed(_, _) => {
+                        idx += 1;
                     }
                 }
             }
@@ -2759,10 +3351,12 @@ pub(crate) async fn pump_worker_queue(ctx: &Arc<BridgeContext>) {
             Ok(Ok(tid)) => tid,
             Ok(Err(err_msg)) => {
                 fail_worker_launch(ctx, &worker, &err_msg);
+                dirty |= cancel_failed_dep_workers(ctx);
                 continue;
             }
             Err(join_err) => {
                 fail_worker_launch(ctx, &worker, &format!("spawn join error: {join_err}"));
+                dirty |= cancel_failed_dep_workers(ctx);
                 continue;
             }
         };
@@ -2772,6 +3366,7 @@ pub(crate) async fn pump_worker_queue(ctx: &Arc<BridgeContext>) {
             Ok(cmd) => cmd,
             Err(e) => {
                 fail_worker_launch(ctx, &worker, &e);
+                dirty |= cancel_failed_dep_workers(ctx);
                 continue;
             }
         };
@@ -2807,6 +3402,31 @@ pub(crate) async fn pump_worker_queue(ctx: &Arc<BridgeContext>) {
         }
 
         let _ = ctx.tasks.set_status_pill(task_id, Some("running".into()));
+        let (ev_name, ev_summary) = if worker.depends_on.is_empty() {
+            ("worker_started", None)
+        } else {
+            (
+                "worker_unblocked",
+                Some(format!(
+                    "All dependencies satisfied ({})",
+                    format_dep_ids(&worker.depends_on)
+                )),
+            )
+        };
+        ctx.bridge.fleet.emit_watch_event(
+            ev_name,
+            task_id,
+            worker.name.clone(),
+            Some(worker.parent_task_id),
+            Some(TaskStatus::Running),
+            Some(TaskStatus::Idle),
+            Some(WorkerPhase::Running),
+            Some("running".into()),
+            worker.branch.clone(),
+            None,
+            worker.depends_on.clone(),
+            ev_summary,
+        );
         if let Some(cb) = &ctx.on_tasks_dirty {
             cb();
         }
@@ -2850,27 +3470,52 @@ pub(crate) async fn pump_worker_queue(ctx: &Arc<BridgeContext>) {
         });
     }
 
-    // 刷新剩余排队子任务的序号胶囊
-    let queued_ids: Vec<(TaskId, usize)> = {
+    // 刷新剩余排队子任务的侧栏状态胶囊:区分“等待前置依赖”与“等待并发槽位”
+    let pill_updates: Vec<(TaskId, String)> = {
+        let workers = ctx
+            .bridge
+            .fleet
+            .workers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let q = ctx
             .bridge
             .fleet
             .queue
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        q.iter()
-            .copied()
-            .enumerate()
-            .map(|(i, id)| (id, i + 1))
-            .collect()
+        let completed = ctx
+            .bridge
+            .fleet
+            .completed_workers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut ready_pos = 0usize;
+        let mut out = Vec::new();
+        for &qid in q.iter() {
+            let Some(w) = workers.get(&qid) else {
+                continue;
+            };
+            if w.phase != WorkerPhase::Queued {
+                continue;
+            }
+            match evaluate_worker_dependencies(&w.depends_on, &workers, &completed, |id| {
+                ctx.tasks.task_dto(id).ok().flatten()
+            }) {
+                DepState::Waiting(missing) => {
+                    out.push((qid, format!("⏳ after {}", format_dep_ids(&missing))));
+                }
+                DepState::Ready => {
+                    ready_pos += 1;
+                    out.push((qid, format!("queued (#{ready_pos})")));
+                }
+                DepState::Failed(_, _) => {}
+            }
+        }
+        out
     };
-    let mut dirty = false;
-    for (qid, pos) in queued_ids {
-        if ctx
-            .tasks
-            .set_status_pill(qid, Some(format!("queued (#{pos})")))
-            .unwrap_or(false)
-        {
+    for (qid, pill) in pill_updates {
+        if ctx.tasks.set_status_pill(qid, Some(pill)).unwrap_or(false) {
             dirty = true;
         }
     }
@@ -3035,17 +3680,26 @@ pub(crate) fn start_fleet_monitor(ctx: Arc<BridgeContext>) -> tokio::task::JoinH
 }
 
 pub(crate) async fn tick_fleet_once(ctx: &Arc<BridgeContext>) {
-    pump_worker_queue(ctx).await;
-
-    let running_snapshots: Vec<ManagedWorker> = {
+    // 先清理已被用户在 UI 手动关闭的子任务,确保随后的 `pump_worker_queue` 能立即感知依赖被关闭
+    {
         let mut workers = ctx
             .bridge
             .fleet
             .workers
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        // 清理已被用户在 UI 手动关闭的子任务
         workers.retain(|&id, _| ctx.tasks.task_dto(id).ok().flatten().is_some());
+    }
+
+    pump_worker_queue(ctx).await;
+
+    let running_snapshots: Vec<ManagedWorker> = {
+        let workers = ctx
+            .bridge
+            .fleet
+            .workers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         workers
             .values()
             .filter(|w| w.phase == WorkerPhase::Running && w.launch_sent)
@@ -3371,6 +4025,7 @@ async fn inspect_running_worker(ctx: &Arc<BridgeContext>, snap: ManagedWorker) {
             if !claimed {
                 return;
             }
+            ctx.bridge.fleet.record_completed_worker(snap.task_id);
             let _ = ctx
                 .tasks
                 .set_status_pill(snap.task_id, Some("✓ done".into()));
@@ -3415,16 +4070,30 @@ async fn inspect_running_worker(ctx: &Arc<BridgeContext>, snap: ManagedWorker) {
                 return;
             }
 
+            let verifying_pill = format!(
+                "verifying ({}/{})",
+                snap.retries_used + 1,
+                snap.max_verify_retries + 1
+            );
             let _ = ctx
                 .tasks
                 .set_verify_status(snap.task_id, Some("running".into()));
-            let _ = ctx.tasks.set_status_pill(
+            let _ = ctx
+                .tasks
+                .set_status_pill(snap.task_id, Some(verifying_pill.clone()));
+            ctx.bridge.fleet.emit_watch_event(
+                "worker_verifying",
                 snap.task_id,
-                Some(format!(
-                    "verifying ({}/{})",
-                    snap.retries_used + 1,
-                    snap.max_verify_retries + 1
-                )),
+                snap.name.clone(),
+                Some(snap.parent_task_id),
+                Some(TaskStatus::Running),
+                None,
+                Some(WorkerPhase::Verifying),
+                Some(verifying_pill),
+                snap.branch.clone(),
+                Some("running".into()),
+                snap.depends_on.clone(),
+                Some(format!("Running verify gate `{vcmd}`")),
             );
             if let Some(cb) = &ctx.on_tasks_dirty {
                 cb();
@@ -3500,6 +4169,7 @@ async fn run_worker_verify_and_transition(
         if !updated {
             return;
         }
+        ctx.bridge.fleet.record_completed_worker(snap.task_id);
         let _ = ctx
             .tasks
             .set_verify_status(snap.task_id, Some("passed".into()));
@@ -4003,6 +4673,8 @@ mod tests {
 
     #[test]
     fn agy_worktree_trust_overlay_inherits_only_for_trusted_parent_and_cleans_up() {
+        // 与 bridge::tests 共享 VIBETERM_CONFIG_DIR 互斥隔离守卫,消除 Windows CI 并行测试路径竞争
+        let _iso = crate::bridge::tests::IsolatedBridgeEnv::new();
         let tmp = tempfile::tempdir().unwrap();
         let trusted_repo = tmp.path().join("VibeTerm");
         let untrusted_repo = tmp.path().join("UntrustedProj");
@@ -4061,6 +4733,7 @@ mod tests {
             verify_cmd: None,
             max_verify_retries: 0,
             retries_used: 0,
+            depends_on: Vec::new(),
             phase: WorkerPhase::Running,
             term_id: None,
             active_marker: None,
@@ -4088,5 +4761,148 @@ mod tests {
         let fleet = FleetState::new();
         fleet.remove_task_runtime(9001);
         assert!(!rt_dir.exists());
+    }
+
+    fn make_test_worker(
+        task_id: TaskId,
+        phase: WorkerPhase,
+        depends_on: Vec<TaskId>,
+    ) -> ManagedWorker {
+        ManagedWorker {
+            task_id,
+            parent_task_id: 1,
+            name: format!("worker-{task_id}"),
+            cwd: ".".into(),
+            branch: None,
+            agent: "shell".into(),
+            approval: ParentApprovalLevel::Supervised,
+            inherit_agy_trust: false,
+            prompt: "echo ok".into(),
+            verify_cmd: None,
+            max_verify_retries: 0,
+            retries_used: 0,
+            depends_on,
+            phase,
+            term_id: None,
+            active_marker: None,
+            saw_turn_marker: false,
+            baseline_bytes: 0,
+            launch_sent: false,
+            turn_started_at: None,
+            consecutive_waiting_ticks: 0,
+            waiting_escalated: false,
+            last_escalated_bytes: 0,
+        }
+    }
+
+    fn make_test_task_dto(
+        id: TaskId,
+        status: TaskStatus,
+        verify_status: Option<&str>,
+    ) -> vibeterm_ipc::TaskDto {
+        vibeterm_ipc::TaskDto {
+            id,
+            name: format!("task-{id}"),
+            cwd: Some(".".into()),
+            status,
+            terminal_ids: vec![],
+            location: vibeterm_ipc::TaskLocation::MainWorkspace,
+            split_tree: vibeterm_ipc::SplitNode::Leaf { slot_id: 0 },
+            worktree: None,
+            agent_kind: None,
+            last_output: None,
+            notify_muted: false,
+            effort: None,
+            parent_task_id: None,
+            status_pill: None,
+            verify_status: verify_status.map(str::to_string),
+            conflict_files: None,
+            worker_phase: None,
+        }
+    }
+
+    #[test]
+    fn evaluate_dependencies_handles_ready_waiting_completed_cleanup_and_failures() {
+        let mut workers = HashMap::new();
+        workers.insert(10, make_test_worker(10, WorkerPhase::Running, vec![]));
+        workers.insert(11, make_test_worker(11, WorkerPhase::Completed, vec![]));
+        workers.insert(12, make_test_worker(12, WorkerPhase::VerifyFailed, vec![]));
+        let mut completed = HashSet::new();
+        completed.insert(13); // 模拟已完成并被 cleanup 移除的任务
+
+        let live_dto = |id: TaskId| {
+            if matches!(id, 10..=12) {
+                Some(make_test_task_dto(id, TaskStatus::Running, None))
+            } else if id == 20 {
+                Some(make_test_task_dto(20, TaskStatus::Done, Some("passed")))
+            } else if id == 21 {
+                Some(make_test_task_dto(21, TaskStatus::Done, Some("failed")))
+            } else {
+                None
+            }
+        };
+
+        // 无依赖 / 已完成 / 已 cleanup 的已完成任务 / 已 Done 的非托管任务 -> Ready
+        assert_eq!(
+            evaluate_worker_dependencies(&[], &workers, &completed, live_dto),
+            DepState::Ready
+        );
+        assert_eq!(
+            evaluate_worker_dependencies(&[11, 13, 20], &workers, &completed, live_dto),
+            DepState::Ready
+        );
+        assert_eq!(format_dep_ids(&[10, 11]), "#10,#11");
+
+        // 依赖仍在 Running -> Waiting
+        assert_eq!(
+            evaluate_worker_dependencies(&[10, 11], &workers, &completed, live_dto),
+            DepState::Waiting(vec![10])
+        );
+
+        // 前置 Worker VerifyFailed -> Failed
+        assert!(matches!(
+            evaluate_worker_dependencies(&[11, 12], &workers, &completed, live_dto),
+            DepState::Failed(12, _)
+        ));
+
+        // 前置非托管任务验证失败 -> Failed
+        assert!(matches!(
+            evaluate_worker_dependencies(&[21], &workers, &completed, live_dto),
+            DepState::Failed(21, _)
+        ));
+
+        // 前置任务未完成就被关闭 -> Failed
+        assert!(matches!(
+            evaluate_worker_dependencies(&[999], &workers, &completed, live_dto),
+            DepState::Failed(999, _)
+        ));
+    }
+
+    #[test]
+    fn dependency_cycle_detector_catches_direct_and_indirect_cycles() {
+        let mut workers = HashMap::new();
+        workers.insert(10, make_test_worker(10, WorkerPhase::Queued, vec![]));
+        workers.insert(11, make_test_worker(11, WorkerPhase::Queued, vec![10]));
+        workers.insert(12, make_test_worker(12, WorkerPhase::Queued, vec![11]));
+
+        assert!(!has_dependency_cycle(13, &[12], &workers));
+        assert!(has_dependency_cycle(10, &[10], &workers));
+        assert!(has_dependency_cycle(10, &[12], &workers));
+    }
+
+    #[test]
+    fn remove_task_runtime_preserves_completed_worker_memory() {
+        let _iso = crate::bridge::tests::IsolatedBridgeEnv::new();
+        let fleet = FleetState::new();
+        {
+            let mut w = fleet.workers.lock().unwrap();
+            w.insert(50, make_test_worker(50, WorkerPhase::Completed, vec![]));
+            w.insert(51, make_test_worker(51, WorkerPhase::Running, vec![]));
+        }
+        fleet.remove_task_runtime(50);
+        fleet.remove_task_runtime(51);
+        let done = fleet.completed_workers.lock().unwrap();
+        assert!(done.contains(&50));
+        assert!(!done.contains(&51));
     }
 }
