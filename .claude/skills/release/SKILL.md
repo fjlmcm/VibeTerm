@@ -20,7 +20,8 @@ cargo fmt --all --check                      #    确认干净(无输出)
 cargo clippy --workspace --all-targets -- -D warnings   # ② -D warnings,含 doc_lazy_continuation 等
 cargo test -p vibeterm-config -p vibeterm-core -p vibeterm-ipc \
            -p vibeterm-pty -p vibeterm-status -p vibeterm-tasks \
-           -p vibeterm-agent-watch -p vibeterm-git   # ③ 全部 8 子 crate(排除链 tauri 的主 crate)
+           -p vibeterm-agent-watch -p vibeterm-git   # ③ 全部 8 子 crate
+cargo test --bin vibeterm                            # ③b 主 crate 单测(含 ts_mirror generated.ts 逐字节比对;若漂移先跑 VIBETERM_UPDATE_TS=1 cargo test --bin vibeterm ts_mirror)
 ```
 
 ```bash

@@ -417,8 +417,8 @@ items: StatusLineItem[] }
 
 export type PromptEntry = { id: string; 
 /**
- * 显示名. 内置预设的 i18n key 是 `prompts.preset.<id>.name`, 前端先查 i18n,
- * 找不到再 fallback 到此 name. 用户自定义的 prompt 不会撞 i18n key, 直接用 name.
+ * 显示名. 内置预设默认填 id;前端当 `name == id` 时查 i18n `prompts.preset.<id>.name`,
+ * 若用户自定义改名(`name != id`)或自建条目,直接优先显示用户名称。
  */
 name: string; content: string; 
 /**
@@ -427,11 +427,11 @@ name: string; content: string;
 kind: PromptKind; shortcut?: string | null }
 
 /**
- * 区分两类 prompt
- * - Agent: 给 LLM agent (claude / codex / aider 等) 的提问片段, 自然语言
- * - Terminal: 给 shell (zsh / bash) 的命令片段, 通常含 cursor 占位让用户调参
+ * 区分两类 prompt:
+ * - Agent: 给 AI coding agent (claude / codex / agy / grok 等) 的结构化工程指令
+ * - Terminal: 给 shell (zsh / bash / PowerShell 等) 的高频命令预设
  * 
- * Picker 根据当前 task 的 agent_kind 自动过滤显示哪一类.
+ * Picker 根据当前焦点终端的实时嗅探结果自动过滤显示对应类别。
  */
 export type PromptKind = "agent" | "terminal"
 
