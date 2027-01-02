@@ -125,15 +125,24 @@ pub static AGENT_DEFS: [AgentDef; 14] = [
             r"(?i)\bcontinue with this plan\?",  // plan 模式确认
         ]
     ),
-    // codex 命令审批 UI 未能实测(本机 codex 配置为自动放行命令, 抓不到审批框)。
-    // 保守:只认低误报的字面 y/n 形态; codex 菜单式审批的独有措辞待拿到真实样本再校准。
+    // codex 命令/编辑/权限/网络审批 & 信任框 UI(原生 Rust 二进制实测校准, 仅匹配菜单独有措辞)
     agent_def!(
         AgentKind::Codex,
         &["codex"],
         &["codex"],
-        &[r"(?i)\(y/n\)", r"(?i)\[y/n\]"]
+        &[
+            r"(?i)\bwould you like to (run the following command|make the following edits|grant these permissions|send input to (the existing )?terminal)\?",
+            r"(?i)\bdo you want to approve network access to\b",
+            r"(?i)\bno, and tell codex what to do differently\b",
+            r"(?i)\bno, continue without running it\b",
+            r"(?i)\byes, and don't ask again for (this command|commands that start with|these files)\b",
+            r"(?i)\byes, and allow these permissions for this session\b",
+            r"(?i)\btrust all and continue\b",
+            r"(?i)\(y/n\)",
+            r"(?i)\[y/n\]",
+        ]
     ),
-    // Google Antigravity CLI (`agy`) — 授权菜单独有选项(二进制实测校准, 避开正文泛词)
+    // Google Antigravity CLI (`agy`) — 授权与项目信任菜单独有选项(二进制实测校准, 避开正文泛词)
     agent_def!(
         AgentKind::Agy,
         &["agy", "antigravity", "antigravity-cli"],
@@ -141,8 +150,10 @@ pub static AGENT_DEFS: [AgentDef; 14] = [
         &[
             r"(?i)\byes, and always (allow|grant permission)\b",
             r"(?i)\bno, and always deny\b",
-            r"(?i)\byes, allow (for this (conversation|task)|tool call|once)\b",
-            r"(?i)\bno, (deny (tool call|permission|access|creation)|reject this change)\b",
+            r"(?i)\byes, grant permission for\b",
+            r"(?i)\byes, allow (for this (conversation|task)|tool call|once|access|creation)\b",
+            r"(?i)\bno, (deny (tool call|permission|access|creation)|reject (this change|call))\b",
+            r"(?i)\bdo you trust the contents of this project\?",
             r"(?i)\byes, i trust this folder\b",
         ]
     ),

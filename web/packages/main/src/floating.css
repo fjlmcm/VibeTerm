@@ -16,6 +16,9 @@
   --vt-warn-bg: rgba(245, 158, 11, 0.15);
   --vt-bad-fg: #f87171;
   --vt-bad-bg: rgba(239, 68, 68, 0.15);
+  --vt-grok-fg: #cbd5e1;
+  --vt-effort-xhigh: #e88462;
+  --vt-effort-ultracode: #c084fc;
   --vt-shadow-pop: 0 10px 28px rgba(0, 0, 0, 0.38);
 }
 
@@ -29,6 +32,9 @@
   --vt-warn-bg: #fef3c7;
   --vt-bad-fg: #c4262e;
   --vt-bad-bg: #ffe9ea;
+  --vt-grok-fg: #475569;
+  --vt-effort-xhigh: #c2410c;
+  --vt-effort-ultracode: #7e22ce;
   --vt-shadow-pop: 0 10px 28px rgba(15, 23, 42, 0.12);
 }
 

@@ -1605,6 +1605,7 @@ pub(crate) async fn deliver_single_line_to_terminal(
                 g.notify_input_submitted();
             }
         }
+        let _ = ctx.tasks.mark_terminal_turn_started(target_tid);
         let terminals_for_cr = ctx.terminals.clone();
         tokio::task::spawn_blocking(move || terminals_for_cr.write(target_tid, b"\r"))
             .await

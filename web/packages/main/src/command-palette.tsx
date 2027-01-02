@@ -297,7 +297,7 @@ export const CommandPalette: Component<CommandPaletteProps> = (props) => {
           display: "flex",
           "flex-direction": "column",
           overflow: "hidden",
-          "box-shadow": "0 8px 24px rgba(0,0,0,0.5)",
+          "box-shadow": "var(--vt-shadow-pop, 0 8px 24px rgba(0,0,0,0.5))",
         }}
       >
         <input

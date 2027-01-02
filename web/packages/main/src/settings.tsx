@@ -263,7 +263,7 @@ const ThemeTab: Component<{ activeThemeId: string }> = (p) => {
               data-active={p.activeThemeId === th.id ? "true" : "false"}
               onClick={() => ipc.setActiveTheme(th.id).catch(console.error)}
               style={{
-                background: th.shell.background,
+                background: th.shell.surface,
                 color: th.shell.text_primary,
                 border:
                   p.activeThemeId === th.id
@@ -275,11 +275,42 @@ const ThemeTab: Component<{ activeThemeId: string }> = (p) => {
                 "font-size": "11px",
               }}
             >
-              <div style={{ "font-size": "13px", "font-weight": 600 }}>{th.name}</div>
-              <div style={{ color: th.shell.text_secondary, "margin-top": "4px" }}>
+              <div
+                style={{
+                  display: "flex",
+                  "align-items": "center",
+                  "justify-content": "space-between",
+                  background: th.shell.accent_subtle,
+                  "border-radius": "4px",
+                  padding: "4px 6px",
+                }}
+              >
+                <span style={{ "font-size": "12px", "font-weight": 600, color: th.shell.text_primary }}>
+                  {th.name}
+                </span>
+                <span style={{ display: "inline-flex", "align-items": "center", gap: "4px" }}>
+                  <span
+                    style={{
+                      width: "6px",
+                      height: "6px",
+                      "border-radius": "50%",
+                      background: th.shell.status_running,
+                    }}
+                  />
+                  <span
+                    style={{
+                      width: "6px",
+                      height: "6px",
+                      "border-radius": "50%",
+                      background: th.shell.status_waiting,
+                    }}
+                  />
+                </span>
+              </div>
+              <div style={{ color: th.shell.text_secondary, "margin-top": "5px", padding: "0 2px" }}>
                 {th.appearance} · {th.id}
               </div>
-              <div style={{ display: "flex", gap: "3px", "margin-top": "6px" }}>
+              <div style={{ display: "flex", gap: "3px", "margin-top": "6px", padding: "0 2px" }}>
                 <For
                   each={[
                     th.terminal.red,
@@ -307,13 +338,18 @@ const ThemeTab: Component<{ activeThemeId: string }> = (p) => {
                 style={{
                   background: th.terminal.background,
                   color: th.terminal.foreground,
-                  "border-radius": "3px",
-                  padding: "4px 6px",
+                  border: "1px solid " + th.shell.border,
+                  "border-radius": "4px",
+                  padding: "5px 7px",
                   "margin-top": "8px",
                   "font-family": "var(--font-mono)",
+                  display: "flex",
+                  "justify-content": "space-between",
+                  "align-items": "center",
                 }}
               >
-                $ echo {th.id}
+                <span>$ echo {th.id}</span>
+                <span style={{ color: th.terminal.bright_black, "font-size": "10px" }}># dim</span>
               </div>
             </div>
           )}

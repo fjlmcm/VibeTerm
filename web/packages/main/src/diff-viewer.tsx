@@ -144,9 +144,9 @@ function parseUnifiedDiff(raw: string): DiffFile[] {
 const lineBg = (kind: DiffLine["kind"]): string => {
   switch (kind) {
     case "add":
-      return "color-mix(in oklch, var(--color-status-running, #3b82f6) 16%, transparent)";
+      return "color-mix(in srgb, var(--vt-ok-fg, #34d399) 16%, transparent)";
     case "del":
-      return "color-mix(in oklch, var(--color-status-waiting, #e5a23d) 16%, transparent)";
+      return "color-mix(in srgb, var(--vt-bad-fg, #f87171) 16%, transparent)";
     case "meta":
       return "var(--color-surface)";
     default:
@@ -240,7 +240,7 @@ export const DiffViewer: Component<DiffViewerProps> = (props) => {
           display: "flex",
           "flex-direction": "column",
           overflow: "hidden",
-          "box-shadow": "0 12px 32px rgba(0,0,0,0.5)",
+          "box-shadow": "var(--vt-shadow-pop, 0 12px 32px rgba(0,0,0,0.5))",
         }}
       >
         {/* 头:标题 + 三源 tab */}

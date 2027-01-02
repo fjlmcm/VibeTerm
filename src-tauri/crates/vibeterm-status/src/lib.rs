@@ -91,6 +91,165 @@ pub struct StatusDetector {
     mode_tail_len: u8,
 }
 
+/// 写入 PTY 的输入字节分类:区分终端协议自动回报、菜单导航与真实用户操作,
+/// 防止点击聚焦(`\x1b[I`)、鼠标滚动/移动、DSR/DA 回报或方向键浏览选项把 `WaitingInput` 误清。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PtyInputKind {
+    /// 终端模拟器自动发出的协议回报(Focus In/Out、SGR/X10 鼠标、CPR、DA1/2/3、DECRPM、DSR、
+    /// OSC 10/11/12 配色回复、DCS XTVERSION/DECRQSS、Kitty 键盘协议查询回复、尺寸回报)。
+    TerminalReport,
+    /// 纯菜单/光标导航键(方向键、Tab / Shift+Tab、Home/End/PgUp/PgDn)。
+    /// 仅更新 `last_user_input_at`,不解除 `WaitingInput`(用户仍在浏览审批菜单选项)。
+    MenuNavigation,
+    /// 真实用户交互动作(回车确认、Esc、Ctrl+C/D、空格、数字/字母快捷键、文本输入、粘贴等)。
+    UserAction,
+}
+
+/// 分类单次 `write_pty` 写入的字节流(支持 xterm 一次批量合包多条控制序列)。
+pub fn classify_pty_input(data: &[u8]) -> PtyInputKind {
+    if data.is_empty() {
+        return PtyInputKind::TerminalReport;
+    }
+    let mut i = 0;
+    let mut saw_nav = false;
+    while i < data.len() {
+        let (consumed, kind) = classify_pty_token(&data[i..]);
+        match kind {
+            PtyInputKind::UserAction => return PtyInputKind::UserAction,
+            PtyInputKind::MenuNavigation => saw_nav = true,
+            PtyInputKind::TerminalReport => {}
+        }
+        i += consumed.max(1);
+    }
+    if saw_nav {
+        PtyInputKind::MenuNavigation
+    } else {
+        PtyInputKind::TerminalReport
+    }
+}
+
+/// 判断该输入是否包含"提交/回车"动作(普通 `\r`/`\n` 或 Kitty 键盘协议 CSI-u 回车 `\x1b[13u`/`\x1b[13;1u`)。
+pub fn is_pty_submit_input(data: &[u8]) -> bool {
+    if data.contains(&b'\r') || data.contains(&b'\n') {
+        return true;
+    }
+    contains_subslice(data, b"\x1b[13u") || contains_subslice(data, b"\x1b[13;1u")
+}
+
+fn classify_pty_token(slice: &[u8]) -> (usize, PtyInputKind) {
+    match slice[0] {
+        b'\t' => (1, PtyInputKind::MenuNavigation),
+        0x1b => {
+            if slice.len() == 1 {
+                // 裸 Esc:取消/退出对话框,属于真实用户操作
+                return (1, PtyInputKind::UserAction);
+            }
+            match slice[1] {
+                b'[' => classify_csi_input(slice),
+                b'O' => {
+                    if slice.len() >= 3 {
+                        let kind = if matches!(slice[2], b'A'..=b'D' | b'F' | b'H') {
+                            PtyInputKind::MenuNavigation
+                        } else {
+                            PtyInputKind::UserAction
+                        };
+                        (3, kind)
+                    } else {
+                        (slice.len(), PtyInputKind::UserAction)
+                    }
+                }
+                b']' => {
+                    // OSC 颜色/剪贴板查询回复(如 `\x1b]10;rgb:...\x07` / `\x1b]11;rgb:...\x1b\\`)
+                    let rest = &slice[2..];
+                    let is_query_reply = rest.starts_with(b"10;")
+                        || rest.starts_with(b"11;")
+                        || rest.starts_with(b"12;")
+                        || rest.starts_with(b"4;")
+                        || rest.starts_with(b"52;");
+                    if is_query_reply {
+                        if let OscTerminator::Complete(_, rel_after) = find_osc_terminator(rest) {
+                            return (2 + rel_after, PtyInputKind::TerminalReport);
+                        }
+                    }
+                    (slice.len(), PtyInputKind::UserAction)
+                }
+                b'P' => {
+                    // DCS 终端能力回复(如 XTVERSION `\x1bP>|...\x1b\\`、DECRQSS `\x1bP1$r...\x1b\\`)
+                    if let Some(rel) = find_st_terminator(&slice[2..]) {
+                        return (2 + rel, PtyInputKind::TerminalReport);
+                    }
+                    (slice.len(), PtyInputKind::UserAction)
+                }
+                _ => (2, PtyInputKind::UserAction),
+            }
+        }
+        _ => (1, PtyInputKind::UserAction),
+    }
+}
+
+fn find_st_terminator(bytes: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == 0x1b && bytes[i + 1] == b'\\' {
+            return Some(i + 2);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn classify_csi_input(slice: &[u8]) -> (usize, PtyInputKind) {
+    // X10 / 传统鼠标报告: `\x1b[M` + 3 字节(button, x, y)
+    if slice.len() >= 6 && slice[2] == b'M' {
+        return (6, PtyInputKind::TerminalReport);
+    }
+    let mut p_end = 2;
+    while p_end < slice.len() && (0x30..=0x3F).contains(&slice[p_end]) {
+        p_end += 1;
+    }
+    let mut i_end = p_end;
+    while i_end < slice.len() && (0x20..=0x2F).contains(&slice[i_end]) {
+        i_end += 1;
+    }
+    if i_end >= slice.len() || !(0x40..=0x7E).contains(&slice[i_end]) {
+        return (slice.len(), PtyInputKind::UserAction);
+    }
+    let params = &slice[2..p_end];
+    let inter = &slice[p_end..i_end];
+    let final_b = slice[i_end];
+    let total = i_end + 1;
+
+    // 1) 终端自动协议回报
+    let is_report = (inter.is_empty()
+        && ((params.is_empty() && matches!(final_b, b'I' | b'O')) // Focus In / Out
+            || (params.starts_with(b"<") && matches!(final_b, b'M' | b'm')) // SGR mouse
+            || (!params.is_empty() && params.contains(&b';') && final_b == b'M') // URXVT mouse
+            || (!params.is_empty() && params.contains(&b';') && final_b == b'R') // CPR
+            || (matches!(params.first(), Some(b'?' | b'>' | b'=')) && final_b == b'c') // DA1/2/3
+            || (final_b == b'n') // DSR / color-scheme report
+            || (params.starts_with(b"?") && final_b == b'u') // Kitty kbd query reply
+            || (params.contains(&b';') && final_b == b't'))) // window/cell/in-band resize report
+        || (inter == b"$" && final_b == b'y'); // DECRPM mode report
+    if is_report {
+        return (total, PtyInputKind::TerminalReport);
+    }
+
+    // 2) 菜单/滚动导航键(方向键、Home/End、Shift+Tab、PgUp/PgDn)
+    let is_nav = inter.is_empty()
+        && (matches!(final_b, b'A'..=b'D' | b'F' | b'H')
+            || (params.is_empty() && final_b == b'Z')
+            || (final_b == b'~'
+                && matches!(
+                    params.split(|&b| b == b';').next().unwrap_or(b""),
+                    b"1" | b"4" | b"5" | b"6" | b"7" | b"8"
+                )));
+    if is_nav {
+        return (total, PtyInputKind::MenuNavigation);
+    }
+
+    (total, PtyInputKind::UserAction)
+}
+
 /// carry 容纳一整条 OSC(含 cwd 长 path 等)的上限。
 /// 大多数 payload < 256B;> 4KB 视为异常并丢弃。
 const OSC_CARRY_MAX: usize = 4 * 1024;
@@ -175,6 +334,21 @@ impl StatusDetector {
         None
     }
 
+    /// 按输入字节分类处理 PTY 写入:
+    /// - `TerminalReport`(焦点/鼠标/CPR/DA/DECRPM/配色回报):完全忽略,不碰 `last_user_input_at`、不解除 `WaitingInput`;
+    /// - `MenuNavigation`(方向键/Tab/PgUp/PgDn):仅记录用户在交互,保持 `WaitingInput` 不闪灭;
+    /// - `UserAction`(回车/Esc/数字/y/n/文本输入等):解除 `WaitingInput` → `Running`。
+    pub fn mark_user_input_bytes(&mut self, data: &[u8]) -> Option<TaskStatus> {
+        match classify_pty_input(data) {
+            PtyInputKind::TerminalReport => None,
+            PtyInputKind::MenuNavigation => {
+                self.last_user_input_at = Some(Instant::now());
+                None
+            }
+            PtyInputKind::UserAction => self.mark_user_input(),
+        }
+    }
+
     /// 打开 Stalled 检测. 通常由 main.rs 的 agent 嗅探线程
     /// 在识别到 agent_kind 后调用. threshold_ms = 0 表示用默认值.
     pub fn enable_stall_detection(&mut self, threshold_ms: u64) {
@@ -204,18 +378,35 @@ impl StatusDetector {
     /// 让 body 正则识别"等你决策"(WaitingInput)。kind = AgentKind::as_str()
     /// ("claude"/"codex"/…); None = 非 agent(回纯 shell), 清空规则及残留 agent 状态。
     ///
-    /// 关键修复:detector 用 shell 命令("zsh")构造, agent_rules 恒 None →
-    /// match_waiting 从不执行。agent 在 shell 内跑, 必须在这里按嗅探到的 kind 补装。
+    /// 关键修复:
+    /// 1) 幂等守卫:同 kind 反复轮询(每 3s)直接 no-op,绝不中途 `ansi_stripper.reset()` 撕裂跨 chunk CSI;
+    /// 2) 补扫首屏启动窗口:agent 启动 0~3s 内、规则尚未挂载前打印的信任/授权框已提前缓存在 `ring`,
+    ///    首次挂载规则时立即回扫尾部 4KB 触发 `WaitingInput`(同步推进 `epoch` 让上层回写并通知)。
     pub fn set_agent_rules(&mut self, kind: Option<&str>) {
-        self.agent_rules = kind.and_then(pick_rules);
-        self.ansi_stripper.reset();
-        if kind.is_none() {
-            self.title_spinner = false;
-            self.ring.clear();
-            self.last_effort = None;
-            if self.current == TaskStatus::WaitingInput {
-                self.set_status(TaskStatus::Idle);
-                self.idle_finalized_by_osc = false;
+        let next = kind.and_then(pick_rules);
+        if self.agent_rules.map(|r| r.kind) == next.map(|r| r.kind) {
+            return;
+        }
+        self.agent_rules = next;
+        match next {
+            Some(rules) => {
+                if self.current != TaskStatus::WaitingInput
+                    && !self.ring.is_empty()
+                    && self.match_waiting_window(rules, 4096)
+                {
+                    self.set_status(TaskStatus::WaitingInput);
+                    self.idle_finalized_by_osc = false;
+                }
+            }
+            None => {
+                self.ansi_stripper.reset();
+                self.title_spinner = false;
+                self.ring.clear();
+                self.last_effort = None;
+                if self.current == TaskStatus::WaitingInput {
+                    self.set_status(TaskStatus::Idle);
+                    self.idle_finalized_by_osc = false;
+                }
             }
         }
     }
@@ -407,10 +598,10 @@ impl StatusDetector {
         match scan.outcome {
             OscOutcome::StatusChanged | OscOutcome::TitleStopped => {
                 // 状态变更类 OSC(133;C / spinner 帧 / spinner→静态)已更新 state,
-                // 仍对同 chunk 中的 post-OSC 文本做 append_ring + match_waiting,
-                // 避免与 spinner 或 133;C 同 chunk 到达的授权框被漏掉。
+                // 仍对同 chunk 中的 post-OSC 文本做 append_ring(即使 agent_rules 尚未挂载,
+                // 供 0~3s 启动窗口内首次识别到 agent 时补扫信任/授权框)。
+                self.append_ring(append_slice);
                 if let Some(rules) = self.agent_rules {
-                    self.append_ring(append_slice);
                     if self.current != TaskStatus::WaitingInput && self.match_waiting(rules) {
                         self.set_status(TaskStatus::WaitingInput);
                         self.idle_finalized_by_osc = false;
@@ -426,9 +617,9 @@ impl StatusDetector {
                         self.idle_finalized_by_osc = false;
                         self.has_been_running = true;
                     }
+                    // 始终剥离并维护 16KB ring,确保启动前 0~3s 尚未挂规则时的信任/授权框不丢失。
+                    self.append_ring(append_slice);
                     if let Some(rules) = self.agent_rules {
-                        // stdout 规则(append 到 ring,跑正则)
-                        self.append_ring(append_slice);
                         if self.current != TaskStatus::WaitingInput && self.match_waiting(rules) {
                             self.set_status(TaskStatus::WaitingInput);
                             self.idle_finalized_by_osc = false;
@@ -514,8 +705,12 @@ impl StatusDetector {
     /// 只扫 ring 尾部窗口(本次追加 + MATCH_LOOKBACK 回看):更早的内容在之前的 chunk 里
     /// 已经扫过, 再扫一遍只是白跑正则. 窗口起点回退到 UTF-8 字符边界, 不切碎多字节字符.
     fn match_waiting(&self, rules: &agent::AgentDef) -> bool {
+        self.match_waiting_window(rules, self.last_appended + MATCH_LOOKBACK)
+    }
+
+    fn match_waiting_window(&self, rules: &agent::AgentDef, window_bytes: usize) -> bool {
         let len = self.ring.len();
-        let mut start = len.saturating_sub(self.last_appended + MATCH_LOOKBACK);
+        let mut start = len.saturating_sub(window_bytes);
         while start > 0 && (self.ring[start] & 0xC0) == 0x80 {
             start -= 1;
         }
@@ -933,9 +1128,13 @@ impl StatusDetector {
                 return TitleEffect::Unchanged;
             }
             self.title_flip_count += 1;
-            self.set_status(TaskStatus::Idle);
-            self.idle_finalized_by_osc = true;
             self.title_spinner = false;
+            // 若前一个 chunk 已触发 WaitingInput(授权框先渲染、随后标题 spinner 才停),
+            // 严禁把 WaitingInput 覆盖回 Idle/标真完成,否则"待介入"黄灯闪一下就灭且误弹完成通知。
+            if self.current != TaskStatus::WaitingInput {
+                self.set_status(TaskStatus::Idle);
+                self.idle_finalized_by_osc = true;
+            }
             TitleEffect::SpinnerStopped
         } else {
             TitleEffect::Unchanged
@@ -2532,5 +2731,186 @@ mod logic_fix_tests {
         // 畸形残片后紧跟新 ESC 序列仍应准确识别
         let _ = d.feed(b"\x1b[?1004\x1b[?1000;2004l");
         assert!(!d.bracketed_paste_enabled());
+    }
+
+    /// Bug A: 启动前 0~3s 尚未挂 agent_rules 时打印的信任/授权框必须缓冲在 ring 里,
+    /// 等 agent-poll 首次装规则时立即触发 WaitingInput; 同 kind 重复调用不重置跨 chunk ANSI 剥离器。
+    #[test]
+    fn startup_prompt_before_agent_rules_and_idempotent_rule_refresh() {
+        let mut d = StatusDetector::new("zsh");
+        let _ = d.feed(b"Do you trust the contents of this project?\r\n> Yes, I trust this folder\r\n  No, exit\r\n");
+        assert_eq!(d.current(), TaskStatus::Running);
+
+        let before = d.epoch();
+        d.set_agent_rules(Some("agy"));
+        assert_eq!(d.current(), TaskStatus::WaitingInput);
+        assert!(d.epoch() > before);
+
+        // 同 kind 重复 set_agent_rules 不得重置跨 chunk ANSI 剥离器
+        let mut d2 = StatusDetector::new("zsh");
+        d2.set_agent_rules(Some("claude"));
+        let _ = d2.feed(b"\x1b[38;5;");
+        d2.set_agent_rules(Some("claude"));
+        let _ = d2.feed(b"196m3. No, and tell Claude");
+        assert_eq!(d2.current(), TaskStatus::WaitingInput);
+    }
+
+    /// Bug C: 终端协议自动回报(Focus In/Out、鼠标、CPR、DA、DECRPM、OSC 11、Kitty 查询)与
+    /// 菜单方向键/Tab 导航绝不清除 WaitingInput; 真实确认键(Enter/Esc/y/1/Kitty Enter)立即解除。
+    #[test]
+    fn terminal_reports_and_menu_navigation_preserve_waiting_input() {
+        assert_eq!(classify_pty_input(b"\x1b[I"), PtyInputKind::TerminalReport);
+        assert_eq!(classify_pty_input(b"\x1b[O"), PtyInputKind::TerminalReport);
+        assert_eq!(
+            classify_pty_input(b"\x1b[<64;20;10M"),
+            PtyInputKind::TerminalReport
+        );
+        assert_eq!(
+            classify_pty_input(b"\x1b[<0;20;10m"),
+            PtyInputKind::TerminalReport
+        );
+        assert_eq!(
+            classify_pty_input(b"\x1b[M !#"),
+            PtyInputKind::TerminalReport
+        );
+        assert_eq!(
+            classify_pty_input(b"\x1b[24;1R"),
+            PtyInputKind::TerminalReport
+        );
+        assert_eq!(
+            classify_pty_input(b"\x1b[?62;4c"),
+            PtyInputKind::TerminalReport
+        );
+        assert_eq!(
+            classify_pty_input(b"\x1b[>0;276;0c"),
+            PtyInputKind::TerminalReport
+        );
+        assert_eq!(
+            classify_pty_input(b"\x1b[?2004;1$y"),
+            PtyInputKind::TerminalReport
+        );
+        assert_eq!(
+            classify_pty_input(b"\x1b[?997;1n"),
+            PtyInputKind::TerminalReport
+        );
+        assert_eq!(
+            classify_pty_input(b"\x1b[?1u"),
+            PtyInputKind::TerminalReport
+        );
+        assert_eq!(
+            classify_pty_input(b"\x1b]11;rgb:0d0d/0e0e/1414\x07"),
+            PtyInputKind::TerminalReport
+        );
+        assert_eq!(
+            classify_pty_input(b"\x1bP>|xterm.js(6.0)\x1b\\"),
+            PtyInputKind::TerminalReport
+        );
+        // 合包多个协议回报
+        assert_eq!(
+            classify_pty_input(b"\x1b[I\x1b[<35;10;10M\x1b[24;1R"),
+            PtyInputKind::TerminalReport
+        );
+        // 菜单方向键 / Tab / Shift+Tab / PgDn
+        for nav in [
+            b"\x1b[A".as_slice(),
+            b"\x1b[B",
+            b"\x1bOA",
+            b"\x1bOB",
+            b"\t",
+            b"\x1b[Z",
+            b"\x1b[5~",
+            b"\x1b[6~",
+            b"\x1b[I\x1b[B",
+        ] {
+            assert_eq!(classify_pty_input(nav), PtyInputKind::MenuNavigation);
+        }
+        // 真实操作
+        for act in [
+            b"\r".as_slice(),
+            b"\n",
+            b"\x1b",
+            b"y",
+            b"1",
+            b" ",
+            b"\x03",
+            b"\x1b[13u",
+            b"\x1b[200~hello\x1b[201~",
+        ] {
+            assert_eq!(classify_pty_input(act), PtyInputKind::UserAction);
+        }
+        assert!(is_pty_submit_input(b"\r"));
+        assert!(is_pty_submit_input(b"\x1b[13u"));
+        assert!(!is_pty_submit_input(b"\x1b[I"));
+        assert!(!is_pty_submit_input(b"\x1b[B"));
+
+        let mut d = StatusDetector::new("claude");
+        let _ = d.feed(b"3. No, and tell Claude what to do differently");
+        assert_eq!(d.current(), TaskStatus::WaitingInput);
+
+        // 切入任务触发 Focus In + 鼠标滚轮 + 方向键下移: 始终保持 WaitingInput
+        assert_eq!(d.mark_user_input_bytes(b"\x1b[I"), None);
+        assert_eq!(d.mark_user_input_bytes(b"\x1b[<64;12;5M"), None);
+        assert_eq!(d.mark_user_input_bytes(b"\x1b[B"), None);
+        assert_eq!(d.mark_user_input_bytes(b"\t"), None);
+        assert_eq!(d.current(), TaskStatus::WaitingInput);
+
+        // 回车确认: 立即解除 WaitingInput → Running
+        assert_eq!(d.mark_user_input_bytes(b"\r"), Some(TaskStatus::Running));
+        assert_eq!(d.current(), TaskStatus::Running);
+    }
+
+    /// Bug D: Codex 与 Agy 原生二进制实测审批/信任菜单匹配
+    #[test]
+    fn codex_and_agy_approval_and_trust_menus_match() {
+        for sample in [
+            "Would you like to run the following command?\n  git push\n1. Yes, proceed\n2. No, and tell Codex what to do differently",
+            "Would you like to make the following edits?\n1. Yes, proceed\n2. Yes, and don't ask again for these files",
+            "Would you like to grant these permissions?\n1. Yes, and allow these permissions for this session",
+            "Do you want to approve network access to \"api.example.com\"?",
+        ] {
+            let mut d = StatusDetector::new("codex");
+            let _ = d.feed(sample.as_bytes());
+            assert_eq!(d.current(), TaskStatus::WaitingInput, "codex sample: {sample}");
+        }
+        // Codex 普通正文不误报
+        let mut codex_prose = StatusDetector::new("codex");
+        let _ =
+            codex_prose.feed(b"Done! All tests pass. Would you like me to refactor anything else?");
+        assert_eq!(codex_prose.current(), TaskStatus::Running);
+
+        for sample in [
+            "Do you trust the contents of this project?\n> Yes, I trust this folder\n  No, exit",
+            "Yes, grant permission for /tmp/foo (Persist to settings)",
+            "Yes, allow creation\nNo, deny creation",
+        ] {
+            let mut d = StatusDetector::new("agy");
+            let _ = d.feed(sample.as_bytes());
+            assert_eq!(
+                d.current(),
+                TaskStatus::WaitingInput,
+                "agy sample: {sample}"
+            );
+        }
+    }
+
+    /// Bug E: 权限框先在一个 chunk 到达进入 WaitingInput, 下一个 chunk 标题 spinner 停止时,
+    /// 不得把 WaitingInput 覆盖成 Idle / 误标真完成。
+    #[test]
+    fn title_stop_in_later_chunk_preserves_waiting_input() {
+        let mut d = StatusDetector::new("claude");
+        let _ = d.feed(b"\x1b]0;\xe2\xa0\x8b Claude Code\x07");
+        assert_eq!(d.current(), TaskStatus::Running);
+        assert!(d.title_spinner);
+
+        // Chunk 1: 权限菜单到达 → WaitingInput
+        let _ =
+            d.feed(b"Do you want to proceed?\r\n3. No, and tell Claude what to do differently\r\n");
+        assert_eq!(d.current(), TaskStatus::WaitingInput);
+
+        // Chunk 2: 随后标题 spinner 切回静态
+        let _ = d.feed(b"\x1b]0;\xe2\x9c\xb3 Claude Code\x07");
+        assert_eq!(d.current(), TaskStatus::WaitingInput);
+        assert!(!d.title_spinner);
+        assert!(!d.idle_by_osc());
     }
 }

@@ -193,11 +193,20 @@ pub(crate) fn start_background_tasks(app: &tauri::AppHandle) {
                         None
                     };
                     if let Some((s, epoch)) = flipped {
-                        if let Ok(Some(_)) = state
+                        if let Ok(Some((tid, prev_agg, new_agg))) = state
                             .tasks
                             .update_terminal_status_with_epoch(term_id, s, false, epoch)
                         {
                             any_changed = true;
+                            if new_agg == vibeterm_ipc::TaskStatus::WaitingInput
+                                && prev_agg != vibeterm_ipc::TaskStatus::WaitingInput
+                            {
+                                crate::notify::fire_waiting_input_notification(
+                                    &app_for_agent,
+                                    &state.tasks,
+                                    tid,
+                                );
+                            }
                         }
                     }
                 }

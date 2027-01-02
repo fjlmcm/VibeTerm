@@ -7,7 +7,7 @@
 // 高水位 (≥80%) 仍走警示色, 中段橙黄, 低段用主文字色保证视觉存在.
 
 export function quotaBarColor(pct: number): string {
-  if (pct >= 80) return "var(--color-status-stalled, #d97757)";
-  if (pct >= 50) return "var(--color-status-waiting, #f5a623)";
+  if (pct >= 80) return "var(--color-status-stalled, var(--vt-bad-fg, #d97757))";
+  if (pct >= 50) return "var(--color-status-waiting, var(--vt-warn-fg, #f5a623))";
   return "var(--color-text)";
 }

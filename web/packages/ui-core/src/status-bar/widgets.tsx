@@ -34,8 +34,8 @@ function formatBurnRate(value: number): string {
 }
 
 export function pctColor(pct: number): string {
-  if (pct >= 80) return "var(--color-status-stalled, #d97757)";
-  if (pct >= 50) return "var(--color-status-waiting, #f5a623)";
+  if (pct >= 80) return "var(--color-status-stalled, var(--vt-bad-fg, #d97757))";
+  if (pct >= 50) return "var(--color-status-waiting, var(--vt-warn-fg, #f5a623))";
   return "var(--color-text-2)";
 }
 
@@ -384,7 +384,7 @@ const prStatusWidget: WidgetRenderer = (item, ctx) => {
     open: "var(--color-status-running, #10a37f)",
     draft: "var(--color-text-2)",
     merged: "var(--color-accent)",
-    closed: "var(--color-status-stalled, #d97757)",
+    closed: "var(--color-status-stalled, var(--vt-bad-fg, #d97757))",
   };
   return (
     <span
@@ -588,8 +588,8 @@ const claudeBlockRemainingWidget: WidgetRenderer = (item, ctx) => {
 };
 
 function burnRateColor(level: string): string {
-  if (level === "high") return "var(--color-status-stalled, #d97757)";
-  if (level === "moderate") return "var(--color-status-waiting, #f5a623)";
+  if (level === "high") return "var(--color-status-stalled, var(--vt-bad-fg, #d97757))";
+  if (level === "moderate") return "var(--color-status-waiting, var(--vt-warn-fg, #f5a623))";
   return "var(--color-text-2)";
 }
 
@@ -793,8 +793,8 @@ const codexEffortWidget: WidgetRenderer = (item, ctx) => {
   const c = ctx.codexSnap();
   if (!c?.effort) return null;
   const effortColor: Record<string, string> = {
-    xhigh: "#d97757",
-    high: "#f5a623",
+    xhigh: "var(--vt-effort-xhigh, #d97757)",
+    high: "var(--vt-warn-fg, #f5a623)",
     normal: "var(--color-text-2)",
     low: "var(--color-text-2)",
   };
@@ -828,10 +828,10 @@ const claudeEffortWidget: WidgetRenderer = (item, ctx) => {
   // 颜色逐级更醒目: 灰 → 琥珀 → 赭红 → 鲜红 → 紫(跳出暖色系,ultracode 最高最显眼).
   // high/xhigh/max 来自工作动画嗅探; ultracode 来自 /effort 命令回显解析.
   const effortColor: Record<string, string> = {
-    ultracode: "#a855f7",
-    max: "#e5484d",
-    xhigh: "#d97757",
-    high: "#f5a623",
+    ultracode: "var(--vt-effort-ultracode, #a855f7)",
+    max: "var(--vt-bad-fg, #e5484d)",
+    xhigh: "var(--vt-effort-xhigh, #d97757)",
+    high: "var(--vt-warn-fg, #f5a623)",
     medium: "var(--color-text-2)",
     normal: "var(--color-text-2)",
     low: "var(--color-text-2)",
@@ -912,10 +912,10 @@ const codexPlanWidget: WidgetRenderer = (item, ctx) => {
 // ---- Antigravity (`agy`) & Grok (`grok`) widgets ----
 
 const EFFORT_COLOR_LADDER: Record<string, string> = {
-  ultracode: "#a855f7",
-  max: "#e5484d",
-  xhigh: "#d97757",
-  high: "#f5a623",
+  ultracode: "var(--vt-effort-ultracode, #a855f7)",
+  max: "var(--vt-bad-fg, #e5484d)",
+  xhigh: "var(--vt-effort-xhigh, #d97757)",
+  high: "var(--vt-warn-fg, #f5a623)",
   medium: "var(--color-text-2)",
   normal: "var(--color-text-2)",
   low: "var(--color-text-2)",
@@ -1090,11 +1090,11 @@ const grokCtxWidget: WidgetRenderer = (item, ctx) => {
 function taskStatusColor(status?: string): string {
   switch (status) {
     case "waiting_input":
-      return "var(--color-status-waiting, #f5a623)";
+      return "var(--color-status-waiting, var(--vt-warn-fg, #f5a623))";
     case "running":
       return "var(--color-status-running, #10a37f)";
     case "stalled":
-      return "var(--color-status-stalled, #d97757)";
+      return "var(--color-status-stalled, var(--vt-bad-fg, #d97757))";
     case "done":
       return "var(--color-text-2)";
     default:

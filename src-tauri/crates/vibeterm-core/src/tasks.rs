@@ -762,6 +762,16 @@ impl TaskRegistry {
         }
         let prev_agg = t.aggregated_status(is_viewing);
         let prev = t.terminal_statuses.insert(term_id, status);
+        // 新一轮真授权黄灯(prev != WaitingInput → WaitingInput)到达时,解除上一轮残留的
+        // agent_turn_done=Some(true) 遮蔽(例如用户刚提交新一轮、或后台子任务自动唤醒 agent
+        // 触发权限弹窗,而 transcript 尚未翻回 false)。已有 WaitingInput 后再收到
+        // set_agent_turn_done(true) 仍正常压过旧黄灯。
+        if status == TaskStatus::WaitingInput
+            && prev != Some(TaskStatus::WaitingInput)
+            && t.agent_turn_done.get(&term_id) == Some(&true)
+        {
+            t.agent_turn_done.remove(&term_id);
+        }
         // seen 维护:
         //   - 任何终端转为 Running/WaitingInput → seen=true
         //   - 任何终端从 Running 转 Idle 且 (1) 未被用户正在查看, (2) by_osc=true → seen=false
@@ -839,6 +849,36 @@ impl TaskRegistry {
         Ok(true)
     }
 
+    /// 用户或桥接向终端提交新一轮输入(回车)时调用:清除上一轮残留的 `agent_turn_done=Some(true)`
+    /// (保留 `last_completed_turn_id` 供去重),避免新一轮尚未写盘前的 `WaitingInput` 被上一轮
+    /// 完成态遮蔽;不插入 `false`,避免空回车把空闲任务锁死在 Running。
+    pub fn mark_terminal_turn_started(
+        &self,
+        term_id: TerminalId,
+    ) -> Result<Option<(TaskId, TaskStatus, TaskStatus)>, TaskError> {
+        let mut inner = self.lock()?;
+        let owner_id = inner
+            .tasks
+            .iter()
+            .find_map(|(tid, t)| t.terminal_ids.contains(&term_id).then_some(*tid));
+        let Some(tid) = owner_id else {
+            return Ok(None);
+        };
+        let is_viewing = inner.is_task_actively_viewed(tid);
+        let t = inner.tasks.get_mut(&tid).expect("owner_id exists");
+        if t.agent_turn_done.get(&term_id) != Some(&true) {
+            return Ok(None);
+        }
+        let prev_agg = t.aggregated_status(is_viewing);
+        t.agent_turn_done.remove(&term_id);
+        let new_agg = t.aggregated_status(is_viewing);
+        Ok(if prev_agg != new_agg {
+            Some((tid, prev_agg, new_agg))
+        } else {
+            None
+        })
+    }
+
     /// 设 agent transcript 轮状态(working/done)。返回 `(changed, just_completed)`:
     /// - `changed`:`agent_turn_done` 值是否真的变了 —— 调用方据此决定是否 emit + 刷新角标;
     /// - `just_completed`:是否"刚答完一轮" —— 供通知 + 标未看。
@@ -846,8 +886,8 @@ impl TaskRegistry {
     /// `turn_id`:本轮的稳定标识(claude = 末条 assistant 的 uuid)。**完成判定优先用它去重**:
     /// `done==true` 且 turn_id 与上次"已判完成"的不同 = 新一轮答完 → 即使 3s 轮询没采到中间
     /// working 那一拍(快轮、纯文本秒回,`agent_turn_done` 仍停在 `Some(true)`)也能判出;同
-    /// turn_id 反复读到则不重复。`turn_id==None`(该 agent 不给 id)退回布尔跃迁(working/未知
-    /// → done)。完成时仅在非"当前聚焦正在看"时标 `seen=false`,与 `update_terminal_status` 对齐。
+    /// turn_id 反复读到则不重复。若终端已被 `mark_terminal_turn_started` 或新一轮 `WaitingInput`
+    /// 清掉 `Some(true)`,紧随其后 3s 轮询若仍读到已消费过的旧 `turn_id`,直接忽略以免重新遮蔽新一轮状态。
     pub fn set_agent_turn_done(
         &self,
         id: TaskId,
@@ -863,6 +903,15 @@ impl TaskRegistry {
             return Ok((false, false));
         }
         let was = t.agent_turn_done.get(&term_id).copied();
+        // 新一轮已启动/进入 WaitingInput(was != Some(true))后,若轮询仍读到上一轮已消费的旧 turn_id,
+        // 严禁把陈旧的 done=true 回填回去把本轮 WaitingInput 盖掉。
+        if done
+            && was != Some(true)
+            && turn_id.is_some()
+            && t.last_completed_turn_id.get(&term_id).map(String::as_str) == turn_id
+        {
+            return Ok((false, false));
+        }
         let changed = was != Some(done);
         let just_completed = done
             && match turn_id {
@@ -1477,5 +1526,81 @@ mod fleet_tree_and_conflict_tests {
         assert_eq!(reg.task_dto(c1).unwrap().unwrap().conflict_files, None);
         reg.close(p1).unwrap();
         assert_eq!(reg.parent_of(c1).unwrap(), None);
+    }
+
+    #[test]
+    fn turn2_waiting_input_and_background_wakeup_not_masked_by_stale_turn_done() {
+        let reg = TaskRegistry {
+            inner: Mutex::new(Inner::empty()),
+            save_lock: Mutex::new(()),
+            slot_locks: Mutex::new(HashMap::new()),
+            read_only: true,
+        };
+        let task = reg.create("Agent Task".into(), None, None).unwrap();
+        let other = reg.create("Other".into(), None, None).unwrap();
+        reg.set_active_main(other).unwrap();
+        let term: TerminalId = 10;
+        reg.attach_terminal(task, term).unwrap();
+
+        // Turn 1 完成
+        let (changed, just) = reg
+            .set_agent_turn_done(task, term, true, Some("turn-1"))
+            .unwrap();
+        assert!(changed && just);
+        assert_eq!(
+            reg.aggregated_status_of(task).unwrap(),
+            Some(TaskStatus::Done)
+        );
+
+        // 1) 用户提交 Turn 2 (回车) -> 清除旧 agent_turn_done=true
+        let _ = reg.mark_terminal_turn_started(term).unwrap();
+        // Turn 2 触发授权弹窗 -> 立即显示 WaitingInput
+        let _ = reg
+            .update_terminal_status(term, TaskStatus::WaitingInput, false)
+            .unwrap();
+        assert_eq!(
+            reg.aggregated_status_of(task).unwrap(),
+            Some(TaskStatus::WaitingInput)
+        );
+        // 3s 轮询仍读到 Turn 1 陈旧 turn-1 -> 必须忽略,不得把 WaitingInput 遮回 Idle/Done
+        let (changed, just) = reg
+            .set_agent_turn_done(task, term, true, Some("turn-1"))
+            .unwrap();
+        assert!(!changed && !just);
+        assert_eq!(
+            reg.aggregated_status_of(task).unwrap(),
+            Some(TaskStatus::WaitingInput)
+        );
+
+        // Turn 2 真正完成后(新 turn-2)正常转 Done
+        let _ = reg
+            .update_terminal_status(term, TaskStatus::Idle, false)
+            .unwrap();
+        let (changed, just) = reg
+            .set_agent_turn_done(task, term, true, Some("turn-2"))
+            .unwrap();
+        assert!(changed && just);
+        assert_eq!(
+            reg.aggregated_status_of(task).unwrap(),
+            Some(TaskStatus::Done)
+        );
+
+        // 2) 后台子任务无回车自动唤醒 agent 并弹出新授权框 -> 新 WaitingInput 跃迁立即解除旧遮蔽
+        let _ = reg
+            .update_terminal_status(term, TaskStatus::WaitingInput, false)
+            .unwrap();
+        assert_eq!(
+            reg.aggregated_status_of(task).unwrap(),
+            Some(TaskStatus::WaitingInput)
+        );
+        // 陈旧 turn-2 轮询不得覆盖
+        let (changed, just) = reg
+            .set_agent_turn_done(task, term, true, Some("turn-2"))
+            .unwrap();
+        assert!(!changed && !just);
+        assert_eq!(
+            reg.aggregated_status_of(task).unwrap(),
+            Some(TaskStatus::WaitingInput)
+        );
     }
 }

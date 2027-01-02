@@ -2551,4 +2551,179 @@ test.describe("Windows UA 兼容与回归", () => {
       expect(await decodedPtyWrites(page)).toBe("诊断问题: 报错: 文件: 中文" + "\x1b[D".repeat(6));
     }).toPass({ timeout: 3000 });
   });
+
+  test("切换任务窗口:隐藏期 DEC 2026 输出与滚动条脱同步回归(滑块停底不跑顶,滚轮不跳最顶端)", async ({
+    page,
+  }) => {
+    await installTauriMock(page);
+    await page.addInitScript(() => {
+      const w = window as MockWindow;
+      const orig = w.__TAURI_INTERNALS__!.invoke;
+      let nextTermId = 10;
+      const tasks = [
+        {
+          id: 1,
+          name: "task-alpha",
+          cwd: "/tmp/alpha",
+          status: "idle",
+          terminal_ids: [],
+          location: { kind: "MainWorkspace" },
+          last_output: null,
+          agent_kind: "agy",
+          worktree: null,
+          effort: null,
+          split_tree: { kind: "leaf", slot_id: 0 },
+          pinned: false,
+        },
+        {
+          id: 2,
+          name: "task-beta",
+          cwd: "/tmp/beta",
+          status: "idle",
+          terminal_ids: [],
+          location: { kind: "MainWorkspace" },
+          last_output: null,
+          agent_kind: "claude",
+          worktree: null,
+          effort: null,
+          split_tree: { kind: "leaf", slot_id: 0 },
+          pinned: false,
+        },
+      ];
+      w.__TAURI_INTERNALS__!.invoke = (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === "list_tasks") return Promise.resolve(tasks);
+        if (cmd === "get_active_task") return Promise.resolve(1);
+        if (cmd === "spawn_terminal_in_task") {
+          return Promise.resolve({ terminal_id: nextTermId++, sink_id: null, created: true });
+        }
+        return orig(cmd, args);
+      };
+    });
+
+    await page.goto("/");
+    const host1 = page.locator('[data-testid="task-pane-1"] [data-testid="terminal-host"]');
+    const host2 = page.locator('[data-testid="task-pane-2"] [data-testid="terminal-host"]');
+    await expect(host1).toBeVisible({ timeout: 10_000 });
+    await expect(host2).toBeAttached({ timeout: 10_000 });
+
+    // 1) 切到 task-beta,写入少量初始输出并触碰滚动以写入 xterm _latestYDisp
+    await page.locator('[data-testid="task-item-2"]').click();
+    await expect(host2).toBeVisible({ timeout: 5000 });
+    await page.evaluate(async () => {
+      const h2 = document.querySelector(
+        '[data-testid="task-pane-2"] [data-testid="terminal-host"]',
+      ) as HTMLElement & {
+        __vibeterm_term__: {
+          write: (s: string, cb?: () => void) => void;
+          scrollLines: (n: number) => void;
+          scrollToBottom: () => void;
+        };
+      };
+      const t2 = h2.__vibeterm_term__;
+      const init = Array.from({ length: 40 }, (_, i) => `init-${i + 1}`).join("\r\n") + "\r\n";
+      await new Promise<void>((r) => t2.write(init, r));
+      t2.scrollLines(-2);
+      t2.scrollToBottom();
+    });
+    await page.waitForTimeout(80);
+
+    // 2) 切回 task-alpha(令 task-beta 进入 display:none + 释放 WebGL)
+    await page.locator('[data-testid="task-item-1"]').click();
+    await expect(host1).toBeVisible({ timeout: 5000 });
+    await page.waitForTimeout(80);
+
+    // 3) task-beta 隐藏期间收到 260 行 DEC 2026 同步输出(claude/agy/codex 真实形态)
+    await page.evaluate(async () => {
+      const h2 = document.querySelector(
+        '[data-testid="task-pane-2"] [data-testid="terminal-host"]',
+      ) as HTMLElement & {
+        __vibeterm_term__: { write: (s: string, cb?: () => void) => void };
+      };
+      const t2 = h2.__vibeterm_term__;
+      const burst =
+        Array.from({ length: 260 }, (_, i) => `agent-stream-line-${i + 1}`).join("\r\n") + "\r\n";
+      await new Promise<void>((r) => t2.write(`\x1b[?2026h${burst}\x1b[?2026l`, r));
+    });
+    await page.waitForTimeout(80);
+
+    // 4) 切回 task-beta:滚动条滑块必须贴底(非 0px 顶部),且轻轻滚动滚轮绝不跳回顶端
+    await page.locator('[data-testid="task-item-2"]').click();
+    await expect(host2).toBeVisible({ timeout: 5000 });
+    await page.waitForTimeout(160);
+
+    const afterSwitch = await page.evaluate(() => {
+      const h2 = document.querySelector(
+        '[data-testid="task-pane-2"] [data-testid="terminal-host"]',
+      ) as HTMLElement & {
+        __vibeterm_term__: {
+          buffer: { active: { baseY: number; viewportY: number } };
+          _core: {
+            _viewport: {
+              _scrollableElement: {
+                getScrollPosition: () => { scrollTop: number };
+                getScrollDimensions: () => { height: number; scrollHeight: number };
+              };
+            };
+          };
+        };
+      };
+      const t2 = h2.__vibeterm_term__;
+      const se = t2._core._viewport._scrollableElement;
+      const slider = h2.querySelector(".xterm-vertical .xterm-slider") as HTMLElement | null;
+      return {
+        baseY: t2.buffer.active.baseY,
+        viewportY: t2.buffer.active.viewportY,
+        scrollTop: se.getScrollPosition().scrollTop,
+        maxTop: Math.max(0, se.getScrollDimensions().scrollHeight - se.getScrollDimensions().height),
+        sliderTopPx: slider ? parseFloat(slider.style.top || "0") : -1,
+      };
+    });
+    expect(afterSwitch.baseY).toBeGreaterThan(200);
+    expect(afterSwitch.viewportY).toBe(afterSwitch.baseY);
+    expect(afterSwitch.sliderTopPx).toBeGreaterThan(100);
+    expect(Math.abs(afterSwitch.scrollTop - afterSwitch.maxTop)).toBeLessThan(30);
+
+    // 5) 即使底层 _scrollableElement 因极端竞态被钳制到 scrollTop=0(滑块在顶部),
+    //    capture-phase wheel 守卫必须在滚轮增量计算前瞬时对齐,绝不把视口弹到最顶端!
+    await page.evaluate(() => {
+      const h2 = document.querySelector(
+        '[data-testid="task-pane-2"] [data-testid="terminal-host"]',
+      ) as HTMLElement & {
+        __vibeterm_term__: {
+          _core: {
+            _viewport: {
+              _suppressOnScrollHandler: boolean;
+              _scrollableElement: {
+                setScrollPosition: (p: { scrollTop: number }) => void;
+              };
+            };
+          };
+        };
+      };
+      const vp = h2.__vibeterm_term__._core._viewport;
+      vp._suppressOnScrollHandler = true;
+      vp._scrollableElement.setScrollPosition({ scrollTop: 0 });
+      vp._suppressOnScrollHandler = false;
+    });
+
+    const box = await host2.boundingBox();
+    expect(box).not.toBeNull();
+    await page.mouse.move(box!.x + box!.width / 2, box!.y + box!.height / 2);
+    await page.mouse.wheel(0, -15);
+    await page.waitForTimeout(80);
+
+    const afterWheel = await page.evaluate(() => {
+      const h2 = document.querySelector(
+        '[data-testid="task-pane-2"] [data-testid="terminal-host"]',
+      ) as HTMLElement & {
+        __vibeterm_term__: {
+          buffer: { active: { baseY: number; viewportY: number } };
+        };
+      };
+      const buf = h2.__vibeterm_term__.buffer.active;
+      return { baseY: buf.baseY, viewportY: buf.viewportY };
+    });
+    // 从底部向上微滚不应超过 ~20 行,绝不能跳到最顶端(viewportY ≈ 0)
+    expect(afterWheel.viewportY).toBeGreaterThan(afterWheel.baseY - 30);
+  });
 });

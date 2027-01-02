@@ -1355,7 +1355,7 @@ function agentColor(k: string): string {
     case "claude": return "#cc785c";
     case "codex": return "#10a37f";
     case "agy": return "#4285f4";
-    case "grok": return "#cbd5e1";
+    case "grok": return "var(--vt-grok-fg, #cbd5e1)";
     case "gemini": return "#8e75f0";
     case "cursor": return "#94a3b8";
     case "cline": return "#3b82f6";

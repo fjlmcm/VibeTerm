@@ -864,31 +864,47 @@ pub(crate) async fn write_pty(
     require_terminal_access(&window, &state, id)?;
     // 标记"用户在动" — Stalled 检测要求 last_user_input > last_chunk_at,
     // 排除 agent 跑完任务停在 prompt 长期空闲被误判为卡住的场景.
+    // 过滤终端协议自动回报(Focus In/Out、鼠标事件、CPR/DA/DECRPM/配色回复),避免点击切入任务
+    // 或滚动时误清 WaitingInput 或污染跨任务未提交草稿态。
     if !data.is_empty() {
-        if let Some(ref br) = state.bridge {
-            br.record_user_input(&state.tasks, id, &data);
-        }
-        // 快照 Arc 后立即释放 detectors 外锁(与 status-tick 同模式):
-        // 内锁可能被 PTY 读线程长持,持外锁等内锁会让所有 write_pty 堆积。
-        let det = state
-            .status_detectors
-            .lock()
-            .ok()
-            .and_then(|m| m.get(&id).cloned());
-        if let Some(d) = det {
-            let flipped = d
+        let input_kind = vibeterm_status::classify_pty_input(&data);
+        if input_kind != vibeterm_status::PtyInputKind::TerminalReport {
+            if let Some(ref br) = state.bridge {
+                br.record_user_input(&state.tasks, id, &data);
+            }
+            let mut tasks_dirty = false;
+            if input_kind == vibeterm_status::PtyInputKind::UserAction
+                && vibeterm_status::is_pty_submit_input(&data)
+            {
+                if let Ok(Some(_)) = state.tasks.mark_terminal_turn_started(id) {
+                    tasks_dirty = true;
+                }
+            }
+            // 快照 Arc 后立即释放 detectors 外锁(与 status-tick 同模式):
+            // 内锁可能被 PTY 读线程长持,持外锁等内锁会让所有 write_pty 堆积。
+            let det = state
+                .status_detectors
                 .lock()
                 .ok()
-                .and_then(|mut det| det.mark_user_input().map(|s| (s, det.epoch())));
-            // WaitingInput→Running(用户已应答):立即回写聚合,圆点不等下一个 chunk。
-            // 每个 WaitingInput episode 只翻一次,不在键入热路径上引入额外开销。
-            if let Some((s, epoch)) = flipped {
-                if let Ok(Some(_)) = state
-                    .tasks
-                    .update_terminal_status_with_epoch(id, s, false, epoch)
-                {
-                    emit_tasks_changed(&app, &state.tasks);
+                .and_then(|m| m.get(&id).cloned());
+            if let Some(d) = det {
+                let flipped = d
+                    .lock()
+                    .ok()
+                    .and_then(|mut det| det.mark_user_input_bytes(&data).map(|s| (s, det.epoch())));
+                // WaitingInput→Running(用户已应答):立即回写聚合,圆点不等下一个 chunk。
+                // 每个 WaitingInput episode 只翻一次,不在键入热路径上引入额外开销。
+                if let Some((s, epoch)) = flipped {
+                    if let Ok(Some(_)) = state
+                        .tasks
+                        .update_terminal_status_with_epoch(id, s, false, epoch)
+                    {
+                        tasks_dirty = true;
+                    }
                 }
+            }
+            if tasks_dirty {
+                emit_tasks_changed(&app, &state.tasks);
             }
         }
     }

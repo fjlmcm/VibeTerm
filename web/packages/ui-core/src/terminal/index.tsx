@@ -448,17 +448,26 @@ export function Terminal(props: TerminalProps) {
     });
   };
 
-  // 搜索结果高亮配色 — 主题感知:用 var(--color-accent) 当前 / 半透明当背景
-  const SEARCH_DECORATIONS = {
+  // 搜索结果高亮配色 — 随明暗主题自适应(亮色背景下避免浅黄隐身于 Solarized Light 等米白底)
+  const DARK_SEARCH_DECORATIONS = {
     matchBackground: "rgba(255, 200, 0, 0.25)",
     activeMatchBackground: "#ffcc00",
     matchOverviewRuler: "#ffcc00",
     activeMatchColorOverviewRuler: "#ffaa00",
   } as const;
+  const LIGHT_SEARCH_DECORATIONS = {
+    matchBackground: "rgba(217, 119, 6, 0.24)",
+    activeMatchBackground: "#d97706",
+    matchOverviewRuler: "#d97706",
+    activeMatchColorOverviewRuler: "#b45309",
+  } as const;
   const buildSearchOpts = () => ({
     caseSensitive: searchCaseSensitive(),
     regex: searchRegex(),
-    decorations: SEARCH_DECORATIONS,
+    decorations:
+      document.documentElement.dataset.appearance === "light"
+        ? LIGHT_SEARCH_DECORATIONS
+        : DARK_SEARCH_DECORATIONS,
   });
 
   const closeSearch = () => {
@@ -518,28 +527,145 @@ export function Terminal(props: TerminalProps) {
     } catch (e) {
       console.warn("[terminal] fit failed", e);
     }
-    if (wasAtBottom) term.scrollToBottom();
+    if (wasAtBottom) {
+      scrollTerminalToBottom();
+    } else {
+      syncViewportScroll(0.5);
+    }
+    // xterm 6.1 `bufferService.onResize` 会排队一个 rAF `Viewport.queueSync()`，其内部误把陈旧
+    // `_latestYDisp` 传给 `_sync()` 导致 reflow 后滚动条停在旧位置；在下一帧补对齐一次。
+    requestAnimationFrame(() => {
+      if (!disposed && term) syncViewportScroll(0.5);
+    });
   };
 
-  // 返回终端(display:none → block)时强制 xterm 重新同步滚动区。
-  // 根因:后台 agent 的输出会写进隐藏(display:none)的本终端(多 sink 共享 PTY)。隐藏期间
-  // xterm Viewport 缓存的滚动高度会失真;返回后若窗口尺寸未变,fit() 是 no-op、不重算缓存,
-  // 导致滚轮往下"触底差一截"(需按方向键走 scrollToBottom 才回到底)。这里发一次"真实滚动
-  // 往返"触发 Viewport.syncScrollArea 校正缓存——同帧内完成、还原原位置,无可见闪烁。
-  const resyncScroll = () => {
-    if (!term) return;
-    const buf = term.buffer.active;
-    if (buf.baseY <= 0) return; // 无 scrollback → 不存在触底问题
-    const y = buf.viewportY;
-    if (y >= buf.baseY) {
-      // 贴底:上滚 1 行(必触发 scroll 事件 → 校正)再回到底部
-      term.scrollLines(-1);
-      term.scrollToBottom();
-    } else {
-      // 非贴底:滚到底部触发校正,再还原用户原本所在行
-      term.scrollToBottom();
-      term.scrollToLine(y);
+  type XtermViewportInternal = {
+    _latestYDisp?: number;
+    _needsSyncOnRender?: boolean;
+    _suppressOnScrollHandler?: boolean;
+    _scrollableElement?: {
+      getScrollDimensions(): { height: number; scrollHeight: number };
+      setScrollDimensions(d: { height: number; scrollHeight: number }): void;
+      getScrollPosition(): { scrollTop: number };
+      setScrollPosition(p: { scrollTop: number; reuseAnimation?: boolean }): void;
+    };
+    scrollToLine?(line: number, disableSmoothScroll?: boolean): void;
+  };
+  type XtermCoreInternal = {
+    _viewport?: XtermViewportInternal;
+    _renderService?: {
+      dimensions?: {
+        css?: {
+          canvas?: { height: number };
+          cell?: { height: number };
+        };
+      };
+    };
+    _bufferService?: {
+      buffer?: {
+        lines: { length: number };
+      };
+    };
+    _coreService?: {
+      decPrivateModes?: {
+        synchronizedOutput?: boolean;
+      };
+    };
+  };
+
+  // 直接将 xterm 6.1 Viewport 内部 SmoothScrollableElement 与真实 buffer.active.viewportY 对齐。
+  // 根因(xterm 6.1 上游缺陷):
+  //   1) `Viewport.queueSync()` 在 rAF 里调用 `this._sync(this._latestYDisp)` —— 一旦 `_latestYDisp`
+  //      曾被写入过(例如历史滚动或切任务),后续 DEC 2026 同步输出(`claude`/`agy`/`codex`)或隐藏期间
+  //      reflow 令 `baseY/ydisp` 增长后,`ydisp !== _latestYDisp` 恒为 false,导致 `_scrollableElement`
+  //      的 `scrollTop` 停留在旧值甚至 `0px`(滚动条滑块停在最顶上);
+  //   2) 一旦滑块停在顶部,用户轻轻滚动滚轮,`_handleMouseWheel` 从陈旧的 `scrollTop` 起算,
+  //      `_handleScroll` 算出巨大负 `diff` 直接把终端内容弹回最顶端;
+  //   3) 旧版 `resyncScroll` 调用的公开 `scrollLines(-1)` + `scrollToBottom()` 均基于当前 `pos.scrollTop`
+  //      做相对加减,无法在 `scrollTop` 脱同步或 `scrollHeight` 陈旧时恢复绝对位置,甚至本身会先把视口弹到第 0 行。
+  //
+  // 修法:直接校对 `scrollDimensions(height, scrollHeight)` 与绝对 `scrollTop = desiredRow * cellHeight`
+  // (对齐态下置 `_suppressOnScrollHandler=true` 不触发误跳转,仅驱动滑块与内部状态原子到位)。
+  const syncViewportScroll = (driftThresholdRows = 0.5, targetLine?: number) => {
+    const xt = term;
+    if (!xt) return;
+    const buf = xt.buffer.active;
+    const core = (xt as unknown as { _core?: XtermCoreInternal })._core;
+    const vp = core?._viewport;
+    const se = vp?._scrollableElement;
+    const cellH = core?._renderService?.dimensions?.css?.cell?.height ?? 0;
+    const canvasH = core?._renderService?.dimensions?.css?.canvas?.height ?? 0;
+    const desiredRow = Math.max(0, Math.min(buf.baseY, targetLine ?? buf.viewportY));
+
+    if (!vp || !se || cellH <= 0 || canvasH <= 0) {
+      if (targetLine !== undefined && desiredRow !== buf.viewportY) {
+        xt.scrollToLine(desiredRow);
+      }
+      return;
     }
+
+    const lineCount = core?._bufferService?.buffer?.lines.length ?? (buf.baseY + xt.rows);
+    const expectedHeight = canvasH;
+    const expectedScrollHeight = cellH * lineCount;
+    const expectedScrollTop = desiredRow * cellH;
+    const curDim = se.getScrollDimensions();
+
+    if (
+      Math.abs(curDim.height - expectedHeight) > 1 ||
+      Math.abs(curDim.scrollHeight - expectedScrollHeight) > 1
+    ) {
+      const prevSuppress = vp._suppressOnScrollHandler;
+      vp._suppressOnScrollHandler = true;
+      try {
+        se.setScrollDimensions({
+          height: expectedHeight,
+          scrollHeight: expectedScrollHeight,
+        });
+      } finally {
+        vp._suppressOnScrollHandler = prevSuppress;
+      }
+    }
+
+    if (targetLine !== undefined && desiredRow !== buf.viewportY) {
+      if (typeof vp.scrollToLine === "function") {
+        vp.scrollToLine(desiredRow, true);
+      } else {
+        xt.scrollToLine(desiredRow);
+      }
+      if (!core?._coreService?.decPrivateModes?.synchronizedOutput) {
+        vp._needsSyncOnRender = false;
+      }
+      return;
+    }
+
+    const curTop = se.getScrollPosition().scrollTop;
+    const tol = Math.max(1, cellH * driftThresholdRows);
+    if (Math.abs(curTop - expectedScrollTop) > tol || vp._latestYDisp !== desiredRow) {
+      const prevSuppress = vp._suppressOnScrollHandler;
+      vp._suppressOnScrollHandler = true;
+      try {
+        vp._latestYDisp = desiredRow;
+        se.setScrollPosition({
+          scrollTop: expectedScrollTop,
+          reuseAnimation: false,
+        });
+        if (!core?._coreService?.decPrivateModes?.synchronizedOutput) {
+          vp._needsSyncOnRender = false;
+        }
+      } finally {
+        vp._suppressOnScrollHandler = prevSuppress;
+      }
+    }
+  };
+
+  const resyncScroll = () => syncViewportScroll(0.5);
+  const scrollTerminalToBottom = () => {
+    if (!term) return;
+    syncViewportScroll(0.5, term.buffer.active.baseY);
+  };
+  const scrollTerminalToLine = (line: number) => {
+    if (!term) return;
+    syncViewportScroll(0.5, line);
   };
 
   // PTY resize 串行化:Tauri async command 并发执行,快速连发(拖拽窗口边缘触发
@@ -664,6 +790,10 @@ export function Terminal(props: TerminalProps) {
     if (!visible) return;
     disposeRenderer();
     attachRenderer();
+    resyncScroll();
+    requestAnimationFrame(() => {
+      if (!disposed) resyncScroll();
+    });
   };
 
   // 视图从 display:none → 可见时的重排 + 反污染处理。
@@ -713,6 +843,9 @@ export function Terminal(props: TerminalProps) {
     if (disposed || !isVisible || term !== xt) return;
     syncPtySize();
     resyncScroll();
+    requestAnimationFrame(() => {
+      if (!disposed && isVisible) resyncScroll();
+    });
   };
 
   const findNext = () => {
@@ -808,7 +941,7 @@ export function Terminal(props: TerminalProps) {
       if (target !== null) {
         lastJumpedPromptLine = target;
         const scrollTarget = Math.max(0, target - 1);
-        term.scrollToLine(scrollTarget);
+        scrollTerminalToLine(scrollTarget);
         flashViewportRow(target - term.buffer.active.viewportY);
       }
     } else {
@@ -822,11 +955,11 @@ export function Terminal(props: TerminalProps) {
       if (target !== null) {
         lastJumpedPromptLine = target;
         const scrollTarget = Math.max(0, target - 1);
-        term.scrollToLine(scrollTarget);
+        scrollTerminalToLine(scrollTarget);
         flashViewportRow(target - term.buffer.active.viewportY);
       } else {
         lastJumpedPromptLine = null;
-        term.scrollToBottom();
+        scrollTerminalToBottom();
       }
     }
   };
@@ -967,7 +1100,7 @@ export function Terminal(props: TerminalProps) {
     font_size_reset: () => setTerminalFontSize(FONT_DEFAULT),
     scroll_to_bottom: () => {
       lastJumpedPromptLine = null;
-      term?.scrollToBottom();
+      scrollTerminalToBottom();
     },
     jump_prev_prompt: () => jumpToPrompt(-1),
     jump_next_prompt: () => jumpToPrompt(1),
@@ -1409,6 +1542,16 @@ export function Terminal(props: TerminalProps) {
 
   const onHostWheel = () => {
     dismissLinkHint();
+    // 兜底防线(捕获阶段先于 xterm SmoothScrollableElement._handleMouseWheel 触发):
+    // 若滚动条内部 scrollTop 与真实 buffer.viewportY 偏差超过 1.5 行,在滚轮计算增量前瞬时对齐,
+    // 彻底杜绝「滚动条停在顶部、轻轻滚动滚轮整屏弹回最顶端」。
+    syncViewportScroll(1.5);
+  };
+
+  const onHostPointerDownCapture = (e: PointerEvent) => {
+    if (e.target instanceof Element && e.target.closest(".xterm-scrollbar")) {
+      syncViewportScroll(0.5);
+    }
   };
 
   // 鼠标左键单击输入行移动光标:记录 mousedown 起点与时间以排除拖拽选区
@@ -1767,7 +1910,8 @@ export function Terminal(props: TerminalProps) {
     hostEl.addEventListener("mouseup", onHostMouseUpCapture, true);
     hostEl.addEventListener("mousemove", onHostMouseMove);
     hostEl.addEventListener("mouseleave", onHostMouseLeave);
-    hostEl.addEventListener("wheel", onHostWheel, { passive: true });
+    hostEl.addEventListener("wheel", onHostWheel, { capture: true, passive: true });
+    hostEl.addEventListener("pointerdown", onHostPointerDownCapture, true);
     hostEl.addEventListener("mousedown", onHostMouseDown);
     hostEl.addEventListener("mouseup", onHostMouseUp);
 
@@ -1784,7 +1928,10 @@ export function Terminal(props: TerminalProps) {
       syncScrollState();
     };
     onScrollDispose = term.onScroll(onTermScroll);
-    onWriteParsedDispose = term.onWriteParsed(() => syncScrollState());
+    onWriteParsedDispose = term.onWriteParsed(() => {
+      syncScrollState();
+      if (isVisible) syncViewportScroll(1.5);
+    });
     onSelectionDispose = term.onSelectionChange(() => {
       if (!terminalCopyOnSelect() || !term) return;
       const sel = term.getSelection();
@@ -2003,9 +2150,12 @@ export function Terminal(props: TerminalProps) {
           // IntersectionObserver 在浏览器 Style & Layout 之后、Paint 之前触发:
           // 同步立即挂载 WebGL + fit + 校准滚动,避免延后一帧 rAF 先画出慢速 DOM 回退层再二次重绘闪烁。
           void onBecameVisible();
-          // 首帧若外层 flex/grid 尚未彻底落稳,稍后再兜底校正一次滚动条缓存。
+          // 下一帧(xterm RenderService 解除暂停并完成首帧刷新后)与 120ms 各兜底对齐一次滚动条。
+          requestAnimationFrame(() => {
+            if (!disposed && isVisible) resyncScroll();
+          });
           setTimeout(() => {
-            if (disposed) return;
+            if (disposed || !isVisible) return;
             requestAnimationFrame(resyncScroll);
           }, 120);
         }
@@ -2129,7 +2279,8 @@ export function Terminal(props: TerminalProps) {
     hostEl?.removeEventListener("mouseup", onHostMouseUpCapture, true);
     hostEl?.removeEventListener("mousemove", onHostMouseMove);
     hostEl?.removeEventListener("mouseleave", onHostMouseLeave);
-    hostEl?.removeEventListener("wheel", onHostWheel);
+    hostEl?.removeEventListener("wheel", onHostWheel, true);
+    hostEl?.removeEventListener("pointerdown", onHostPointerDownCapture, true);
     hostEl?.removeEventListener("mousedown", onHostMouseDown);
     hostEl?.removeEventListener("mouseup", onHostMouseUp);
     term?.textarea?.removeEventListener("compositionstart", onCompositionStart);
@@ -2199,7 +2350,7 @@ export function Terminal(props: TerminalProps) {
             display: "flex",
             "align-items": "center",
             gap: "4px",
-            "box-shadow": "0 4px 12px rgba(0,0,0,0.4)",
+            "box-shadow": "var(--vt-shadow-pop, 0 4px 12px rgba(0,0,0,0.4))",
             "z-index": 5,
           }}
         >
@@ -2348,7 +2499,7 @@ export function Terminal(props: TerminalProps) {
               background: "var(--color-surface)",
               border: "1px solid var(--color-border)",
               "border-radius": "5px",
-              "box-shadow": "0 4px 12px rgba(0,0,0,0.4)",
+              "box-shadow": "var(--vt-shadow-pop, 0 4px 12px rgba(0,0,0,0.4))",
               "font-size": "11px",
               "line-height": "16px",
               color: "var(--color-text-2)",
@@ -2417,7 +2568,7 @@ export function Terminal(props: TerminalProps) {
           data-testid="terminal-scroll-bottom-pill"
           onClick={() => {
             lastJumpedPromptLine = null;
-            term?.scrollToBottom();
+            scrollTerminalToBottom();
             setScrolledUp(false);
             setHasUnreadBelow(false);
             term?.focus();
@@ -2516,7 +2667,7 @@ export function Terminal(props: TerminalProps) {
                   "border-radius": "8px",
                   padding: "14px 16px",
                   width: "min(420px, calc(100% - 24px))",
-                  "box-shadow": "0 10px 28px rgba(0,0,0,0.5)",
+                  "box-shadow": "var(--vt-shadow-pop, 0 10px 28px rgba(0,0,0,0.5))",
                   display: "flex",
                   "flex-direction": "column",
                   gap: "10px",
@@ -2747,7 +2898,7 @@ function CtxItem(props: { label: string; onClick: () => void; disabled?: boolean
         opacity: props.disabled ? "0.4" : "1",
       }}
       onMouseEnter={(e) => {
-        if (!props.disabled) e.currentTarget.style.background = "var(--color-hover, rgba(255,255,255,0.06))";
+        if (!props.disabled) e.currentTarget.style.background = "var(--vt-hover, rgba(255,255,255,0.06))";
       }}
       onMouseLeave={(e) => {
         e.currentTarget.style.background = "transparent";
